@@ -148,9 +148,13 @@ object ThinkingRuleResolver {
      * total prohibition that outranks every shape below it.
      */
     fun builtInRules(ctx: ThinkingResolveContext): List<ThinkingRule> = buildList {
-        // Mistral — GH OpenMinis#87 / iOS 4592ca9b / 29065ca0. Total prohibition: the
-        // request rejects `reasoning` (422 extra_forbidden) and AssistantMessage is a
-        // closed schema that rejects `reasoning_content`. Must outrank everything.
+        // Mistral — [REVISED 2026-11-29, live] the historical 422 rejected the NESTED
+        // `reasoning:{effort}` object; a ROOT `reasoning_effort` is a different key and
+        // IS accepted (measured: high returns real thinking blocks for
+        // magistral/mistral-medium/small/large and devstral; low/medium/max/minimal/
+        // xhigh answer 400 "supported values: [high, none]"). The rule object stays
+        // OmitEverything so the summary/trace keep saying "no thinking fields", and
+        // emit() rewrites it into root reasoning_effort="high" for this endpoint only.
         if (ctx.isMistral) {
             add(
                 ThinkingRule(
@@ -371,18 +375,12 @@ object ThinkingRuleResolver {
             return (tier, tier)
         }
 
-        // [thinking-blocks] Mistral's own API takes a ROOT reasoning_effort. The
-        // 422 behind `mistral-official` rejected the NESTED reasoning:{effort}
-        // object, a different key. Live 2026-11-29: only ["high","none"] are
-        // accepted; codestral 400s "not enabled for this model". Emit high only,
-        // and only for catalog-declared reasoning models. Off stays omitted.
-        // Scoped to the `mistral-official` verdict itself (OmitEverything): a
-        // user-authored rule that matched first must keep winning.
-        val userRuleWins = ctx.userRules.any { it.scope.matches(ctx.modelId) }
+        // [thinking-blocks] Scoped to the `mistral-official` verdict itself: a user
+        // rule that matched first keeps control. CustomPath is not emitted on
+        // Android (the when below errors on it), so the rewrite lives here.
+        val userRuleWins = customRulesFor(ctx.instanceId).any { it.scope.matches(ctx.modelId) }
         if (ctx.isMistral && !userRuleWins && format is ThinkingWireFormat.OmitEverything) {
-            // No catalog gate: mistral-large/devstral are marked reasoning=false
-            // yet return thinking with reasoning_effort=high (live 2026-11-29).
-            if (!ctx.level.isEnabled) return (null, null)
+            if (!ctx.level.isEnabled) return (null to null)
             body.put("reasoning_effort", "high")
             return ("high" to "high")
         }

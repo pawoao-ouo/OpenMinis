@@ -154,8 +154,11 @@ final class ContentBlockSplitterTests: XCTestCase {
     /// models; a model that truly rejects the key 400s and the request layer
     /// retries once with thinking stripped.
     func testStaleCatalogFlagDoesNotSuppressMistral() {
-        var c = ctx(level: .high, cap: true, mistral: true)
-        c.supportsReasoning = false
-        XCTAssertEqual(body(c)["reasoning_effort"] as? String, "high")
+        for cap in [false, true] {
+            var c = ctx(level: .high, cap: cap, mistral: true)
+            c.supportsReasoning = false
+            XCTAssertEqual(body(c)["reasoning_effort"] as? String, "high",
+                           "cap=\(cap): a stale catalog bit must not silence a model that really thinks")
+        }
     }
 }

@@ -231,14 +231,27 @@ enum ThinkingRuleResolver {
     static func builtInRules(for ctx: ThinkingResolveContext) -> [ThinkingRule] {
         var rules: [ThinkingRule] = []
 
-        // Mistral — OpenMinis#87 / 4592ca9b / 29065ca0. Total prohibition: the request
-        // rejects `reasoning` (422 extra_forbidden) and AssistantMessage is a closed
-        // schema that rejects `reasoning_content`. Must outrank everything.
+        // Mistral — [REVISED 2026-11-29, live] a ROOT `reasoning_effort` is
+        // accepted; the historical 422 rejected the NESTED `reasoning:{effort}`
+        // object, a different key. Measured on api.mistral.ai: `high` returns
+        // real thinking blocks for magistral/mistral-medium/small/large and
+        // devstral; low/medium/max/minimal/xhigh answer
+        //   400 "supported values: [high, none]"
+        // and codestral/ministral answer 400 "not enabled for this model"
+        // (that one is self-healed by stripping thinking and retrying once).
+        // So the rule is a customPath that pins every enabled level to `high`,
+        // and keeps sending NOTHING when thinking is off — same off behaviour
+        // as the omitEverything rule it replaces.
         if ctx.isMistral {
             rules.append(ThinkingRule(
                 kind: .officialVendor,
                 scope: .allModels,
-                wireFormat: .omitEverything,
+                wireFormat: .customPath(
+                    path: "reasoning_effort",
+                    values: [.low: "high", .medium: "high", .high: "high",
+                             .xhigh: "high", .max: "high", .ultra: "high"],
+                    offValue: nil
+                ),
                 reasoningEcho: ReasoningEchoPolicy(fieldName: "reasoning_content", timing: .never),
                 label: "mistral-official"
             ))
@@ -485,41 +498,6 @@ enum ThinkingRuleResolver {
                 id: "provider-accepts-root-effort", evidence: .endpointCapability,
                 verdict: "emit:\(requested)"))
             return (requested, requested)
-        }
-
-        // [thinking-blocks] Mistral's own API DOES take a root reasoning_effort.
-        // The 422 that produced the `mistral-official` omitEverything rule
-        // rejected the NESTED `reasoning:{effort}` object — a different key.
-        // Live 2026-11-29 on api.mistral.ai:
-        //   · magistral / medium / small accept `high` and return content blocks
-        //     carrying the thinking; without the field reasoning_tokens=0.
-        //   · low/medium/max/minimal/xhigh 400 "supported values: [high, none]".
-        //   · codestral 400s "reasoning_effort is not enabled for this model".
-        // So: emit exactly `high` whenever thinking is on. Off stays omitted,
-        // which is byte-identical to today. A model that rejects the key
-        // self-heals (one 400, retried with thinking stripped).
-        // Scoped to the `mistral-official` verdict ITSELF: neither a user rule
-        // nor the provider-default fallback may be rewritten by this branch. A
-        // user who wrote their own rule for a Mistral model keeps control.
-        let userRuleWins = ctx.userRules.contains { $0.scope.matches(ctx.modelId) }
-        if ctx.isMistral, !userRuleWins, case .omitEverything = format {
-            // No catalog gate here either — mistral-large-latest/devstral-latest
-            // are marked `reasoning: false` yet return real thinking blocks with
-            // `reasoning_effort: high` (live 2026-11-29). Models that truly
-            // reject the key (codestral, ministral) 400 with "not enabled for
-            // this model", which the request layer self-heals by retrying once
-            // with thinking off.
-            guard ctx.level.isEnabled else {
-                gateEvents.append(ThinkingGateEvent(
-                    id: "mistral-root-effort", evidence: .endpointIdentity,
-                    verdict: "off-omit"))
-                return (nil, nil)
-            }
-            body["reasoning_effort"] = "high"
-            gateEvents.append(ThinkingGateEvent(
-                id: "mistral-root-effort", evidence: .endpointIdentity,
-                verdict: "emit:high"))
-            return ("high", "high")
         }
 
         // [T-thinking-off-explicit] Strict-enum families never receive an off tier:
