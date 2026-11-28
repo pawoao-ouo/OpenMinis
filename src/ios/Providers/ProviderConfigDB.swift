@@ -1254,12 +1254,14 @@ actor ProviderConfigDB {
         var stmt: OpaquePointer?
         var localSamplingJson: String?
         var localHeadersJson: String?
-        if sqlite3_prepare_v2(db, "SELECT updated_at, sampling_defaults, custom_headers FROM provider_instances WHERE id = ?", -1, &stmt, nil) == SQLITE_OK {
+        var localAcceptsRootEffort = false
+        if sqlite3_prepare_v2(db, "SELECT updated_at, sampling_defaults, custom_headers, accepts_root_reasoning_effort FROM provider_instances WHERE id = ?", -1, &stmt, nil) == SQLITE_OK {
             sqlite3_bind_text(stmt, 1, id, -1, Self.SQLITE_TRANSIENT)
             if sqlite3_step(stmt) == SQLITE_ROW {
                 let localTs = sqlite3_column_double(stmt, 0)
                 localSamplingJson = Self.optText(stmt, 1)
                 localHeadersJson = Self.optText(stmt, 2)
+                localAcceptsRootEffort = sqlite3_column_int(stmt, 3) != 0
                 sqlite3_finalize(stmt)
                 if localTs >= updatedAt {
                     return false
@@ -1282,7 +1284,10 @@ actor ProviderConfigDB {
             // fields (absent = nil) — preserve the local row's values instead of
             // wiping them. Full sync support for these fields is a later phase.
             samplingDefaultsJson: samplingDefaultsJson ?? localSamplingJson,
-            customHeadersJson: customHeadersJson ?? localHeadersJson
+            customHeadersJson: customHeadersJson ?? localHeadersJson,
+            // [thinking-blocks] Inbound records from older builds don't carry this
+            // field; keep the local choice instead of silently resetting it to off.
+            acceptsRootReasoningEffort: localAcceptsRootEffort
         )
         return true
     }
