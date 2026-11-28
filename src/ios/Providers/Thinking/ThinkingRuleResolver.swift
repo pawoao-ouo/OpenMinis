@@ -243,15 +243,36 @@ enum ThinkingRuleResolver {
         // and keeps sending NOTHING when thinking is off — same off behaviour
         // as the omitEverything rule it replaces.
         if ctx.isMistral {
+            // The 422 that created the old omitEverything rule rejected the NESTED
+            // `reasoning:{effort}` object; the ROOT key is a different parameter and the
+            // endpoint accepts it. But NOT for every model: `codestral`,
+            // `ministral-*` and `mistral-code-fim-*` answer
+            //   400 "reasoning_effort is not enabled for this model"
+            // (live 2026-11-29), while magistral / mistral-medium / mistral-small /
+            // mistral-large / devstral / glm all return real thinking blocks. So the
+            // rule is scoped to the families actually measured, not `.allModels` —
+            // an unmatched model keeps sending nothing, exactly as today.
+            for pattern in ["*magistral*", "*mistral-medium*", "*mistral-small*",
+                            "*mistral-large*", "*devstral*", "*glm*"] {
+                rules.append(ThinkingRule(
+                    kind: .officialVendor,
+                    scope: .modelPattern(pattern),
+                    wireFormat: .customPath(
+                        path: "reasoning_effort",
+                        values: [.low: "high", .medium: "high", .high: "high",
+                                 .xhigh: "high", .max: "high", .ultra: "high"],
+                        offValue: nil
+                    ),
+                    reasoningEcho: ReasoningEchoPolicy(fieldName: "reasoning_content", timing: .never),
+                    label: "mistral-root-effort"
+                ))
+            }
+            // Everything else on this endpoint: no thinking fields at all. This rule is
+            // LAST so the patterns above win for their models.
             rules.append(ThinkingRule(
                 kind: .officialVendor,
                 scope: .allModels,
-                wireFormat: .customPath(
-                    path: "reasoning_effort",
-                    values: [.low: "high", .medium: "high", .high: "high",
-                             .xhigh: "high", .max: "high", .ultra: "high"],
-                    offValue: nil
-                ),
+                wireFormat: .omitEverything,
                 reasoningEcho: ReasoningEchoPolicy(fieldName: "reasoning_content", timing: .never),
                 label: "mistral-official"
             ))

@@ -97,7 +97,9 @@ final class ContentBlockSplitterTests: XCTestCase {
 
     private func ctx(level: ThinkingLevel, cap: Bool, mistral: Bool) -> ThinkingResolveContext {
         ThinkingResolveContext(
-            modelId: "deepseek-v4-1-flash-1017", supportsReasoning: true,
+            // Must match one of the mistral-root-effort family patterns; any other
+            // id keeps the unmodified mistral-official prohibition.
+            modelId: "magistral-medium-latest", supportsReasoning: true,
             declaredEffortValues: nil,
             level: level, maxTokens: 8192,
             isOpenRouter: false, usesUnifiedReasoningEffort: false,

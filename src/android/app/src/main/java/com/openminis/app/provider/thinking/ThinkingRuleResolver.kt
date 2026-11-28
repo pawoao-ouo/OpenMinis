@@ -150,12 +150,38 @@ object ThinkingRuleResolver {
     fun builtInRules(ctx: ThinkingResolveContext): List<ThinkingRule> = buildList {
         // Mistral — [REVISED 2026-11-29, live] the historical 422 rejected the NESTED
         // `reasoning:{effort}` object; a ROOT `reasoning_effort` is a different key and
-        // IS accepted (measured: high returns real thinking blocks for
-        // magistral/mistral-medium/small/large and devstral; low/medium/max/minimal/
-        // xhigh answer 400 "supported values: [high, none]"). The rule object stays
-        // OmitEverything so the summary/trace keep saying "no thinking fields", and
-        // emit() rewrites it into root reasoning_effort="high" for this endpoint only.
+        // IS accepted, but only by some models. See the family list below.
         if (ctx.isMistral) {
+            // Root `reasoning_effort` IS accepted (the old 422 rejected the nested
+            // reasoning:{effort} object) — but only for the families measured live on
+            // 2026-11-29. codestral / ministral-* / mistral-code-fim-* answer
+            // 400 "reasoning_effort is not enabled for this model", so they must keep
+            // receiving nothing.
+            for (pattern in listOf("*magistral*", "*mistral-medium*", "*mistral-small*",
+                                   "*mistral-large*", "*devstral*", "*glm*")) {
+                add(
+                    ThinkingRule(
+                        kind = ThinkingRule.Kind.OFFICIAL_VENDOR,
+                        scope = ThinkingRule.Scope.ModelPattern(pattern),
+                        wireFormat = ThinkingWireFormat.CustomPath(
+                            path = "reasoning_effort",
+                            values = mapOf(
+                                ThinkingLevel.LOW to "high",
+                                ThinkingLevel.MEDIUM to "high",
+                                ThinkingLevel.HIGH to "high",
+                                ThinkingLevel.XHIGH to "high",
+                                ThinkingLevel.MAX to "high",
+                                ThinkingLevel.ULTRA to "high",
+                            ),
+                            offValue = null,
+                        ),
+                        reasoningEcho = ReasoningEchoPolicy("reasoning_content", ReasoningEchoPolicy.Timing.NEVER),
+                        label = "mistral-root-effort",
+                    ),
+                )
+            }
+            // Anything else on this endpoint: unchanged total prohibition. Last so the
+            // family patterns above win for their own models.
             add(
                 ThinkingRule(
                     kind = ThinkingRule.Kind.OFFICIAL_VENDOR,
@@ -375,14 +401,20 @@ object ThinkingRuleResolver {
             return (tier, tier)
         }
 
-        // [thinking-blocks] Scoped to the `mistral-official` verdict itself: a user
-        // rule that matched first keeps control. CustomPath is not emitted on
-        // Android (the when below errors on it), so the rewrite lives here.
-        val userRuleWins = customRulesFor(ctx.instanceId).any { it.scope.matches(ctx.modelId) }
-        if (ctx.isMistral && !userRuleWins && format is ThinkingWireFormat.OmitEverything) {
-            if (!ctx.level.isEnabled) return (null to null)
-            body.put("reasoning_effort", "high")
-            return ("high" to "high")
+        // [thinking-blocks] CustomPath IS emitted here (the generic `else` below errors
+        // on it, and the Mistral root-effort rule is a CustomPath). Restricted to the
+        // dotted root key this rule owns so future custom paths can't silently change
+        // shape through this branch.
+        if (format is ThinkingWireFormat.CustomPath && !format.path.contains('.')) {
+            if (!ctx.level.isEnabled) {
+                val off = format.offValue ?: return (null to null)
+                body.put(format.path, off)
+                return (off to off)
+            }
+            val v = format.values[ctx.level] ?: format.values[ThinkingLevel.HIGH]
+            if (v == null) return (null to null)
+            body.put(format.path, v)
+            return (v to v)
         }
 
         val lid = ctx.modelId.lowercase()

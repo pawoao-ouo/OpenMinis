@@ -49,7 +49,8 @@ final class ThinkingRulesRegressionTests: XCTestCase {
         isOpenRouter: Bool = false,
         maxTokens: Int = 4096,
         offEffort: String? = nil,
-        unifiedReasoningEffort: Bool = false
+        unifiedReasoningEffort: Bool = false,
+        isMistral: Bool = false
     ) -> [String: Any] {
         var body: [String: Any] = [:]
         OpenAIAgentProvider.injectThinkingParams(
@@ -59,7 +60,8 @@ final class ThinkingRulesRegressionTests: XCTestCase {
             isOpenRouter: isOpenRouter,
             maxTokens: maxTokens,
             offEffort: offEffort,
-            unifiedReasoningEffort: unifiedReasoningEffort
+            unifiedReasoningEffort: unifiedReasoningEffort,
+            isMistral: isMistral
         )
         return body
     }
@@ -86,7 +88,7 @@ final class ThinkingRulesRegressionTests: XCTestCase {
     func testMistralGateSendsOnlyRootEffort() {
         let m = model("mistral-large-latest", effortValues: ["low", "high"])
         for level in [ThinkingLevel.off, .low, .high, .max] {
-            let body = inject(model: m, level: level)
+            let body = inject(model: m, level: level, isMistral: true)
             XCTAssertNil(body["reasoning"], "Mistral must never receive the nested reasoning object (422 extra_forbidden)")
             if level.isEnabled {
                 XCTAssertEqual(body["reasoning_effort"] as? String, "high",
