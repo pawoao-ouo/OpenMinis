@@ -334,18 +334,20 @@ object ThinkingRuleResolver {
      * Collapses to the three values OpenAI-compatible endpoints actually
      * document — an invented tier is a 4xx on a strict enum. Null = omit.
      */
+    /**
+     * [thinking-blocks] Only PROVEN values reach the wire. Live 2026-11-29:
+     * api.mistral.ai accepts exactly ["high","none"] and 400s
+     * low/medium/max/minimal/xhigh, so with no declared tiers every enabled
+     * level emits "high". A declared set is the only thing we snap to.
+     */
     fun capabilityEffort(level: ThinkingLevel, declared: List<String>?): String? {
+        if (!level.isEnabled) return null
         val tiers = declared?.map { it.lowercase() }?.toSet().orEmpty()
-        fun pick(candidates: List<String>): String? =
-            if (tiers.isEmpty()) candidates.firstOrNull()
-            else candidates.firstOrNull { tiers.contains(it) }
-        return when (level) {
-            ThinkingLevel.OFF -> null
-            ThinkingLevel.LOW, ThinkingLevel.MEDIUM -> pick(listOf("low", "high"))
-            ThinkingLevel.HIGH -> pick(listOf("high", "low"))
-            ThinkingLevel.XHIGH -> pick(listOf("high"))
-            ThinkingLevel.MAX, ThinkingLevel.ULTRA -> pick(listOf("max", "high"))
+        if (tiers.isEmpty()) return "high"
+        for (candidate in listOf("high", "medium", "low", "max", "minimal")) {
+            if (tiers.contains(candidate)) return candidate
         }
+        return null
     }
 
     private fun emit(
@@ -358,6 +360,10 @@ object ThinkingRuleResolver {
         // (never an invented off tier, which a strict enum rejects).
         if (ctx.acceptsRootReasoningEffort) {
             if (!ctx.level.isEnabled) return (null, null)
+            // [thinking-blocks] Endpoint knows the key ≠ this model does:
+            // api.mistral.ai answers 400 "reasoning_effort is not enabled for
+            // this model" for codestral-latest. Omit for non-reasoning models.
+            if (ctx.supportsReasoning == false) return (null, null)
             val tier = capabilityEffort(ctx.level, ctx.declaredEffortValues)
                 ?: return (null, null)
             body.put("reasoning_effort", tier)

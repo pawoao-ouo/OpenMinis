@@ -1390,6 +1390,23 @@ final class OpenAIProvider: LLMProvider {
             }
         }
 
+        // [thinking-blocks] Same field fallback chain the streaming path uses.
+        // The non-streaming branch (model-use, quick test, compaction) used to
+        // report no thinking at all, so a one-shot call looked like the model
+        // never reasoned even when the response carried it.
+        var sawProseReasoning = false
+        for key in ["reasoning_content", "reasoning", "reasoning_text"] {
+            if let t = message[key] as? String, !t.isEmpty {
+                thinking += t
+                sawProseReasoning = true
+            }
+        }
+        // Same dedupe as the stream path: only fall back to the structured
+        // array when no prose field carried this response's reasoning.
+        if !sawProseReasoning {
+            thinking += ContentBlockSplitter.reasoningDetailsText(message["reasoning_details"])
+        }
+
         // OpenRouter returns images in a separate "images" field on the message
         if let images = message["images"] as? [[String: Any]] {
             for img in images {

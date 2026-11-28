@@ -424,24 +424,26 @@ enum ThinkingRuleResolver {
     /// per-provider capability path.
     ///
     /// Deliberately NOT `wireEffort`: that ladder is calibrated for vendors
-    /// whose enum the catalog describes (medium/xhigh are real there), while
-    /// this path is used precisely when nothing is known about the endpoint.
-    /// An invented tier is a 4xx on a strict enum, so the mapping collapses to
-    /// the three values OpenAI-compatible endpoints actually document, and
-    /// `nil` means "no tier is safe — omit rather than guess".
+    /// whose enum the catalog describes, and this path is used precisely when
+    /// nothing is known about the endpoint. An invented tier is a 4xx on a
+    /// strict enum, so the mapping only emits a value that was PROVEN on the
+    /// wire, and `nil` means "no tier is safe — omit rather than guess".
+    ///
+    /// [thinking-blocks] Live proof (2026-11-29, api.mistral.ai): the endpoint
+    /// accepts EXACTLY ["high", "none"] — `low`, `medium`, `max`, `minimal` and
+    /// `xhigh` all answer 400 "reasoning_effort X is not supported for this
+    /// model". An earlier version mapped low/medium→"low", which would 400 for
+    /// every user who left the default tier. So: any enabled level sends
+    /// "high"; only when the catalog DECLARES tiers do we snap to one of them.
     static func capabilityEffort(for level: ThinkingLevel, declared: [String]?) -> String? {
+        guard level.isEnabled else { return nil }
         let tiers = Set((declared ?? []).map { $0.lowercased() })
-        func pick(_ candidates: [String]) -> String? {
-            guard !tiers.isEmpty else { return candidates.first }
-            return candidates.first(where: { tiers.contains($0) })
+        guard !tiers.isEmpty else { return "high" }
+        // Declared enum: never invent — snap onto the strongest tier it owns.
+        for candidate in ["high", "medium", "low", "max", "minimal"] where tiers.contains(candidate) {
+            return candidate
         }
-        switch level {
-        case .off:              return nil
-        case .low, .medium:     return pick(["low", "high"])
-        case .high:             return pick(["high", "low"])
-        case .xhigh:            return pick(["high"])
-        case .max, .ultra:      return pick(["max", "high"])
-        }
+        return nil
     }
 
     private static func emit(
@@ -461,6 +463,18 @@ enum ThinkingRuleResolver {
                 gateEvents.append(ThinkingGateEvent(
                     id: "provider-accepts-root-effort", evidence: .endpointCapability,
                     verdict: "off-omit"))
+                return (nil, nil)
+            }
+            // [thinking-blocks] The flag says the ENDPOINT knows the key; it does
+            // not say THIS MODEL does. Live proof (api.mistral.ai, 2026-11-29):
+            // `codestral-latest` answers 400 "reasoning_effort is not enabled for
+            // this model", while magistral/mistral-medium/small accept it. The
+            // catalog's `reasoning` bit is exactly that distinction, so a
+            // non-reasoning model omits rather than 400s the whole turn.
+            guard ctx.supportsReasoning != false else {
+                gateEvents.append(ThinkingGateEvent(
+                    id: "provider-accepts-root-effort", evidence: .modelCapability,
+                    verdict: "non-reasoning-model-omit"))
                 return (nil, nil)
             }
             let requested = Self.capabilityEffort(for: ctx.level, declared: ctx.declaredEffortValues)

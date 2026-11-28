@@ -432,7 +432,30 @@ final class OpenAIAgentProvider: AgentProvider, ProviderStreamCancellable {
                             reasoningContent += rc
                             if !rc.isEmpty { continuation.yield(.thinkingDelta(rc)) }
                         }
-                        if sawReasoningField { sawReasoningFieldEver = true }
+                        // [thinking-blocks] `reasoning_text`: Copilot's spelling.
+                        if let rt = delta["reasoning_text"] as? String, !rt.isEmpty {
+                            sawReasoningField = true
+                            reasoningContent += rt
+                            if thinkingLevel.isEnabled { continuation.yield(.thinkingDelta(rt)) }
+                        }
+                        // [thinking-blocks] `reasoning_details`: the OpenRouter /
+                        // Vercel structured shape — an ARRAY of {type, text|summary}
+                        // parts. The interleaved-field branch above only reads it
+                        // when the value is a STRING, so the array form was dropped
+                        // before reaching the UI.
+                        //
+                        // Gated on !sawReasoningField: OpenRouter sends
+                        // `reasoning_details` AND a prose field in the same chunk,
+                        // and reading both doubles the bubble (upstream carries the
+                        // same dedupe for the same reason).
+                        if !sawReasoningField {
+                            let detailsText = ContentBlockSplitter.reasoningDetailsText(delta["reasoning_details"])
+                            if !detailsText.isEmpty {
+                                sawReasoningField = true
+                                reasoningContent += detailsText
+                                if thinkingLevel.isEnabled { continuation.yield(.thinkingDelta(detailsText)) }
+                            }
+                        }
 
                         // [thinking-blocks] `content` may be a plain string OR a
                         // list of content blocks. Mistral-hosted DeepSeek sends
@@ -453,6 +476,10 @@ final class OpenAIAgentProvider: AgentProvider, ProviderStreamCancellable {
                                 continuation.yield(.thinkingDelta(contentSplit.thinking))
                             }
                         }
+                        // Fold the content-block path into the same "did this turn
+                        // carry thinking" flag the diagnostics read. Done AFTER the
+                        // split so a thinking-only delta is not lost.
+                        if sawReasoningField { sawReasoningFieldEver = true }
                         // Text delta — route through the think-prefix parser so
                         // models that embed reasoning in content (MiniMax
                         // M-series, Qwen, DeepSeek via OpenRouter, etc.) stream

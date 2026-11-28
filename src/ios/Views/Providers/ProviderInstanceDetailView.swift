@@ -247,7 +247,8 @@ struct ProviderInstanceDetailView: View {
                                 customUserAgent: instance.customUserAgent,
                                 azureMode: instance.azureMode,
                                 samplingDefaults: instance.samplingDefaults,
-                                customHeaders: instance.customHeaders
+                                customHeaders: instance.customHeaders,
+                                acceptsRootReasoningEffort: instance.acceptsRootReasoningEffort
                             )
                             store.updateInstance(newInstance)
                         }

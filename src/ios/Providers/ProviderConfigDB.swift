@@ -145,6 +145,7 @@ actor ProviderConfigDB {
                     azure_mode               INTEGER NOT NULL DEFAULT 0,
                     sampling_defaults        TEXT,
                     custom_headers           TEXT,
+                    accepts_root_reasoning_effort INTEGER NOT NULL DEFAULT 0,
                     is_enabled               INTEGER NOT NULL DEFAULT 1,
                     sort_order               INTEGER NOT NULL DEFAULT 0,
                     secret_blob              TEXT,
@@ -299,6 +300,13 @@ actor ProviderConfigDB {
             exec(db: db, "ALTER TABLE provider_instances ADD COLUMN custom_headers TEXT")
             logger.info("[v3] schema repair: added missing column custom_headers")
         }
+        // [thinking-blocks] Per-provider root reasoning_effort capability.
+        // Same idempotent backstop: without the column the SELECT/INSERT below
+        // fail to prepare and the toggle silently resets on cold start.
+        if !existing.contains("accepts_root_reasoning_effort") {
+            exec(db: db, "ALTER TABLE provider_instances ADD COLUMN accepts_root_reasoning_effort INTEGER NOT NULL DEFAULT 0")
+            logger.info("[v3] schema repair: added missing column accepts_root_reasoning_effort")
+        }
     }
 
     /// Add `removed_members_json` / `added_members_json` to provider_model_groups
@@ -397,7 +405,8 @@ actor ProviderConfigDB {
                    append_v1_suffix, image_endpoint_mode, image_endpoint_resolved,
                    is_enabled, sort_order, secret_blob, secret_kind,
                    secret_updated_at, created_at, updated_at, extras_json,
-                   custom_user_agent, azure_mode, sampling_defaults, custom_headers
+                   custom_user_agent, azure_mode, sampling_defaults, custom_headers,
+                   accepts_root_reasoning_effort
             FROM provider_instances
             ORDER BY sort_order ASC, created_at ASC
         """
@@ -425,6 +434,7 @@ actor ProviderConfigDB {
                 "azure_mode": sqlite3_column_int(stmt, 17) != 0,
                 "sampling_defaults": Self.optText(stmt, 18) as Any,
                 "custom_headers": Self.optText(stmt, 19) as Any,
+                "accepts_root_reasoning_effort": sqlite3_column_int(stmt, 20) != 0,
             ])
         }
         return rows
@@ -626,6 +636,7 @@ actor ProviderConfigDB {
                     Self.stampComponent(row["created_at"] as? Double),
                     Self.stampComponent(row["custom_user_agent"] as? String),
                     Self.stampComponent(row["azure_mode"] as? Bool),
+                    Self.stampComponent(row["accepts_root_reasoning_effort"] as? Bool),
                 ].joined(separator: "\u{1}"), priorTs)
             }
         }
@@ -752,6 +763,7 @@ actor ProviderConfigDB {
                 // bump updated_at like every other instance field.
                 Self.stampComponent(Self.jsonString(inst.samplingDefaults)),
                 Self.stampComponent(Self.sortedHeaderString(inst.customHeaders)),
+                Self.stampComponent(inst.acceptsRootReasoningEffort),
             ].joined(separator: "\u{1}")
             let instanceUpdatedAt = priorInstanceStamps[inst.id].map {
                 $0.fingerprint == instanceFingerprint ? $0.updatedAt : now
@@ -778,7 +790,8 @@ actor ProviderConfigDB {
                 customUserAgent: inst.customUserAgent,
                 azureMode: inst.azureMode,
                 samplingDefaultsJson: Self.jsonString(inst.samplingDefaults),
-                customHeadersJson: Self.jsonString(inst.customHeaders)
+                customHeadersJson: Self.jsonString(inst.customHeaders),
+                acceptsRootReasoningEffort: inst.acceptsRootReasoningEffort
             )
         }
 
@@ -1059,7 +1072,9 @@ actor ProviderConfigDB {
                     $0.data(using: .utf8)
                 }.flatMap {
                     try? JSONDecoder().decode([String: String].self, from: $0)
-                } ?? [:]
+                } ?? [:],
+                // [thinking-blocks] Root reasoning_effort capability.
+                acceptsRootReasoningEffort: (row["accepts_root_reasoning_effort"] as? Bool) ?? false
             )
             instances.append(inst)
         }
@@ -1544,7 +1559,8 @@ actor ProviderConfigDB {
         customUserAgent: String?,
         azureMode: Bool = false,
         samplingDefaultsJson: String? = nil,
-        customHeadersJson: String? = nil
+        customHeadersJson: String? = nil,
+        acceptsRootReasoningEffort: Bool = false
     ) {
         guard let db else { return }
         let sql = """
@@ -1553,8 +1569,8 @@ actor ProviderConfigDB {
              append_v1_suffix, image_endpoint_mode, image_endpoint_resolved,
              is_enabled, sort_order, secret_blob, secret_kind, secret_updated_at,
              created_at, updated_at, extras_json, custom_user_agent, azure_mode,
-             sampling_defaults, custom_headers)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+             sampling_defaults, custom_headers, accepts_root_reasoning_effort)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
@@ -1579,6 +1595,7 @@ actor ProviderConfigDB {
         sqlite3_bind_int(stmt, 18, azureMode ? 1 : 0)
         Self.bindOpt(stmt, 19, samplingDefaultsJson)
         Self.bindOpt(stmt, 20, customHeadersJson)
+        sqlite3_bind_int(stmt, 21, acceptsRootReasoningEffort ? 1 : 0)
         sqlite3_step(stmt)
     }
 

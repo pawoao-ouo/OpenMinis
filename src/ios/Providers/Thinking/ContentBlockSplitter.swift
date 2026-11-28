@@ -79,6 +79,28 @@ enum ContentBlockSplitter {
         return ""
     }
 
+    /// [thinking-blocks] OpenRouter / Vercel-style `reasoning_details`: an ARRAY
+    /// of typed parts (`reasoning.text` / `reasoning.summary` / `reasoning.encrypted`).
+    /// Only the human-readable text and summary carry prose; encrypted parts are
+    /// signatures to replay, never display. Returns "" for any other shape, so a
+    /// provider that puts a plain string here keeps its existing path.
+    static func reasoningDetailsText(_ raw: Any?) -> String {
+        guard let parts = raw as? [[String: Any]] else { return "" }
+        var out = ""
+        for part in parts {
+            let type = (part["type"] as? String ?? "").lowercased()
+            switch type {
+            case "reasoning.text", "reasoning.summary", "text", "summary":
+                if let t = part["text"] as? String { out += t }
+                else if let t = part["summary"] as? String { out += t }
+            default:
+                // reasoning.encrypted: a signature blob, not prose.
+                break
+            }
+        }
+        return out
+    }
+
     static func split(_ raw: Any?) -> Split {
         var out = Split()
         guard let raw else { return out }

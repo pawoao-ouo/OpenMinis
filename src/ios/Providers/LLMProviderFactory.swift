@@ -224,6 +224,7 @@ enum LLMProviderFactory {
             // apiKey/manual-token branches — without it this instance's
             // user-authored thinking rules silently never load.
             provider.providerInstanceId = instance.id
+            provider.acceptsRootReasoningEffort = instance.acceptsRootReasoningEffort
             return provider
         }
     }
@@ -244,6 +245,7 @@ enum LLMProviderFactory {
         ]
         provider.useOpenRouterCompat = true
         provider.providerInstanceId = instance.id
+        provider.acceptsRootReasoningEffort = instance.acceptsRootReasoningEffort
         return applyCustomHeaders(applyCustomUserAgent(provider, instance: instance), instance: instance, extraHeaders: extraHeaders)
     }
 
@@ -262,12 +264,14 @@ enum LLMProviderFactory {
             let provider = OpenAIProvider(apiKey: key, model: model, customBaseURL: customBase, appendV1Suffix: appendV1)
             provider.forceResponsesAPI = true
             provider.providerInstanceId = instance.id
+            provider.acceptsRootReasoningEffort = instance.acceptsRootReasoningEffort
             return applyCustomHeaders(applyAzure(applyCustomUserAgent(provider, instance: instance), instance: instance), instance: instance, extraHeaders: extraHeaders)
         case .oauth:
             if let manualToken = ProviderKeychainHelper.loadOAuthString(instanceId: instance.id, account: "manual-oauth-token") {
                 let provider = OpenAIProvider(apiKey: manualToken, model: model, customBaseURL: customBase, appendV1Suffix: appendV1)
                 provider.forceResponsesAPI = true
                 provider.providerInstanceId = instance.id
+                provider.acceptsRootReasoningEffort = instance.acceptsRootReasoningEffort
                 return applyCustomHeaders(applyCustomUserAgent(provider, instance: instance), instance: instance, extraHeaders: extraHeaders)
             }
             let iid = instance.id
@@ -280,6 +284,7 @@ enum LLMProviderFactory {
             provider.forceResponsesAPI = true
             provider.codexAccountId = CodexOAuthManager.shared.accountId(instanceId: iid)
             provider.providerInstanceId = instance.id
+            provider.acceptsRootReasoningEffort = instance.acceptsRootReasoningEffort
             return provider
         }
     }
@@ -300,6 +305,7 @@ enum LLMProviderFactory {
             let key = ProviderKeychainHelper.loadAPIKey(instanceId: instance.id) ?? ""
             let provider = OpenAIProvider(apiKey: key, model: model, customBaseURL: customBase, appendV1Suffix: appendV1)
             provider.providerInstanceId = instance.id
+            provider.acceptsRootReasoningEffort = instance.acceptsRootReasoningEffort
             return applyCustomHeaders(applyCustomUserAgent(provider, instance: instance), instance: instance, extraHeaders: extraHeaders)
         case .oauth:
             let iid = instance.id
@@ -310,6 +316,7 @@ enum LLMProviderFactory {
             provider.customBaseURL = customBase
             provider.appendV1Suffix = appendV1
             provider.providerInstanceId = instance.id
+            provider.acceptsRootReasoningEffort = instance.acceptsRootReasoningEffort
             return provider
         }
     }
@@ -323,11 +330,13 @@ enum LLMProviderFactory {
             let key = ProviderKeychainHelper.loadAPIKey(instanceId: instance.id) ?? ""
             let provider = OpenAIProvider(apiKey: key, model: model, customBaseURL: customBase, appendV1Suffix: appendV1)
             provider.providerInstanceId = instance.id
+            provider.acceptsRootReasoningEffort = instance.acceptsRootReasoningEffort
             return applyCustomHeaders(applyCustomUserAgent(provider, instance: instance), instance: instance, extraHeaders: extraHeaders)
         case .oauth:
             if let manualToken = ProviderKeychainHelper.loadOAuthString(instanceId: instance.id, account: "manual-oauth-token") {
                 let provider = OpenAIProvider(apiKey: manualToken, model: model, customBaseURL: customBase, appendV1Suffix: appendV1)
                 provider.providerInstanceId = instance.id
+                provider.acceptsRootReasoningEffort = instance.acceptsRootReasoningEffort
                 return applyCustomHeaders(applyCustomUserAgent(provider, instance: instance), instance: instance, extraHeaders: extraHeaders)
             }
             let iid = instance.id
@@ -338,6 +347,7 @@ enum LLMProviderFactory {
             provider.customBaseURL = customBase
             provider.appendV1Suffix = appendV1
             provider.providerInstanceId = instance.id
+            provider.acceptsRootReasoningEffort = instance.acceptsRootReasoningEffort
             return provider
         }
     }

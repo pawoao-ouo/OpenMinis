@@ -41,6 +41,7 @@ struct ProvidersCollection: ConfigCollection {
             enabled(for: id),
             customBaseURL(for: id),
             customUserAgent(for: id),
+            acceptsRootReasoningEffort(for: id),
             appendV1Suffix(for: id),
             imageEndpointMode(for: id),
             // [T-minis-config-provider-add] API key is now WRITABLE (literal or
@@ -305,6 +306,32 @@ struct ProvidersCollection: ConfigCollection {
                     // image endpoint on next call.
                     $0.imageEndpointResolved = nil
                 }
+            }
+        )
+    }
+
+    /// [thinking-blocks] Per-provider capability: this endpoint accepts a ROOT
+    /// `reasoning_effort` string. Default false keeps every existing instance's
+    /// request body byte-identical. Only meaningful for OpenAI-compatible types;
+    /// Anthropic/Gemini have their own thinking wiring.
+    private func acceptsRootReasoningEffort(for id: String) -> ConfigField {
+        ClosureField(
+            path: "providers.\(id).acceptsRootReasoningEffort",
+            displayName: "Send reasoning_effort",
+            description: "Send thinking strength as a root-level reasoning_effort field. Turn on when a model thinks but the app shows no thinking and the endpoint accepts that key (Mistral, OpenAI-compatible relays). Thinking off sends nothing.",
+            valueSchema: .bool,
+            risk: .normal, revertable: true,
+            reader: { [self] in
+                guard let inst = instance(id) else { return .null }
+                return .bool(inst.acceptsRootReasoningEffort)
+            },
+            writer: { [self] v in
+                guard case .bool(let on) = v else { throw ConfigError.typeMismatch(expected: "bool") }
+                guard let inst = instance(id) else { throw ConfigError.invalidValue("Provider not found") }
+                guard inst.supportsRootReasoningEffortSetting else {
+                    throw ConfigError.invalidValue("Only OpenAI-compatible providers take a root reasoning_effort. Anthropic/Gemini use their own thinking parameters.")
+                }
+                try mutate(id) { $0.acceptsRootReasoningEffort = on }
             }
         )
     }

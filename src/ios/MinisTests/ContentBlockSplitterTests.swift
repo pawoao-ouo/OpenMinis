@@ -123,15 +123,29 @@ final class ContentBlockSplitterTests: XCTestCase {
         XCTAssertNil(body(ctx(level: .off, cap: true, mistral: true))["reasoning_effort"])
     }
 
-    /// The three tiers the path is allowed to use.
+    /// [thinking-blocks] Only PROVEN values go on the wire.
+    ///
+    /// Live 2026-11-29, api.mistral.ai accepts exactly ["high","none"] and 400s
+    /// low/medium/max/minimal/xhigh. So with no declared tiers, every enabled
+    /// level must produce "high" — the earlier low→"low" mapping would have
+    /// broken every user who left the default tier.
     func testCapabilityEffortMapping() {
         XCTAssertNil(ThinkingRuleResolver.capabilityEffort(for: .off, declared: nil))
-        XCTAssertEqual(ThinkingRuleResolver.capabilityEffort(for: .low, declared: nil), "low")
-        XCTAssertEqual(ThinkingRuleResolver.capabilityEffort(for: .medium, declared: nil), "low")
+        XCTAssertEqual(ThinkingRuleResolver.capabilityEffort(for: .low, declared: nil), "high")
+        XCTAssertEqual(ThinkingRuleResolver.capabilityEffort(for: .medium, declared: nil), "high")
         XCTAssertEqual(ThinkingRuleResolver.capabilityEffort(for: .high, declared: nil), "high")
-        XCTAssertEqual(ThinkingRuleResolver.capabilityEffort(for: .max, declared: nil), "max")
-        // Declared sets win; an undeclared max must not be invented.
+        XCTAssertEqual(ThinkingRuleResolver.capabilityEffort(for: .max, declared: nil), "high")
+        // A declared set is the only thing we snap to; never invent a tier.
         XCTAssertEqual(ThinkingRuleResolver.capabilityEffort(for: .max, declared: ["low", "high"]), "high")
-        XCTAssertNil(ThinkingRuleResolver.capabilityEffort(for: .xhigh, declared: ["low", "medium"]))
+        XCTAssertNil(ThinkingRuleResolver.capabilityEffort(for: .high, declared: ["low", "medium"]))
+    }
+
+    /// A non-reasoning model must omit the key even when the endpoint takes it:
+    /// `codestral-latest` answers 400 "reasoning_effort is not enabled for this
+    /// model" (live, 2026-11-29).
+    func testFlagOmitsForNonReasoningModel() {
+        var c = ctx(level: .high, cap: true, mistral: true)
+        c.supportsReasoning = false
+        XCTAssertNil(body(c)["reasoning_effort"])
     }
 }

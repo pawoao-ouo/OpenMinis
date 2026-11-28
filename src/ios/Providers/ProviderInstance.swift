@@ -83,10 +83,13 @@ struct ProviderInstance: Identifiable, Codable, Hashable {
         imageEndpointResolved: ImageEndpointMode? = nil,
         customUserAgent: String? = nil,
         azureMode: Bool = false,
-        acceptsRootReasoningEffort: Bool = false,
         unknownProviderTypeRaw: String? = nil,
         samplingDefaults: SamplingConfig? = nil,
-        customHeaders: [String: String] = [:]
+        customHeaders: [String: String] = [:],
+        // [thinking-blocks] Declared LAST on purpose: Swift requires call-site
+        // argument order to match this list, and every existing caller already
+        // ends at customHeaders — appending keeps all of them compiling.
+        acceptsRootReasoningEffort: Bool = false
     ) {
         self.id = id
         self.label = label
