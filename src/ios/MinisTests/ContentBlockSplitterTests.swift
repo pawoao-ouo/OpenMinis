@@ -113,9 +113,15 @@ final class ContentBlockSplitterTests: XCTestCase {
     }
 
     /// The bug: Mistral's `omitEverything` rule silenced the endpoint.
-    func testFlagSendsReasoningEffortDespiteMistralRule() {
-        XCTAssertNil(body(ctx(level: .high, cap: false, mistral: true))["reasoning_effort"])
+    ///
+    /// [thinking-blocks] Now fixed for BOTH paths: the built-in rule itself
+    /// sends `high` (no toggle needed, so existing users get thinking on the
+    /// next launch), and the explicit provider flag still wins where present.
+    func testMistralBuiltinRuleSendsRootEffort() {
+        XCTAssertEqual(body(ctx(level: .high, cap: false, mistral: true))["reasoning_effort"] as? String, "high")
         XCTAssertEqual(body(ctx(level: .high, cap: true, mistral: true))["reasoning_effort"] as? String, "high")
+        // Off must still send nothing at all.
+        XCTAssertNil(body(ctx(level: .off, cap: false, mistral: true))["reasoning_effort"])
     }
 
     /// Off must send NOTHING, never an invented off tier.
@@ -140,12 +146,16 @@ final class ContentBlockSplitterTests: XCTestCase {
         XCTAssertNil(ThinkingRuleResolver.capabilityEffort(for: .high, declared: ["low", "medium"]))
     }
 
-    /// A non-reasoning model must omit the key even when the endpoint takes it:
-    /// `codestral-latest` answers 400 "reasoning_effort is not enabled for this
-    /// model" (live, 2026-11-29).
-    func testFlagOmitsForNonReasoningModel() {
+    /// [thinking-blocks] The catalog's `reasoning` bit does NOT gate the field.
+    ///
+    /// Live 2026-11-29: api.mistral.ai returns real thinking blocks for
+    /// mistral-large-latest and devstral-latest even though the bundled catalog
+    /// marks both `reasoning: false`. Trusting that bit would suppress working
+    /// models; a model that truly rejects the key 400s and the request layer
+    /// retries once with thinking stripped.
+    func testStaleCatalogFlagDoesNotSuppressMistral() {
         var c = ctx(level: .high, cap: true, mistral: true)
         c.supportsReasoning = false
-        XCTAssertNil(body(c)["reasoning_effort"])
+        XCTAssertEqual(body(c)["reasoning_effort"] as? String, "high")
     }
 }

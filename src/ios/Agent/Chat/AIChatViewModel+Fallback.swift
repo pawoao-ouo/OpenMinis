@@ -190,6 +190,11 @@ extension AIChatViewModel {
             "unknown", "unrecognized", "unrecognised", "unsupported",
             "not allowed", "not permitted", "extra inputs", "additional properties",
             "invalid parameter", "invalid argument",
+            // [thinking-blocks] Mistral rejects per-model, not per-parameter:
+            //   "reasoning_effort is not enabled for this model"
+            //   "reasoning_effort low is not supported for this model"
+            // Both mean "strip it and retry", exactly like the unknown-param case.
+            "not enabled", "not supported",
         ]
         return thinkingTokens.contains { text.contains($0) }
             && rejectionTokens.contains { text.contains($0) }

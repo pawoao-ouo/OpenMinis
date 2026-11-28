@@ -360,14 +360,31 @@ object ThinkingRuleResolver {
         // (never an invented off tier, which a strict enum rejects).
         if (ctx.acceptsRootReasoningEffort) {
             if (!ctx.level.isEnabled) return (null, null)
-            // [thinking-blocks] Endpoint knows the key ≠ this model does:
-            // api.mistral.ai answers 400 "reasoning_effort is not enabled for
-            // this model" for codestral-latest. Omit for non-reasoning models.
-            if (ctx.supportsReasoning == false) return (null, null)
+            // [thinking-blocks] NOT gated on the catalog's reasoning bit:
+            // api.mistral.ai returns thinking for mistral-large/devstral even
+            // though the bundled catalog marks them reasoning=false. A model
+            // that truly rejects the key 400s and the request layer retries
+            // once with thinking stripped.
             val tier = capabilityEffort(ctx.level, ctx.declaredEffortValues)
                 ?: return (null, null)
             body.put("reasoning_effort", tier)
             return (tier, tier)
+        }
+
+        // [thinking-blocks] Mistral's own API takes a ROOT reasoning_effort. The
+        // 422 behind `mistral-official` rejected the NESTED reasoning:{effort}
+        // object, a different key. Live 2026-11-29: only ["high","none"] are
+        // accepted; codestral 400s "not enabled for this model". Emit high only,
+        // and only for catalog-declared reasoning models. Off stays omitted.
+        // Scoped to the `mistral-official` verdict itself (OmitEverything): a
+        // user-authored rule that matched first must keep winning.
+        val userRuleWins = ctx.userRules.any { it.scope.matches(ctx.modelId) }
+        if (ctx.isMistral && !userRuleWins && format is ThinkingWireFormat.OmitEverything) {
+            // No catalog gate: mistral-large/devstral are marked reasoning=false
+            // yet return thinking with reasoning_effort=high (live 2026-11-29).
+            if (!ctx.level.isEnabled) return (null, null)
+            body.put("reasoning_effort", "high")
+            return ("high" to "high")
         }
 
         val lid = ctx.modelId.lowercase()

@@ -465,18 +465,14 @@ enum ThinkingRuleResolver {
                     verdict: "off-omit"))
                 return (nil, nil)
             }
-            // [thinking-blocks] The flag says the ENDPOINT knows the key; it does
-            // not say THIS MODEL does. Live proof (api.mistral.ai, 2026-11-29):
-            // `codestral-latest` answers 400 "reasoning_effort is not enabled for
-            // this model", while magistral/mistral-medium/small accept it. The
-            // catalog's `reasoning` bit is exactly that distinction, so a
-            // non-reasoning model omits rather than 400s the whole turn.
-            guard ctx.supportsReasoning != false else {
-                gateEvents.append(ThinkingGateEvent(
-                    id: "provider-accepts-root-effort", evidence: .modelCapability,
-                    verdict: "non-reasoning-model-omit"))
-                return (nil, nil)
-            }
+            // [thinking-blocks] Deliberately NOT gated on the catalog's
+            // `reasoning` bit. Live 2026-11-29: api.mistral.ai returns thinking
+            // blocks for mistral-large-latest and devstral-latest even though the
+            // bundled catalog marks both `reasoning: false` — the flag is stale
+            // in both directions, so trusting it would suppress working models.
+            // A model that truly rejects the key answers 400 and the request
+            // layer strips thinking and retries once (errorImplicatesUnknown
+            // ThinkingParam), so the downside is bounded.
             let requested = Self.capabilityEffort(for: ctx.level, declared: ctx.declaredEffortValues)
             guard let requested else {
                 gateEvents.append(ThinkingGateEvent(
@@ -489,6 +485,41 @@ enum ThinkingRuleResolver {
                 id: "provider-accepts-root-effort", evidence: .endpointCapability,
                 verdict: "emit:\(requested)"))
             return (requested, requested)
+        }
+
+        // [thinking-blocks] Mistral's own API DOES take a root reasoning_effort.
+        // The 422 that produced the `mistral-official` omitEverything rule
+        // rejected the NESTED `reasoning:{effort}` object — a different key.
+        // Live 2026-11-29 on api.mistral.ai:
+        //   · magistral / medium / small accept `high` and return content blocks
+        //     carrying the thinking; without the field reasoning_tokens=0.
+        //   · low/medium/max/minimal/xhigh 400 "supported values: [high, none]".
+        //   · codestral 400s "reasoning_effort is not enabled for this model".
+        // So: emit exactly `high` whenever thinking is on. Off stays omitted,
+        // which is byte-identical to today. A model that rejects the key
+        // self-heals (one 400, retried with thinking stripped).
+        // Scoped to the `mistral-official` verdict ITSELF: neither a user rule
+        // nor the provider-default fallback may be rewritten by this branch. A
+        // user who wrote their own rule for a Mistral model keeps control.
+        let userRuleWins = ctx.userRules.contains { $0.scope.matches(ctx.modelId) }
+        if ctx.isMistral, !userRuleWins, case .omitEverything = format {
+            // No catalog gate here either — mistral-large-latest/devstral-latest
+            // are marked `reasoning: false` yet return real thinking blocks with
+            // `reasoning_effort: high` (live 2026-11-29). Models that truly
+            // reject the key (codestral, ministral) 400 with "not enabled for
+            // this model", which the request layer self-heals by retrying once
+            // with thinking off.
+            guard ctx.level.isEnabled else {
+                gateEvents.append(ThinkingGateEvent(
+                    id: "mistral-root-effort", evidence: .endpointIdentity,
+                    verdict: "off-omit"))
+                return (nil, nil)
+            }
+            body["reasoning_effort"] = "high"
+            gateEvents.append(ThinkingGateEvent(
+                id: "mistral-root-effort", evidence: .endpointIdentity,
+                verdict: "emit:high"))
+            return ("high", "high")
         }
 
         // [T-thinking-off-explicit] Strict-enum families never receive an off tier:

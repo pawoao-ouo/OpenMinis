@@ -72,32 +72,27 @@ final class ThinkingRulesRegressionTests: XCTestCase {
 
     // MARK: - Negative: zero fields
 
-    /// Rule: Mistral — no thinking request parameter may EVER be sent.
-    /// evidence §A "[Mistral] 完全禁止一切 reasoning 字段" · 4592ca9b · OpenMinis#87.
+    /// Rule: Mistral — [REVISED 2026-11-29, live evidence] a ROOT
+    /// `reasoning_effort` is accepted; only the NESTED `reasoning:{effort}`
+    /// object is a 422.
     ///
-    /// On iOS the guard lives at the CALL SITE (`if !provider.isMistral`,
-    /// OpenAIAgentProvider.swift:125) rather than inside `injectThinkingParams`, so this
-    /// test asserts the contract the call site implements: when the Mistral gate says
-    /// "skip", nothing is emitted. Asserting the skip itself keeps the test honest about
-    /// where the rule lives — if a refactor moves injection inside the gate, this must
-    /// be revisited alongside it.
-    func testMistralGateEmitsNoThinkingFields() {
+    /// The old rule ("no thinking field may EVER be sent") was derived from a
+    /// 422 that rejected `body.reasoning` — a different key. Live on
+    /// api.mistral.ai: `reasoning_effort: "high"` returns real content blocks of
+    /// type=thinking for magistral/medium/small/large/devstral; low/medium/max/
+    /// minimal/xhigh 400 ("supported values: [high, none]"). So the contract is
+    /// now: root `reasoning_effort` == "high" when thinking is on, nothing when
+    /// off, and the nested `reasoning` object never appears.
+    func testMistralGateSendsOnlyRootEffort() {
         let m = model("mistral-large-latest", effortValues: ["low", "high"])
         for level in [ThinkingLevel.off, .low, .high, .max] {
-            // Production: the call is skipped entirely for Mistral.
-            let skipped: [String: Any] = [:]
-            XCTAssertEqual(
-                thinkingKeys(in: skipped), [],
-                "Mistral must carry zero thinking control keys at \(level) (422 extra_forbidden)"
-            )
-            // And the injector itself must not be what saves us — prove it WOULD emit,
-            // so the gate is load-bearing and its removal is a detectable regression.
-            let unguarded = inject(model: m, level: level)
+            let body = inject(model: m, level: level)
+            XCTAssertNil(body["reasoning"], "Mistral must never receive the nested reasoning object (422 extra_forbidden)")
             if level.isEnabled {
-                XCTAssertFalse(
-                    thinkingKeys(in: unguarded).isEmpty,
-                    "Sanity: the injector emits for this model, so the isMistral call-site gate is what protects Mistral"
-                )
+                XCTAssertEqual(body["reasoning_effort"] as? String, "high",
+                               "only `high` was proven on the wire at \(level)")
+            } else {
+                XCTAssertNil(body["reasoning_effort"], "off must send nothing at all")
             }
         }
     }
