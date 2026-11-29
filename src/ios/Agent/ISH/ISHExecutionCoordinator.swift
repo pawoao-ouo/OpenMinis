@@ -657,7 +657,25 @@ actor ISHExecutionCoordinator {
             // 于是 stat 说不存在。App 侧再怎么 mkdir 都补不回来。
             // 挂之前先撤一次，干净的路径不受影响。
             ISHKernel.shared.bindUnmountPath(linuxDir)
-            let err = ISHKernel.shared.bindMountPath(linuxDir, toHostPath: persistDir.path)
+            var err = ISHKernel.shared.bindMountPath(linuxDir, toHostPath: persistDir.path)
+            // [T-ish-mount-verify2] 内核返回 0 不等于真挂上：上一版就是
+            // bindMountPath 说成功、挂载点却没后端（mkdir 报 ENOENT、ln 报 EPERM）。
+            // 用 data/ 下那条 symlink 做实证：不是软链就算失败，撤掉重挂一次。
+            func mountTookEffect() -> Bool {
+                guard let hostDir = resolveHostPath(linuxDir) else { return false }
+                var st = stat()
+                return lstat(hostDir.path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
+            }
+            if err >= 0 && !mountTookEffect() {
+                logger.error("MOUNT [\(idx)] bind returned 0 but no symlink — unbind & retry once")
+                ISHKernel.shared.bindUnmountPath(linuxDir)
+                err = ISHKernel.shared.bindMountPath(linuxDir, toHostPath: persistDir.path)
+                if err >= 0 && !mountTookEffect() {
+                    logger.error("MOUNT [\(idx)] still no backend after retry — treating as FAILED")
+                    ISHKernel.shared.bindUnmountPath(linuxDir)
+                    err = -1
+                }
+            }
             if err < 0 {
                 logger.error("MOUNT [\(idx)] bind mount FAILED: \(linuxDir) -> \(persistDir.path) err=\(err)")
             } else {
