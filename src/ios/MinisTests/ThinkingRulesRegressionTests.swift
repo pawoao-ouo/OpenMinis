@@ -451,4 +451,40 @@ final class ThinkingRulesRegressionTests: XCTestCase {
             "a model that declares no reasoning support must not receive the parameter: \(body)"
         )
     }
+
+    // MARK: - [T-thinking-catalog-veto] 目录 false 可以被本地证据推翻
+
+    /// 病根回归：models.dev 把 mistral-large-latest 标成 `reasoning: false`，实测它照样
+    /// 返回 thinking 块。只认目录位的话上限锁死在 .off —— 思考行不出现、拨了弹回来、
+    /// 请求永远不带 `reasoning_effort`，整条链路看起来"修了没效果"。
+    func testCatalogFalseIsLiftedByModelScopedEvidence() {
+        let entry = ModelEntry(
+            providerInstanceId: "inst-a",
+            model: model("mistral-large-latest", supportsReasoning: false)
+        )
+        XCTAssertEqual(entry.effectiveMaxThinkingLevel, .off,
+                       "没有证据时目录的 false 仍然生效")
+
+        ThinkingRuleCache.shared.setCapabilityEvidence(
+            ["inst-a": ["mistral-large-latest"]], rootEffortInstances: [])
+        defer {
+            ThinkingRuleCache.shared.setCapabilityEvidence([:], rootEffortInstances: [])
+        }
+        XCTAssertEqual(entry.model.supportsReasoning, true,
+                       "有族规则证据时这一位要抬起来，否则 inject 也会被挡住")
+        XCTAssertNotEqual(entry.effectiveMaxThinkingLevel, .off,
+                          "上限必须离开 .off，思考强度那行才会出现")
+        XCTAssertFalse(entry.selectableThinkingLevels.isEmpty,
+                       "等级列表不能是空的")
+    }
+
+    /// 反面：专用模型（-tts / -asr / embedding）绝不能被族规则顺手抬起来，
+    /// 它们收到 effort 参数就是 400。
+    func testDedicatedModelsAreNeverLifted() {
+        for id in ["mimo-v2.5-tts", "gpt-4o-mini-tts", "text-embedding-3-large", "whisper-1"] {
+            XCTAssertTrue(ThinkingRuleResolver.isDedicatedNonReasoningModel(id), id)
+        }
+        XCTAssertFalse(ThinkingRuleResolver.isDedicatedNonReasoningModel("mistral-large-latest"))
+        XCTAssertFalse(ThinkingRuleResolver.isDedicatedNonReasoningModel("magistral-medium-latest"))
+    }
 }

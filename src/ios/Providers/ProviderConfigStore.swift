@@ -754,7 +754,37 @@ final class ProviderConfigStore: ObservableObject {
                 await db.bulkReplace(from: snapshot)
             }
         }
+        // [T-thinking-catalog-veto] 实例/模型/规则任何一处变了，能力证据就要重算。
+        // 放在这里是因为 save() 是所有配置变更的唯一漏斗（UI 开关、minis-config、
+        // 模型列表刷新、iCloud 回流都走它）。
+        rebuildThinkingCapabilityEvidence()
         return true
+    }
+
+    /// 重建"目录可能过时"的正面证据，写进 `ThinkingRuleCache` 供同步读。
+    ///
+    /// 只认两种我们比目录更确定的信号：命中按模型族命名的思考规则（内置或用户写的），
+    /// 或用户给这个端点明确开了 Send reasoning_effort。兜底的 `.allModels` 规则不算——
+    /// 那只是端点级策略，不是"这个模型会思考"的证据。专用模型先排除。
+    func rebuildThinkingCapabilityEvidence() {
+        var evidence: [String: Set<String>] = [:]
+        var rootEffort: Set<String> = []
+        for inst in config.instances {
+            if inst.acceptsRootReasoningEffort { rootEffort.insert(inst.id) }
+            let modelIds = entries(for: inst.id).map(\.baseModel.id)
+                .filter { !ThinkingRuleResolver.isDedicatedNonReasoningModel($0) }
+            guard !modelIds.isEmpty else { continue }
+            let rules = ThinkingRuleResolver.builtInRulesForDisplay(instanceId: inst.id)
+                + ThinkingRuleCache.shared.rules(for: inst.id)
+            let scopes = rules.compactMap { rule -> ThinkingRule.Scope? in
+                if case .modelPattern = rule.scope { return rule.scope }
+                return nil
+            }
+            guard !scopes.isEmpty else { continue }
+            let matched = modelIds.filter { id in scopes.contains { $0.matches(id) } }
+            if !matched.isEmpty { evidence[inst.id] = Set(matched.map { $0.lowercased() }) }
+        }
+        ThinkingRuleCache.shared.setCapabilityEvidence(evidence, rootEffortInstances: rootEffort)
     }
 
 
@@ -3013,6 +3043,8 @@ final class ProviderConfigStore: ObservableObject {
             if !rules.isEmpty { map[inst.id] = rules }
         }
         ThinkingRuleCache.shared.replaceAll(map)
+        // 规则变了，能力证据跟着变（用户写的族规则也算证据）。
+        rebuildThinkingCapabilityEvidence()
         logger.info("[ThinkingRules] cache primed: \(map.count) instance(s) with custom rules")
     }
 

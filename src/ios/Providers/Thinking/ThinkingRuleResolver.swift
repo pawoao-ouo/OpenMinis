@@ -193,6 +193,31 @@ final class ThinkingRuleCache: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return byInstance.isEmpty
     }
+
+    // MARK: - [T-thinking-catalog-veto] 目录可能过时的正面证据
+
+    /// 装着"这些模型虽然被目录标成不能思考，但我们有更强的本地证据"的集合，
+    /// 键是 provider 实例 id，值是模型 id（小写）。
+    ///
+    /// 为什么不是从 `ProviderConfigStore` 现查：`ModelEntry.model` 是到处被读的
+    /// 计算属性，而 store 是 `@MainActor`，从请求装配线程访问会炸。这里和规则缓存
+    /// 用同一把锁同一套发布方式，读侧就是一次字典查找。
+    private var evidenceByInstance: [String: Set<String>] = [:]
+    /// 用户明确给这个端点开了 "Send reasoning_effort"。声明对象就是这个端点本身，
+    /// 比任何目录位都强，整个实例的模型直接放行。
+    private var rootEffortInstances: Set<String> = []
+
+    func isCapabilityEvidenced(instanceId: String, modelId: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if rootEffortInstances.contains(instanceId) { return true }
+        return evidenceByInstance[instanceId]?.contains(modelId.lowercased()) ?? false
+    }
+
+    func setCapabilityEvidence(_ evidence: [String: Set<String>], rootEffortInstances: Set<String>) {
+        lock.lock(); defer { lock.unlock() }
+        evidenceByInstance = evidence
+        self.rootEffortInstances = rootEffortInstances
+    }
 }
 
 /// Data-driven replacement for the thinking-parameter if-return chain.
@@ -219,6 +244,22 @@ final class ThinkingRuleCache: @unchecked Sendable {
 ///             stage A on purpose: cross-rule field merging would make "why did this
 ///             value come from there" unanswerable in a trace.
 enum ThinkingRuleResolver {
+
+    // MARK: - [T-thinking-catalog-veto] 专用模型排除
+
+    /// 专用模型（语音合成/识别/向量/重排/审核）永远不会吐思考块。
+    ///
+    /// 思考规则按模型 id 子串匹配，"mimo" 这种宽规则会顺手匹配到 mimo-tts。
+    /// 目录对它们标 `reasoning: false` 是对的，绝不能被"规则命中"抬成可思考——
+    /// 那会给它们塞一个必然 400 的参数。这条判断必须先于任何正面证据执行。
+    static func isDedicatedNonReasoningModel(_ modelId: String) -> Bool {
+        let id = modelId.lowercased()
+        for marker in ["-tts", "tts-", "-asr", "asr-", "whisper", "embed", "rerank", "-ocr", "moderation"]
+        where id.contains(marker) {
+            return true
+        }
+        return false
+    }
 
     // MARK: - Built-in registry
 
