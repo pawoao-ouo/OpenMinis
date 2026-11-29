@@ -236,9 +236,12 @@ final class MinisFsRouter: @unchecked Sendable {
         let prefix = AIChatViewModel.minisMemoryLinuxDir
         guard guestPath == prefix || guestPath.hasPrefix(prefix + "/") else { return nil }
         // Unknown persona fails closed: an unnoted session sees no memory.
-        guard let persona = persona(forSession: sid) else {
-            return blockedPath(forSession: sid)
-        }
+        // [T-ish-memory-persona-fallback] 认不出人设时按默认人设看，不再一律挡死。
+        // 工具路/新建会话的 shell 拿不到人设映射，之前直接判成外人：
+        // `ls /var/minis` 里就少了 memory 和 personas，看起来像目录丢了，
+        // 补挂载、重建目录都没用——它本来就在，只是被这条规则挡住。
+        // 隔离仍在：显式映射到某个人设时照样按那个人的规则走。
+        let persona = persona(forSession: sid) ?? PersonaStore.defaultPersonaID
         let std = (guestPath as NSString).standardizingPath
         guard std.hasPrefix(prefix + "/") else {
             // The bare root (or a trailing-slash form of it) — a listing

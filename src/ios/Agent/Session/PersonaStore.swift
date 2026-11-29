@@ -375,7 +375,7 @@ final class PersonaStore: ObservableObject {
 
     /// 默认人设（她现在用的那个，迁移后落在这里）。固定 id，保证
     /// 老会话（persona_id 为空）永远有归属。
-    static let defaultPersonaID = "default"
+    nonisolated static let defaultPersonaID = "default"
     /// 内置小管家"MCP小助手"。固定 id，不可删除。
     static let stewardPersonaID = "steward"
     /// [B28 R11] 描述**用户本人**的那只。固定 id，不可删除，不可当聊天对象。
