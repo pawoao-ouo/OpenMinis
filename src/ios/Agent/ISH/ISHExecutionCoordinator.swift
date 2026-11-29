@@ -652,6 +652,11 @@ actor ISHExecutionCoordinator {
             logger.info("MOUNT [\(idx)] persistDir has \(persistContents.count) items: \(persistContents.joined(separator: ", "))")
 
             logger.info("MOUNT [\(idx)] calling bindMountPath(\"\(linuxDir)\", toHostPath: \"\(persistDir.path)\")")
+            // [T-ish-mount-residue] 上一次失败的挂载会在内核挂载表里留一条：
+            // 名字被占着（建目录 ENOENT、建软链 EPERM），但后端没了，
+            // 于是 stat 说不存在。App 侧再怎么 mkdir 都补不回来。
+            // 挂之前先撤一次，干净的路径不受影响。
+            ISHKernel.shared.bindUnmountPath(linuxDir)
             let err = ISHKernel.shared.bindMountPath(linuxDir, toHostPath: persistDir.path)
             if err < 0 {
                 logger.error("MOUNT [\(idx)] bind mount FAILED: \(linuxDir) -> \(persistDir.path) err=\(err)")
@@ -698,6 +703,7 @@ actor ISHExecutionCoordinator {
         for (idx, (persistDir, linuxDir)) in subdirs.enumerated() where mountedPaths[linuxDir] == nil {
             try? fm.createDirectory(at: persistDir, withIntermediateDirectories: true)
             ensureFakefsMetadata(for: linuxDir, isDirectory: true)
+            ISHKernel.shared.bindUnmountPath(linuxDir)
             let retryErr = ISHKernel.shared.bindMountPath(linuxDir, toHostPath: persistDir.path)
             if retryErr < 0 {
                 logger.error("MOUNT retry [\(idx)] STILL FAILED: \(linuxDir) -> \(persistDir.path) err=\(retryErr)")
