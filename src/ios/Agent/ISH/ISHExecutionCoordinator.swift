@@ -712,9 +712,38 @@ actor ISHExecutionCoordinator {
         } else {
             logger.error("MOUNT verify: STILL MISSING \(missing.joined(separator: ", "))")
         }
+        // [T-ish-mount-diag] 挂载结果写一份到 shared（那个目录两边都能看见）。
+        // 手机上拿不到 App 日志，出问题只能靠猜；这一份用 `cat` 就能读，
+        // 每个目录挂没挂上、host 路径是什么、失败码是多少，一目了然。
+        writeMountDiagnostics(sid: sid, subdirs: subdirs)
 
         let elapsed = (CFAbsoluteTimeGetCurrent() - mountStart) * 1000
         logger.info("MOUNT bind-mounted \(subdirs.count) dirs for session \(sid) in \(String(format: "%.1f", elapsed))ms")
+    }
+
+    // [T-ish-mount-diag] 把每个目录挂没挂上写成一份 JSON，放在 shared/ 下。
+    // 手机上拿不到 App 日志，缺目录时只能靠猜；这一份 `cat` 就能读。
+    private func writeMountDiagnostics(sid: String, subdirs: [(persistDir: URL, linuxDir: String)]) {
+        let fm = FileManager.default
+        var lines: [String] = []
+        lines.append("{")
+        lines.append("  \"generatedAt\": \"\(ISO8601DateFormatter().string(from: Date()))\",")
+        lines.append("  \"sessionId\": \"\(sid)\",")
+        lines.append("  \"appGroupAvailable\": \(SharedContainerStore.isAppGroupAvailable),")
+        lines.append("  \"dirs\": [")
+        for (idx, item) in subdirs.enumerated() {
+            let ok = mountedPaths[item.linuxDir] != nil
+            let hostExists = fm.fileExists(atPath: item.persistDir.path)
+            let comma = idx == subdirs.count - 1 ? "" : ","
+            lines.append("    {\"index\": \(idx), \"linux\": \"\(item.linuxDir)\", \"host\": \"\(item.persistDir.path)\", \"mounted\": \(ok), \"hostExists\": \(hostExists)}\(comma)")
+        }
+        lines.append("  ]")
+        lines.append("}")
+        let dir = AIChatViewModel.minisSharedPersistentDir
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        try? lines.joined(separator: "\n").write(
+            to: dir.appendingPathComponent("ish-mount-status.json"),
+            atomically: true, encoding: .utf8)
     }
 
     /// Lock-protected mirror of `mountedSessionId`, kept in sync by the
