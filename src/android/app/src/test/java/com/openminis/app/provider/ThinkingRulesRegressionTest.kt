@@ -144,19 +144,29 @@ class ThinkingRulesRegressionTest {
      * This is the single most likely rule to be broken by a future refactor, because
      * it is a pure absence — nothing in the body points at it.
      */
+    /**
+     * [REVISED 2026-11-29, live evidence] Mistral accepts a ROOT
+     * `reasoning_effort`; only the NESTED `reasoning:{effort}` object is the 422.
+     *
+     * api.mistral.ai on 2026-11-29: `reasoning_effort:"high"` returns real
+     * content blocks of type=thinking; low/medium/max/minimal/xhigh answer 400
+     * ("supported values: [high, none]"). Contract now: root reasoning_effort
+     * == "high" when thinking is on, nothing when off, nested `reasoning` never.
+     */
     @Test
-    fun `mistral sends no thinking request parameter at any level`() {
+    fun `mistral sends only root reasoning_effort`() {
         for (level in listOf(ThinkingLevel.OFF, ThinkingLevel.LOW, ThinkingLevel.HIGH, ThinkingLevel.MAX)) {
             val body = capture(
                 model = model("mistral-large-latest", reasoningEffortValues = listOf("low", "high")),
                 level = level,
                 basePath = server.url("/mistral.ai/v1").toString().trimEnd('/'),
             )
-            assertEquals(
-                "Mistral must carry zero thinking control keys at level=$level (422 extra_forbidden): $body",
-                emptyList<String>(),
-                thinkingKeysPresent(body),
-            )
+            assertFalse("Mistral must never receive the nested reasoning object: $body", body.has("reasoning"))
+            if (level.isEnabled) {
+                assertEquals("only `high` was proven on the wire at $level: $body", "high", body.optString("reasoning_effort"))
+            } else {
+                assertFalse("off must send nothing at all: $body", body.has("reasoning_effort"))
+            }
         }
     }
 

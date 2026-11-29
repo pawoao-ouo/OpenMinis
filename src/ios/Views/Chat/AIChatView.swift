@@ -6472,6 +6472,26 @@ private struct TokenUsageSheet: View {
                     }
                 }
 
+                // [T-thinking-diag] 这次请求实际发出去什么。Release 版没有调试口，
+                // 这是手机上唯一能看到"到底要不要了思考"的地方。
+                if let last = LastThinkingResolve.shared.current() {
+                    Section("Thinking (Last Request)") {
+                        StatRow(label: "Rule", value: last.rule, icon: "doc.text")
+                        StatRow(label: "Level Sent", value: last.level, icon: "slider.horizontal.3")
+                        StatRow(label: "Fields Sent",
+                                value: last.keys.isEmpty ? "无" : last.keys.joined(separator: ", "),
+                                icon: "arrow.up.doc")
+                        StatRow(label: "Catalog Flag", value: last.supportsReasoning, icon: "tag")
+                        StatRow(label: "Mistral Endpoint", value: last.isMistral ? "Yes" : "No", icon: "network")
+                        if !last.gates.isEmpty {
+                            StatRow(label: "Gates", value: last.gates.joined(separator: " "), icon: "exclamationmark.triangle")
+                        }
+                        if let heal = LastThinkingResolve.shared.currentSelfHeal() {
+                            StatRow(label: "Auto-heal", value: heal, icon: "bandage")
+                        }
+                    }
+                }
+
                 Section("Tokens (Session Total)") {
                     let inputTotal = s.input + s.cacheRead + s.cacheWrite
                     StatRow(label: "Input (incl. cache)", value: formatted(inputTotal), icon: "arrow.down.circle")

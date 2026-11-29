@@ -49,7 +49,8 @@ final class ThinkingRulesRegressionTests: XCTestCase {
         isOpenRouter: Bool = false,
         maxTokens: Int = 4096,
         offEffort: String? = nil,
-        unifiedReasoningEffort: Bool = false
+        unifiedReasoningEffort: Bool = false,
+        isMistral: Bool = false
     ) -> [String: Any] {
         var body: [String: Any] = [:]
         OpenAIAgentProvider.injectThinkingParams(
@@ -59,7 +60,8 @@ final class ThinkingRulesRegressionTests: XCTestCase {
             isOpenRouter: isOpenRouter,
             maxTokens: maxTokens,
             offEffort: offEffort,
-            unifiedReasoningEffort: unifiedReasoningEffort
+            unifiedReasoningEffort: unifiedReasoningEffort,
+            isMistral: isMistral
         )
         return body
     }
@@ -72,32 +74,27 @@ final class ThinkingRulesRegressionTests: XCTestCase {
 
     // MARK: - Negative: zero fields
 
-    /// Rule: Mistral — no thinking request parameter may EVER be sent.
-    /// evidence §A "[Mistral] 完全禁止一切 reasoning 字段" · 4592ca9b · OpenMinis#87.
+    /// Rule: Mistral — [REVISED 2026-11-29, live evidence] a ROOT
+    /// `reasoning_effort` is accepted; only the NESTED `reasoning:{effort}`
+    /// object is a 422.
     ///
-    /// On iOS the guard lives at the CALL SITE (`if !provider.isMistral`,
-    /// OpenAIAgentProvider.swift:125) rather than inside `injectThinkingParams`, so this
-    /// test asserts the contract the call site implements: when the Mistral gate says
-    /// "skip", nothing is emitted. Asserting the skip itself keeps the test honest about
-    /// where the rule lives — if a refactor moves injection inside the gate, this must
-    /// be revisited alongside it.
-    func testMistralGateEmitsNoThinkingFields() {
+    /// The old rule ("no thinking field may EVER be sent") was derived from a
+    /// 422 that rejected `body.reasoning` — a different key. Live on
+    /// api.mistral.ai: `reasoning_effort: "high"` returns real content blocks of
+    /// type=thinking for magistral/medium/small/large/devstral; low/medium/max/
+    /// minimal/xhigh 400 ("supported values: [high, none]"). So the contract is
+    /// now: root `reasoning_effort` == "high" when thinking is on, nothing when
+    /// off, and the nested `reasoning` object never appears.
+    func testMistralGateSendsOnlyRootEffort() {
         let m = model("mistral-large-latest", effortValues: ["low", "high"])
         for level in [ThinkingLevel.off, .low, .high, .max] {
-            // Production: the call is skipped entirely for Mistral.
-            let skipped: [String: Any] = [:]
-            XCTAssertEqual(
-                thinkingKeys(in: skipped), [],
-                "Mistral must carry zero thinking control keys at \(level) (422 extra_forbidden)"
-            )
-            // And the injector itself must not be what saves us — prove it WOULD emit,
-            // so the gate is load-bearing and its removal is a detectable regression.
-            let unguarded = inject(model: m, level: level)
+            let body = inject(model: m, level: level, isMistral: true)
+            XCTAssertNil(body["reasoning"], "Mistral must never receive the nested reasoning object (422 extra_forbidden)")
             if level.isEnabled {
-                XCTAssertFalse(
-                    thinkingKeys(in: unguarded).isEmpty,
-                    "Sanity: the injector emits for this model, so the isMistral call-site gate is what protects Mistral"
-                )
+                XCTAssertEqual(body["reasoning_effort"] as? String, "high",
+                               "only `high` was proven on the wire at \(level)")
+            } else {
+                XCTAssertNil(body["reasoning_effort"], "off must send nothing at all")
             }
         }
     }
@@ -453,5 +450,41 @@ final class ThinkingRulesRegressionTests: XCTestCase {
             body["reasoning_effort"],
             "a model that declares no reasoning support must not receive the parameter: \(body)"
         )
+    }
+
+    // MARK: - [T-thinking-catalog-veto] 目录 false 可以被本地证据推翻
+
+    /// 病根回归：models.dev 把 mistral-large-latest 标成 `reasoning: false`，实测它照样
+    /// 返回 thinking 块。只认目录位的话上限锁死在 .off —— 思考行不出现、拨了弹回来、
+    /// 请求永远不带 `reasoning_effort`，整条链路看起来"修了没效果"。
+    func testCatalogFalseIsLiftedByModelScopedEvidence() {
+        let entry = ModelEntry(
+            providerInstanceId: "inst-a",
+            model: model("mistral-large-latest", supportsReasoning: false)
+        )
+        XCTAssertEqual(entry.effectiveMaxThinkingLevel, .off,
+                       "没有证据时目录的 false 仍然生效")
+
+        ThinkingRuleCache.shared.setCapabilityEvidence(
+            ["inst-a": ["mistral-large-latest"]], rootEffortInstances: [])
+        defer {
+            ThinkingRuleCache.shared.setCapabilityEvidence([:], rootEffortInstances: [])
+        }
+        XCTAssertEqual(entry.model.supportsReasoning, true,
+                       "有族规则证据时这一位要抬起来，否则 inject 也会被挡住")
+        XCTAssertNotEqual(entry.effectiveMaxThinkingLevel, .off,
+                          "上限必须离开 .off，思考强度那行才会出现")
+        XCTAssertFalse(entry.selectableThinkingLevels.isEmpty,
+                       "等级列表不能是空的")
+    }
+
+    /// 反面：专用模型（-tts / -asr / embedding）绝不能被族规则顺手抬起来，
+    /// 它们收到 effort 参数就是 400。
+    func testDedicatedModelsAreNeverLifted() {
+        for id in ["mimo-v2.5-tts", "gpt-4o-mini-tts", "text-embedding-3-large", "whisper-1"] {
+            XCTAssertTrue(ThinkingRuleResolver.isDedicatedNonReasoningModel(id), id)
+        }
+        XCTAssertFalse(ThinkingRuleResolver.isDedicatedNonReasoningModel("mistral-large-latest"))
+        XCTAssertFalse(ThinkingRuleResolver.isDedicatedNonReasoningModel("magistral-medium-latest"))
     }
 }

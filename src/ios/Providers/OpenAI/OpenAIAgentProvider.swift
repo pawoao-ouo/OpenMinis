@@ -240,7 +240,10 @@ final class OpenAIAgentProvider: AgentProvider, ProviderStreamCancellable {
         // `supportsReasoning == nil` (catalog unknown — e.g. DeepSeek V4 fetched
         // from /v1/models) is treated as "allowed"; the UI lets the user toggle
         // in this case, so honor their choice and send the params.
-        if model.supportsReasoning ?? true {
+        if model.supportsReasoning ?? true
+            || provider.acceptsRootReasoningEffort
+            || ThinkingRuleCache.shared.isCapabilityEvidenced(
+                instanceId: provider.providerInstanceId ?? "", modelId: model.id) {
             // Mistral rejects `reasoning: {effort: ...}` with 422. Don't
             // inject thinking params at all on this endpoint.
             //
@@ -260,7 +263,7 @@ final class OpenAIAgentProvider: AgentProvider, ProviderStreamCancellable {
             // site, and it can no longer be lost when a second injection path is added
             // (which is exactly how the Responses API path ended up ungated, 37bab14c).
             let offEffort = Self.explicitOffEffort(for: provider, model: model, level: thinkingLevel)
-            Self.injectThinkingParams(into: &body, model: model, level: thinkingLevel, isOpenRouter: provider.useOpenRouterCompat, maxTokens: maxTokens, offEffort: offEffort, unifiedReasoningEffort: provider.usesUnifiedReasoningEffort, isMistral: provider.isMistral, isXAI: provider.isXAI, isDashScope: provider.isDashScope, providerInstanceId: provider.providerInstanceId)
+            Self.injectThinkingParams(into: &body, model: model, level: thinkingLevel, isOpenRouter: provider.useOpenRouterCompat, maxTokens: maxTokens, offEffort: offEffort, unifiedReasoningEffort: provider.usesUnifiedReasoningEffort, isMistral: provider.isMistral, isXAI: provider.isXAI, isDashScope: provider.isDashScope, acceptsRootReasoningEffort: provider.acceptsRootReasoningEffort, providerInstanceId: provider.providerInstanceId)
         }
 
         let (lineStream, _) = try await provider.streamRaw(body: body, isResponsesAPI: false)
@@ -424,22 +427,76 @@ final class OpenAIAgentProvider: AgentProvider, ProviderStreamCancellable {
                             if thinkingLevel.isEnabled, !rc.isEmpty { continuation.yield(.thinkingDelta(rc)) }
                         }
                         // Also check model-specific interleaved field (e.g. "reasoning_details")
+                        //
+                        // [thinking-blocks] Exclude every name the branches above (or
+                        // below) already consume. A model whose catalog interleaved
+                        // field IS "reasoning" or "reasoning_text" would otherwise
+                        // append the same text twice — upstream carries the same
+                        // exclusion list for the same reason.
                         if thinkingLevel.isEnabled,
                            let field = self.model.interleavedReasoningField,
                            field != "reasoning_content",
+                           field != "reasoning",
+                           field != "reasoning_text",
                            let rc = delta[field] as? String {
                             sawReasoningField = true
                             reasoningContent += rc
                             if !rc.isEmpty { continuation.yield(.thinkingDelta(rc)) }
                         }
-                        if sawReasoningField { sawReasoningFieldEver = true }
+                        // [thinking-blocks] `reasoning_text`: Copilot's spelling.
+                        if let rt = delta["reasoning_text"] as? String, !rt.isEmpty {
+                            sawReasoningField = true
+                            reasoningContent += rt
+                            if thinkingLevel.isEnabled { continuation.yield(.thinkingDelta(rt)) }
+                        }
+                        // [thinking-blocks] `reasoning_details`: the OpenRouter /
+                        // Vercel structured shape — an ARRAY of {type, text|summary}
+                        // parts. The interleaved-field branch above only reads it
+                        // when the value is a STRING, so the array form was dropped
+                        // before reaching the UI.
+                        //
+                        // Gated on !sawReasoningField: OpenRouter sends
+                        // `reasoning_details` AND a prose field in the same chunk,
+                        // and reading both doubles the bubble (upstream carries the
+                        // same dedupe for the same reason).
+                        if !sawReasoningField {
+                            let detailsText = ContentBlockSplitter.reasoningDetailsText(delta["reasoning_details"])
+                            if !detailsText.isEmpty {
+                                sawReasoningField = true
+                                reasoningContent += detailsText
+                                if thinkingLevel.isEnabled { continuation.yield(.thinkingDelta(detailsText)) }
+                            }
+                        }
 
+                        // [thinking-blocks] `content` may be a plain string OR a
+                        // list of content blocks. Mistral-hosted DeepSeek sends
+                        // BOTH on the same stream — the first deltas are
+                        // `"content": ""`, then it switches to
+                        //   [{"type":"thinking","thinking":[{"type":"text","text":"…"}]},
+                        //    {"type":"text","text":"…"}]
+                        // Reading it as `as? String` dropped those turns whole:
+                        // no thinking AND no body reached the UI.
+                        let contentSplit = ContentBlockSplitter.split(delta["content"])
+                        if !contentSplit.thinking.isEmpty {
+                            // Same downstream as the dedicated `reasoning_content`
+                            // field: accumulate for history, stream live as
+                            // .thinkingDelta only when the user asked for thinking.
+                            sawReasoningField = true
+                            reasoningContent += contentSplit.thinking
+                            if thinkingLevel.isEnabled {
+                                continuation.yield(.thinkingDelta(contentSplit.thinking))
+                            }
+                        }
+                        // Fold the content-block path into the same "did this turn
+                        // carry thinking" flag the diagnostics read. Done AFTER the
+                        // split so a thinking-only delta is not lost.
+                        if sawReasoningField { sawReasoningFieldEver = true }
                         // Text delta — route through the think-prefix parser so
                         // models that embed reasoning in content (MiniMax
                         // M-series, Qwen, DeepSeek via OpenRouter, etc.) stream
                         // their thinking live and get a trimmed body.
-                        if let text = delta["content"] as? String, !text.isEmpty {
-                            emitParsed(thinkParser.consume(text))
+                        if !contentSplit.visible.isEmpty {
+                            emitParsed(thinkParser.consume(contentSplit.visible))
                         }
 
                         // Tool call deltas
@@ -1162,7 +1219,7 @@ final class OpenAIAgentProvider: AgentProvider, ProviderStreamCancellable {
     ///
     /// PHASE 1 SCOPE: OpenAI-compatible endpoints only. Gemini and Anthropic keep their
     /// own emitters and are not routed through the resolver yet.
-    static func injectThinkingParams(into body: inout [String: Any], model: LLMModel, level: ThinkingLevel, isOpenRouter: Bool = false, maxTokens: Int = 0, offEffort: String? = nil, unifiedReasoningEffort: Bool = false, isMistral: Bool = false, isXAI: Bool = false, isDashScope: Bool = false, providerInstanceId: String? = nil) {
+    static func injectThinkingParams(into body: inout [String: Any], model: LLMModel, level: ThinkingLevel, isOpenRouter: Bool = false, maxTokens: Int = 0, offEffort: String? = nil, unifiedReasoningEffort: Bool = false, isMistral: Bool = false, isXAI: Bool = false, isDashScope: Bool = false, acceptsRootReasoningEffort: Bool = false, providerInstanceId: String? = nil) {
         // [T-thinking-rules-phase2] Load this instance's user-authored rules. Absent an
         // instance id (title-gen references, tests) or with no rules stored, this is []
         // and resolution is byte-for-byte the Phase 1 behaviour.
@@ -1181,7 +1238,8 @@ final class OpenAIAgentProvider: AgentProvider, ProviderStreamCancellable {
             isMistral: isMistral,
             isDashScope: isDashScope,
             offEffort: offEffort,
-            userRules: userRules
+            userRules: userRules,
+            acceptsRootReasoningEffort: acceptsRootReasoningEffort
         )
         // [T-thinking-vision-diag] The INPUTS the decision turned on, logged before the
         // decision itself. Every one of these was reconstructed by hand at least once
@@ -1214,6 +1272,15 @@ final class OpenAIAgentProvider: AgentProvider, ProviderStreamCancellable {
         // "did anything override it, on what evidence" — the two questions the original
         // "Provider error: 400" report could not answer at all.
         thinkingLogger.info("[resolve] model=\(model.id) level=\(level.rawValue) \(trace.logLine)")
+        // [T-thinking-diag] 同一份结果留在内存里，供「用量」面板显示。
+        LastThinkingResolve.shared.record(LastThinkingResolve.Snapshot(
+            rule: trace.matchedRuleLabel,
+            level: level.rawValue,
+            keys: trace.emittedKeys.sorted(),
+            supportsReasoning: model.supportsReasoning.map(String.init(describing:)) ?? "nil",
+            gates: trace.gateEvents.map(\.logFragment),
+            isMistral: isMistral
+        ))
     }
 
     /// [T-thinking-levels-data-driven] The wire effort string for a UI level,

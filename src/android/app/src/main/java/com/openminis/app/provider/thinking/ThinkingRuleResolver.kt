@@ -30,6 +30,14 @@ data class ThinkingResolveContext(
      * branch.
      */
     val declaresNoEffortTiers: Boolean = false,
+    /**
+     * [thinking-blocks] The user declared that THIS endpoint accepts a root
+     * `reasoning_effort` string (provider config flag, default off). It
+     * short-circuits the whole registry: Mistral's total prohibition came from
+     * a 422 that rejected a DIFFERENT key, and one hostname sniff should not be
+     * able to silence a capability the endpoint really has.
+     */
+    val acceptsRootReasoningEffort: Boolean = false,
     val level: ThinkingLevel,
     val maxTokens: Int,
     /**
@@ -140,10 +148,40 @@ object ThinkingRuleResolver {
      * total prohibition that outranks every shape below it.
      */
     fun builtInRules(ctx: ThinkingResolveContext): List<ThinkingRule> = buildList {
-        // Mistral — GH OpenMinis#87 / iOS 4592ca9b / 29065ca0. Total prohibition: the
-        // request rejects `reasoning` (422 extra_forbidden) and AssistantMessage is a
-        // closed schema that rejects `reasoning_content`. Must outrank everything.
+        // Mistral — [REVISED 2026-11-29, live] the historical 422 rejected the NESTED
+        // `reasoning:{effort}` object; a ROOT `reasoning_effort` is a different key and
+        // IS accepted, but only by some models. See the family list below.
         if (ctx.isMistral) {
+            // Root `reasoning_effort` IS accepted (the old 422 rejected the nested
+            // reasoning:{effort} object) — but only for the families measured live on
+            // 2026-11-29. codestral / ministral-* / mistral-code-fim-* answer
+            // 400 "reasoning_effort is not enabled for this model", so they must keep
+            // receiving nothing.
+            for (pattern in listOf("*magistral*", "*mistral-medium*", "*mistral-small*",
+                                   "*mistral-large*", "*devstral*", "*glm*")) {
+                add(
+                    ThinkingRule(
+                        kind = ThinkingRule.Kind.OFFICIAL_VENDOR,
+                        scope = ThinkingRule.Scope.ModelPattern(pattern),
+                        wireFormat = ThinkingWireFormat.CustomPath(
+                            path = "reasoning_effort",
+                            values = mapOf(
+                                ThinkingLevel.LOW to "high",
+                                ThinkingLevel.MEDIUM to "high",
+                                ThinkingLevel.HIGH to "high",
+                                ThinkingLevel.XHIGH to "high",
+                                ThinkingLevel.MAX to "high",
+                                ThinkingLevel.ULTRA to "high",
+                            ),
+                            offValue = null,
+                        ),
+                        reasoningEcho = ReasoningEchoPolicy("reasoning_content", ReasoningEchoPolicy.Timing.NEVER),
+                        label = "mistral-root-effort",
+                    ),
+                )
+            }
+            // Anything else on this endpoint: unchanged total prohibition. Last so the
+            // family patterns above win for their own models.
             add(
                 ThinkingRule(
                     kind = ThinkingRule.Kind.OFFICIAL_VENDOR,
@@ -321,11 +359,64 @@ object ThinkingRuleResolver {
      * branch of the pre-refactor chain exactly — including its guards, which are the part
      * that carries the field evidence.
      */
+    /**
+     * [thinking-blocks] Tier for the explicit per-provider capability path.
+     * Collapses to the three values OpenAI-compatible endpoints actually
+     * document — an invented tier is a 4xx on a strict enum. Null = omit.
+     */
+    /**
+     * [thinking-blocks] Only PROVEN values reach the wire. Live 2026-11-29:
+     * api.mistral.ai accepts exactly ["high","none"] and 400s
+     * low/medium/max/minimal/xhigh, so with no declared tiers every enabled
+     * level emits "high". A declared set is the only thing we snap to.
+     */
+    fun capabilityEffort(level: ThinkingLevel, declared: List<String>?): String? {
+        if (!level.isEnabled) return null
+        val tiers = declared?.map { it.lowercase() }?.toSet().orEmpty()
+        if (tiers.isEmpty()) return "high"
+        for (candidate in listOf("high", "medium", "low", "max", "minimal")) {
+            if (tiers.contains(candidate)) return candidate
+        }
+        return null
+    }
+
     private fun emit(
         format: ThinkingWireFormat,
         ctx: ThinkingResolveContext,
         body: JSONObject,
     ): Pair<String?, String?> {
+        // [thinking-blocks] Explicit per-provider capability outranks every rule
+        // below, including Mistral's total prohibition. Off sends NOTHING
+        // (never an invented off tier, which a strict enum rejects).
+        if (ctx.acceptsRootReasoningEffort) {
+            if (!ctx.level.isEnabled) return (null, null)
+            // [thinking-blocks] NOT gated on the catalog's reasoning bit:
+            // api.mistral.ai returns thinking for mistral-large/devstral even
+            // though the bundled catalog marks them reasoning=false. A model
+            // that truly rejects the key 400s and the request layer retries
+            // once with thinking stripped.
+            val tier = capabilityEffort(ctx.level, ctx.declaredEffortValues)
+                ?: return (null, null)
+            body.put("reasoning_effort", tier)
+            return (tier, tier)
+        }
+
+        // [thinking-blocks] CustomPath IS emitted here (the generic `else` below errors
+        // on it, and the Mistral root-effort rule is a CustomPath). Restricted to the
+        // dotted root key this rule owns so future custom paths can't silently change
+        // shape through this branch.
+        if (format is ThinkingWireFormat.CustomPath && !format.path.contains('.')) {
+            if (!ctx.level.isEnabled) {
+                val off = format.offValue ?: return (null to null)
+                body.put(format.path, off)
+                return (off to off)
+            }
+            val v = format.values[ctx.level] ?: format.values[ThinkingLevel.HIGH]
+            if (v == null) return (null to null)
+            body.put(format.path, v)
+            return (v to v)
+        }
+
         val lid = ctx.modelId.lowercase()
 
         // [T-thinking-off-explicit] Strict-enum families never receive an off tier:

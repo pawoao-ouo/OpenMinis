@@ -12,6 +12,7 @@ import com.openminis.app.data.model.LLMStreamChunk
 import com.openminis.app.data.model.LLMUsage
 import com.openminis.app.data.model.ThinkingLevel
 import com.openminis.app.data.model.hasImageInput
+import com.openminis.app.provider.thinking.ContentBlockSplitter
 import com.openminis.app.provider.thinking.ThinkingResolveContext
 import com.openminis.app.provider.thinking.ThinkingRuleResolver
 import com.openminis.app.provider.LLMProvider
@@ -1317,15 +1318,32 @@ class OpenAIProvider private constructor(
                         // tag had its prose swallowed into the thinking bubble, and
                         // it passed M3's post-`</think>` "\n\n" straight through so
                         // every such body began with a blank line.
-                        delta?.safeOptString("content", "")?.let { text ->
-                            if (text.isNotEmpty()) {
-                                val out = thinkParser.feed(text)
-                                if (out.thinking.isNotEmpty()) {
-                                    reasoningAccum.append(out.thinking)
-                                    send(LLMStreamChunk.ThinkingDelta(out.thinking))
-                                }
-                                if (out.visible.isNotEmpty()) send(LLMStreamChunk.Text(out.visible))
+                        // [thinking-blocks] `content` may be a plain string OR a list of
+                        // content blocks. Mistral-hosted DeepSeek sends BOTH on
+                        // one stream — leading deltas are `"content": ""`, then
+                        // it switches to
+                        //   [{"type":"thinking","thinking":[{"type":"text","text":"…"}]},
+                        //    {"type":"text","text":"…"}]
+                        // Reading it as a string dropped those turns whole.
+                        val contentSplit = ContentBlockSplitter.split(delta?.opt("content"))
+                        if (contentSplit.thinking.isNotEmpty()) {
+                            reasoningAccum.append(contentSplit.thinking)
+                            if (!sawReasoningDelta) {
+                                sawReasoningDelta = true
+                                com.openminis.app.logging.AppLogger.info(
+                                    "OpenAIProvider",
+                                    "Chat Completions: first thinking-block delta arrived on ${model.id} — streaming Thinking content"
+                                )
                             }
+                            send(LLMStreamChunk.ThinkingDelta(contentSplit.thinking))
+                        }
+                        if (contentSplit.visible.isNotEmpty()) {
+                            val out = thinkParser.feed(contentSplit.visible)
+                            if (out.thinking.isNotEmpty()) {
+                                reasoningAccum.append(out.thinking)
+                                send(LLMStreamChunk.ThinkingDelta(out.thinking))
+                            }
+                            if (out.visible.isNotEmpty()) send(LLMStreamChunk.Text(out.visible))
                         }
 
                         // Tool calls (parallel: keyed by index)
@@ -1967,9 +1985,14 @@ class OpenAIProvider private constructor(
         // OpenMinis#87) — the request-parameter half of that fix was never
         // ported, so an enabled thinking level still put `reasoning_effort` on
         // the wire to api.mistral.ai.
-        if (!isMistral) {
-            injectThinkingParams(body, thinkingLevel, maxTokens)
-        }
+        // [thinking-blocks] The old blanket `!isMistral` gate is GONE: the 422 it
+        // came from rejected the NESTED `reasoning` object, while the root
+        // `reasoning_effort` is a different key. The resolver's Mistral rules now
+        // own the decision — root `reasoning_effort:"high"` for the model families
+        // measured live, and `omitEverything` for everything else on that endpoint
+        // (codestral / ministral still get nothing). Gating the CALL here would
+        // make those rules unreachable.
+        injectThinkingParams(body, thinkingLevel, maxTokens)
 
         // [OpenMinis#191] Opt this request into Anthropic prompt caching.
         // OpenRouter passes the field through to Anthropic but never injects it

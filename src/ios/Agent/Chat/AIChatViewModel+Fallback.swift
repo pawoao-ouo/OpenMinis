@@ -190,7 +190,18 @@ extension AIChatViewModel {
             "unknown", "unrecognized", "unrecognised", "unsupported",
             "not allowed", "not permitted", "extra inputs", "additional properties",
             "invalid parameter", "invalid argument",
+            // [thinking-blocks] Mistral rejects per-model, not per-parameter:
+            //   "reasoning_effort is not enabled for this model"
+            //   "reasoning_effort low is not supported for this model"
+            // Both mean "strip it and retry", exactly like the unknown-param case.
+            // Phrase-scoped on purpose: bare "not supported" would also match
+            // unrelated capability complaints and cost the turn its thinking.
+            "not enabled for this model", "not supported for this model",
         ]
+        // [T-thinking-auto] 有的端点不说"不认识"，它直接报允许哪几档：
+        //   "reasoning_effort low is not supported for this model, supported values: [high, none]"
+        // 这同样是"参数不对、剥掉重试就能跑"，必须自愈，否则整轮直接报错。
+        if text.contains("reasoning_effort") && text.contains("supported values") { return true }
         return thinkingTokens.contains { text.contains($0) }
             && rejectionTokens.contains { text.contains($0) }
     }
@@ -373,6 +384,11 @@ extension AIChatViewModel {
                     strippedThinkingEntries.insert(currentEntryId ?? "")
                     thinkingOverride = .off
                     thinkingOverrideEntryId = currentEntryId
+                    // [T-thinking-auto] 记一句给用户看：不是 APP 坏了，是这条端点不认
+                    // 当前这档思考参数，已经自动关掉重发。
+                    LastThinkingResolve.shared.noteSelfHeal(
+                        "这条端点拒了思考参数，已自动关掉思考重试：" + error.localizedDescription
+                    )
                     logger.error("🔀ROUTE entry=\(currentEntryId ?? "nil") unknown-thinking-param error — stripped thinking params, retrying same entry once: \(error.localizedDescription)")
                     continue
                 }

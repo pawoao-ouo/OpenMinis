@@ -144,6 +144,24 @@ struct ModelEntry: Identifiable, Codable, Hashable {
     /// Effective model as seen by the rest of the app: `baseModel` with `overrides` applied.
     /// New override fields: add them to the memberwise rebuild below.
     var model: LLMModel {
+        let overlaid = overlaidModel
+        // [T-thinking-catalog-veto] 目录说 `reasoning: false` 不等于"发参数必 400"。
+        // models.dev 给 mistral-large-latest / devstral-latest 标 false，实测照样返回
+        // thinking 块；只认这一个布尔值会让上限锁死在 `.off`，思考强度那行不出现、
+        // 拨了弹回来、请求永远不带参数。有本地正面证据时把这一位抬起来（不动 baseModel，
+        // 也不写进 overrides —— 那不是用户的编辑）。
+        if overlaid.supportsReasoning == false,
+           overrides.supportsReasoning == nil,
+           ThinkingRuleCache.shared.isCapabilityEvidenced(instanceId: providerInstanceId, modelId: overlaid.id) {
+            var lifted = overlaid
+            lifted.supportsReasoning = true
+            return lifted
+        }
+        return overlaid
+    }
+
+    /// `baseModel` 叠上用户 override 的本体；`model` 在它之上还有一层能力纠正。
+    private var overlaidModel: LLMModel {
         guard !overrides.isEmpty else { return baseModel }
         // LLMModel.displayName is a `let`, so rebuild via memberwise init to apply any override.
         var rebuilt = LLMModel(

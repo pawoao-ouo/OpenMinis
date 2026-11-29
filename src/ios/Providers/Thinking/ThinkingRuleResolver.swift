@@ -67,6 +67,18 @@ struct ThinkingResolveContext {
     /// explicitly by the golden snapshots (which pass no custom rules) plus a dedicated
     /// "empty list changes nothing" regression test.
     var userRules: [ThinkingRule] = []
+
+    /// [thinking-blocks] The user declared that THIS endpoint accepts a root
+    /// `reasoning_effort` string (provider config flag, default off).
+    ///
+    /// It short-circuits the whole registry on purpose. Vendor predicates in
+    /// this file are derived from base-URL substrings, and for Mistral that
+    /// predicate is a TOTAL prohibition inherited from a 422 that rejected a
+    /// different key (the nested `reasoning` object). One wrong sniff therefore
+    /// silenced a capability the endpoint actually has, with no way for the
+    /// user to override it. An explicit per-provider statement outranks any
+    /// guess made from a hostname.
+    var acceptsRootReasoningEffort: Bool = false
 }
 
 /// [T-thinking-vision-diag] What kind of evidence a gate decided on.
@@ -90,6 +102,11 @@ enum ThinkingEvidence: String {
     case endpointIdentity
     /// The model's declared capability (`supportsReasoning`).
     case modelCapability
+    /// [thinking-blocks] The USER declared this endpoint's capability in the
+    /// provider config. Outranks every inferred source above — it is a statement
+    /// about this specific endpoint, not a guess from its hostname or a
+    /// catalog entry describing somebody else's.
+    case endpointCapability
 }
 
 /// [T-thinking-vision-diag] One gate that intervened during emission.
@@ -176,6 +193,72 @@ final class ThinkingRuleCache: @unchecked Sendable {
         lock.lock(); defer { lock.unlock() }
         return byInstance.isEmpty
     }
+
+    // MARK: - [T-thinking-catalog-veto] 目录可能过时的正面证据
+
+    /// 装着"这些模型虽然被目录标成不能思考，但我们有更强的本地证据"的集合，
+    /// 键是 provider 实例 id，值是模型 id（小写）。
+    ///
+    /// 为什么不是从 `ProviderConfigStore` 现查：`ModelEntry.model` 是到处被读的
+    /// 计算属性，而 store 是 `@MainActor`，从请求装配线程访问会炸。这里和规则缓存
+    /// 用同一把锁同一套发布方式，读侧就是一次字典查找。
+    private var evidenceByInstance: [String: Set<String>] = [:]
+    /// 用户明确给这个端点开了 "Send reasoning_effort"。声明对象就是这个端点本身，
+    /// 比任何目录位都强，整个实例的模型直接放行。
+    private var rootEffortInstances: Set<String> = []
+
+    func isCapabilityEvidenced(instanceId: String, modelId: String) -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        if rootEffortInstances.contains(instanceId) { return true }
+        return evidenceByInstance[instanceId]?.contains(modelId.lowercased()) ?? false
+    }
+
+    func setCapabilityEvidence(_ evidence: [String: Set<String>], rootEffortInstances: Set<String>) {
+        lock.lock(); defer { lock.unlock() }
+        evidenceByInstance = evidence
+        self.rootEffortInstances = rootEffortInstances
+    }
+}
+
+/// [T-thinking-diag] 最近一次请求实际写进 body 的思考字段。
+///
+/// Release 版没有 DebugJSONRPC，手机上没有任何地方能看到"这次到底发没发参数"，
+/// 于是"没显示思考"只能靠猜，已经猜错过三轮。每次 `injectThinkingParams` 结束后
+/// 记一条，聊天「用量」面板直接显示：请求没要 / 服务端没给 / 我这边没渲染，一眼分开。
+final class LastThinkingResolve: @unchecked Sendable {
+    struct Snapshot: Sendable {
+        var rule: String
+        var level: String
+        var keys: [String]
+        var supportsReasoning: String
+        var gates: [String]
+        var isMistral: Bool
+    }
+
+    static let shared = LastThinkingResolve()
+    private let lock = NSLock()
+    private var last: Snapshot?
+    private var selfHeal: String?
+
+    func record(_ snapshot: Snapshot) {
+        lock.lock(); last = snapshot; lock.unlock()
+    }
+
+    func current() -> Snapshot? {
+        lock.lock(); defer { lock.unlock() }
+        return last
+    }
+
+    /// 服务端拒了这个思考参数、我们临时关掉思考重试时记一句。
+    /// Release 版没有报错弹窗，这一行是用户唯一能看见"为什么这次没有思考"的地方。
+    func noteSelfHeal(_ text: String) {
+        lock.lock(); selfHeal = text; lock.unlock()
+    }
+
+    func currentSelfHeal() -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return selfHeal
+    }
 }
 
 /// Data-driven replacement for the thinking-parameter if-return chain.
@@ -203,6 +286,22 @@ final class ThinkingRuleCache: @unchecked Sendable {
 ///             value come from there" unanswerable in a trace.
 enum ThinkingRuleResolver {
 
+    // MARK: - [T-thinking-catalog-veto] 专用模型排除
+
+    /// 专用模型（语音合成/识别/向量/重排/审核）永远不会吐思考块。
+    ///
+    /// 思考规则按模型 id 子串匹配，"mimo" 这种宽规则会顺手匹配到 mimo-tts。
+    /// 目录对它们标 `reasoning: false` 是对的，绝不能被"规则命中"抬成可思考——
+    /// 那会给它们塞一个必然 400 的参数。这条判断必须先于任何正面证据执行。
+    static func isDedicatedNonReasoningModel(_ modelId: String) -> Bool {
+        let id = modelId.lowercased()
+        for marker in ["-tts", "tts-", "-asr", "asr-", "whisper", "embed", "rerank", "-ocr", "moderation"]
+        where id.contains(marker) {
+            return true
+        }
+        return false
+    }
+
     // MARK: - Built-in registry
 
     /// The vendor rules, in priority order. Each entry names the evidence it encodes;
@@ -214,10 +313,44 @@ enum ThinkingRuleResolver {
     static func builtInRules(for ctx: ThinkingResolveContext) -> [ThinkingRule] {
         var rules: [ThinkingRule] = []
 
-        // Mistral — OpenMinis#87 / 4592ca9b / 29065ca0. Total prohibition: the request
-        // rejects `reasoning` (422 extra_forbidden) and AssistantMessage is a closed
-        // schema that rejects `reasoning_content`. Must outrank everything.
+        // Mistral — [REVISED 2026-11-29, live] a ROOT `reasoning_effort` is
+        // accepted; the historical 422 rejected the NESTED `reasoning:{effort}`
+        // object, a different key. Measured on api.mistral.ai: `high` returns
+        // real thinking blocks for magistral/mistral-medium/small/large and
+        // devstral; low/medium/max/minimal/xhigh answer
+        //   400 "supported values: [high, none]"
+        // and codestral/ministral answer 400 "not enabled for this model"
+        // (that one is self-healed by stripping thinking and retrying once).
+        // So the rule is a customPath that pins every enabled level to `high`,
+        // and keeps sending NOTHING when thinking is off — same off behaviour
+        // as the omitEverything rule it replaces.
         if ctx.isMistral {
+            // The 422 that created the old omitEverything rule rejected the NESTED
+            // `reasoning:{effort}` object; the ROOT key is a different parameter and the
+            // endpoint accepts it. But NOT for every model: `codestral`,
+            // `ministral-*` and `mistral-code-fim-*` answer
+            //   400 "reasoning_effort is not enabled for this model"
+            // (live 2026-11-29), while magistral / mistral-medium / mistral-small /
+            // mistral-large / devstral / glm all return real thinking blocks. So the
+            // rule is scoped to the families actually measured, not `.allModels` —
+            // an unmatched model keeps sending nothing, exactly as today.
+            for pattern in ["*magistral*", "*mistral-medium*", "*mistral-small*",
+                            "*mistral-large*", "*devstral*", "*glm*"] {
+                rules.append(ThinkingRule(
+                    kind: .officialVendor,
+                    scope: .modelPattern(pattern),
+                    wireFormat: .customPath(
+                        path: "reasoning_effort",
+                        values: [.low: "high", .medium: "high", .high: "high",
+                                 .xhigh: "high", .max: "high", .ultra: "high"],
+                        offValue: nil
+                    ),
+                    reasoningEcho: ReasoningEchoPolicy(fieldName: "reasoning_content", timing: .never),
+                    label: "mistral-root-effort"
+                ))
+            }
+            // Everything else on this endpoint: no thinking fields at all. This rule is
+            // LAST so the patterns above win for their models.
             rules.append(ThinkingRule(
                 kind: .officialVendor,
                 scope: .allModels,
@@ -403,12 +536,72 @@ enum ThinkingRuleResolver {
     /// below is unchanged, and nothing in this function reads what has been appended. The
     /// gates were always here; this records which of them fired so the answer stops
     /// requiring a rebuild to obtain.
+    /// [thinking-blocks] The tier to put on the wire for the explicit
+    /// per-provider capability path.
+    ///
+    /// Deliberately NOT `wireEffort`: that ladder is calibrated for vendors
+    /// whose enum the catalog describes, and this path is used precisely when
+    /// nothing is known about the endpoint. An invented tier is a 4xx on a
+    /// strict enum, so the mapping only emits a value that was PROVEN on the
+    /// wire, and `nil` means "no tier is safe — omit rather than guess".
+    ///
+    /// [thinking-blocks] Live proof (2026-11-29, api.mistral.ai): the endpoint
+    /// accepts EXACTLY ["high", "none"] — `low`, `medium`, `max`, `minimal` and
+    /// `xhigh` all answer 400 "reasoning_effort X is not supported for this
+    /// model". An earlier version mapped low/medium→"low", which would 400 for
+    /// every user who left the default tier. So: any enabled level sends
+    /// "high"; only when the catalog DECLARES tiers do we snap to one of them.
+    static func capabilityEffort(for level: ThinkingLevel, declared: [String]?) -> String? {
+        guard level.isEnabled else { return nil }
+        let tiers = Set((declared ?? []).map { $0.lowercased() })
+        guard !tiers.isEmpty else { return "high" }
+        // Declared enum: never invent — snap onto the strongest tier it owns.
+        for candidate in ["high", "medium", "low", "max", "minimal"] where tiers.contains(candidate) {
+            return candidate
+        }
+        return nil
+    }
+
     private static func emit(
         format: ThinkingWireFormat,
         ctx: ThinkingResolveContext,
         into body: inout [String: Any],
         gateEvents: inout [ThinkingGateEvent]
     ) -> (from: String?, to: String?) {
+
+        // [thinking-blocks] Explicit per-provider capability wins over every
+        // rule below, including the Mistral total prohibition. Off sends
+        // NOTHING (not an "off tier") because a strict low/medium/high enum
+        // rejects invented off values, and omission is the shape that has never
+        // produced a 400 here.
+        if ctx.acceptsRootReasoningEffort {
+            guard ctx.level.isEnabled else {
+                gateEvents.append(ThinkingGateEvent(
+                    id: "provider-accepts-root-effort", evidence: .endpointCapability,
+                    verdict: "off-omit"))
+                return (nil, nil)
+            }
+            // [thinking-blocks] Deliberately NOT gated on the catalog's
+            // `reasoning` bit. Live 2026-11-29: api.mistral.ai returns thinking
+            // blocks for mistral-large-latest and devstral-latest even though the
+            // bundled catalog marks both `reasoning: false` — the flag is stale
+            // in both directions, so trusting it would suppress working models.
+            // A model that truly rejects the key answers 400 and the request
+            // layer strips thinking and retries once (errorImplicatesUnknown
+            // ThinkingParam), so the downside is bounded.
+            let requested = Self.capabilityEffort(for: ctx.level, declared: ctx.declaredEffortValues)
+            guard let requested else {
+                gateEvents.append(ThinkingGateEvent(
+                    id: "provider-accepts-root-effort", evidence: .endpointCapability,
+                    verdict: "no-safe-tier"))
+                return (nil, nil)
+            }
+            body["reasoning_effort"] = requested
+            gateEvents.append(ThinkingGateEvent(
+                id: "provider-accepts-root-effort", evidence: .endpointCapability,
+                verdict: "emit:\(requested)"))
+            return (requested, requested)
+        }
 
         // [T-thinking-off-explicit] Strict-enum families never receive an off tier:
         // sending "minimal" to MiMo/Agnes killed the whole request (c5efeb1e). Applied

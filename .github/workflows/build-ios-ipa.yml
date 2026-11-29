@@ -127,6 +127,13 @@ jobs:
           test -d "$app"
           mkdir -p build/Payload
           cp -R "$app" build/Payload/OpenMinis.app
+          # 每包的 CFBundleVersion 必须不同。原来所有包都是 build 1，
+          # iOS / 侧载工具判定"同版本已安装"，跳过覆盖，手机上继续跑上一版
+          # ——678 和 679 都是 build 1，装完仍是旧二进制，白折腾一轮。
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion ${GITHUB_RUN_NUMBER}" \
+            build/Payload/OpenMinis.app/Info.plist
+          /usr/libexec/PlistBuddy -c "Print :CFBundleVersion" \
+            build/Payload/OpenMinis.app/Info.plist
           # A valid IPA must have Payload/OpenMinis.app at the archive root.
           # Zipping from inside Payload produced a root-level OpenMinis.app,
           # which sideloaders reject.
