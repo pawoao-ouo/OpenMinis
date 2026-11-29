@@ -1082,6 +1082,79 @@ static int ISHDecodeWaitStatus(int status) {
     });
 }
 
+// [T-shell-utf8-partial-lead] 逐字解码，不再整段退 Latin-1。
+// 病根：一段输出里只要有一个坏字节，旧逻辑会把整段当 Latin-1 显示，
+// 中文就成了乱码；块边界切开的半个字也会被当成坏字节丢掉。
+// 现在按 Unicode Table 3-7 校验每个序列，坏字节各算一个 U+FFFD，
+// 只有过半（>1/4）明显不是文本（比如 cat 一个可执行文件）才保留 Latin-1 观感。
+static NSUInteger ISHUTF8SeqLen(const uint8_t *b, NSUInteger i, NSUInteger len) {
+    uint8_t c = b[i];
+    if (c < 0x80) return 1;
+    NSUInteger n;
+    uint8_t lo = 0x80, hi = 0xBF;
+    if (c >= 0xC2 && c <= 0xDF) n = 2;
+    else if (c == 0xE0) { n = 3; lo = 0xA0; }
+    else if ((c >= 0xE1 && c <= 0xEC) || c == 0xEE || c == 0xEF) n = 3;
+    else if (c == 0xED) { n = 3; hi = 0x9F; }
+    else if (c == 0xF0) { n = 4; lo = 0x90; }
+    else if (c >= 0xF1 && c <= 0xF3) n = 4;
+    else if (c == 0xF4) { n = 4; hi = 0x8F; }
+    else return 0;
+    if (i + n > len) return 0;
+    if (b[i + 1] < lo || b[i + 1] > hi) return 0;
+    for (NSUInteger k = 2; k < n; k++) {
+        if ((b[i + k] & 0xC0) != 0x80) return 0;
+    }
+    return n;
+}
+
+static NSUInteger ISHUTF8BadSpan(const uint8_t *b, NSUInteger i, NSUInteger len) {
+    uint8_t c = b[i];
+    NSUInteger want = (c >= 0xC2 && c <= 0xDF) ? 2 : (c >= 0xE0 && c <= 0xEF) ? 3 : (c >= 0xF0 && c <= 0xF4) ? 4 : 1;
+    NSUInteger span = 1;
+    while (span < want && i + span < len && (b[i + span] & 0xC0) == 0x80) span++;
+    return span;
+}
+
+/// 解一段完整字节；结实的不完整尾巴由调用方先截掉。
+static NSString *ISHDecodeUTF8Text(const uint8_t *b, NSUInteger len) {
+    if (len == 0) return @"";
+    NSString *fast = [[NSString alloc] initWithBytes:b length:len encoding:NSUTF8StringEncoding];
+    if (fast) return fast;
+    NSUInteger start = 0;
+    while (start < len && start < 3 && (b[start] & 0xC0) == 0x80) start++;
+    NSUInteger invalid = 0;
+    for (NSUInteger i = start; i < len; ) {
+        NSUInteger n = ISHUTF8SeqLen(b, i, len);
+        if (n) { i += n; continue; }
+        NSUInteger span = ISHUTF8BadSpan(b, i, len);
+        BOOL truncatedAtEnd = (i + span == len) && b[i] >= 0xC2 && b[i] <= 0xF4;
+        if (!truncatedAtEnd) invalid += span;
+        i += span;
+    }
+    if (invalid * 4 > (len - start)) {
+        return [[NSString alloc] initWithBytes:b length:len encoding:NSISOLatin1StringEncoding] ?: @"";
+    }
+    NSMutableString *out = [NSMutableString stringWithCapacity:len];
+    NSUInteger runStart = start, i = start;
+    while (i < len) {
+        NSUInteger n = ISHUTF8SeqLen(b, i, len);
+        if (n) { i += n; continue; }
+        if (i > runStart) {
+            NSString *run = [[NSString alloc] initWithBytes:b + runStart length:i - runStart encoding:NSUTF8StringEncoding];
+            if (run) [out appendString:run];
+        }
+        [out appendString:@"\uFFFD"];
+        i += ISHUTF8BadSpan(b, i, len);
+        runStart = i;
+    }
+    if (len > runStart) {
+        NSString *run = [[NSString alloc] initWithBytes:b + runStart length:len - runStart encoding:NSUTF8StringEncoding];
+        if (run) [out appendString:run];
+    }
+    return out;
+}
+
 /// Return the length of the longest prefix that is valid UTF-8.
 /// If trailing bytes form an incomplete multi-byte sequence, they are excluded.
 + (NSUInteger)lastCompleteUTF8Length:(const uint8_t *)bytes length:(NSUInteger)len {
@@ -1235,23 +1308,15 @@ static int ISHDecodeWaitStatus(int status) {
                     // mid-character is handled by the EOF flush after the
                     // loop.
                 } else {
-                    // No valid UTF-8 at all — fallback to Latin1 for the entire buffer
-                    NSString *chunk = [[NSString alloc] initWithBytes:pendingBytes.bytes
-                                                               length:pendingBytes.length
-                                                             encoding:NSISOLatin1StringEncoding];
+                    // No valid UTF-8 at all — 逐字解，坏字节各算一个替换符；
+                    // 整段明显是二进制时才保留 Latin-1 观感。
+                    NSString *chunk = ISHDecodeUTF8Text((const uint8_t *)pendingBytes.bytes, pendingBytes.length);
                     if (chunk) [lineBuffer appendString:chunk];
                     [pendingBytes setLength:0];
                 }
             } else if (safeLen > 0) {
-                NSString *chunk = [[NSString alloc] initWithBytes:pendingBytes.bytes
-                                                           length:safeLen
-                                                         encoding:NSUTF8StringEncoding];
-                if (!chunk) {
-                    // UTF-8 decode still failed — fallback to Latin1
-                    chunk = [[NSString alloc] initWithBytes:pendingBytes.bytes
-                                                     length:safeLen
-                                                   encoding:NSISOLatin1StringEncoding];
-                }
+                // 逐字解：坏字节只坏它自己，不把整段拖成乱码。
+                NSString *chunk = ISHDecodeUTF8Text((const uint8_t *)pendingBytes.bytes, safeLen);
                 if (chunk) [lineBuffer appendString:chunk];
                 // Remove consumed bytes, keep incomplete trailing sequence
                 [pendingBytes replaceBytesInRange:NSMakeRange(0, safeLen) withBytes:NULL length:0];
