@@ -970,9 +970,25 @@ static BOOL ISHTaskIsDescendantOf(struct task *t, pid_t_ rootPid) {
 
 #pragma mark - Process Exit Handling
 
+// [T-ish-exit-status-decode] BEGIN decode-wait-status
+/// 内核的退出钩子给的是 wait(2) 的原始状态，不是退出码：`exit(n)` 到这里是
+/// `n << 8`（kernel/exit.c），被信号打死是信号号落在低 7 位。
+/// 直接拿来用，`exit 1` 会报成 256，"命令没找到"（127）会报成 32512，
+/// AI 读到就判错成败，后面全跟着错。
+/// 按 shell 报 `$?` 的口径解：正常退出取 WEXITSTATUS，信号死的算 128 + 信号。
+/// 负数是我们自己的哨兵（超时 / 启动失败），原样透传。
+static int ISHDecodeWaitStatus(int status) {
+    if (status < 0) return status;
+    int low = status & 0x7f;
+    if (low == 0) return (status >> 8) & 0xff;            // 正常退出
+    if (low == 0x7f) return 128 + ((status >> 8) & 0xff); // 被停住
+    return 128 + low;                                     // 被信号打死
+}
+// [T-ish-exit-status-decode] END decode-wait-status
+
 + (void)processDidExit:(NSNotification *)notification {
     int pid = [notification.userInfo[@"pid"] intValue];
-    int exitCode = [notification.userInfo[@"code"] intValue];
+    int exitCode = ISHDecodeWaitStatus([notification.userInfo[@"code"] intValue]);
 
     ISHShellExecutionContext *ctx;
     @synchronized(_activeExecutions) {
