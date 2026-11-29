@@ -691,6 +691,28 @@ actor ISHExecutionCoordinator {
             }
         }
 
+        // [T-ish-mount-verify] 挂完再核一遍：第一轮没挂上的补挂一次。
+        // 自签包或首次启动时，host 目录可能还没建好，bindMountPath 会失败——
+        // 以前只写一行日志就过去了，结果就是「别的目录都在，只有 memory 没了」，
+        // 用户只能自己发现。这里重试一次，并把最终缺的目录明确记下来。
+        for (idx, (persistDir, linuxDir)) in subdirs.enumerated() where mountedPaths[linuxDir] == nil {
+            try? fm.createDirectory(at: persistDir, withIntermediateDirectories: true)
+            ensureFakefsMetadata(for: linuxDir, isDirectory: true)
+            let retryErr = ISHKernel.shared.bindMountPath(linuxDir, toHostPath: persistDir.path)
+            if retryErr < 0 {
+                logger.error("MOUNT retry [\(idx)] STILL FAILED: \(linuxDir) -> \(persistDir.path) err=\(retryErr)")
+            } else {
+                mountedPaths[linuxDir] = persistDir
+                logger.info("MOUNT retry [\(idx)] OK on second attempt: \(linuxDir) -> \(persistDir.path)")
+            }
+        }
+        let missing = subdirs.map(\.linuxDir).filter { mountedPaths[$0] == nil }
+        if missing.isEmpty {
+            logger.info("MOUNT verify: all \(subdirs.count) dirs visible")
+        } else {
+            logger.error("MOUNT verify: STILL MISSING \(missing.joined(separator: ", "))")
+        }
+
         let elapsed = (CFAbsoluteTimeGetCurrent() - mountStart) * 1000
         logger.info("MOUNT bind-mounted \(subdirs.count) dirs for session \(sid) in \(String(format: "%.1f", elapsed))ms")
     }
