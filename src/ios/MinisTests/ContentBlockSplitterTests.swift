@@ -145,7 +145,9 @@ final class ContentBlockSplitterTests: XCTestCase {
         XCTAssertEqual(ThinkingRuleResolver.capabilityEffort(for: .max, declared: nil), "high")
         // A declared set is the only thing we snap to; never invent a tier.
         XCTAssertEqual(ThinkingRuleResolver.capabilityEffort(for: .max, declared: ["low", "high"]), "high")
-        XCTAssertNil(ThinkingRuleResolver.capabilityEffort(for: .high, declared: ["low", "medium"]))
+        // A declared set without "high" snaps DOWN its ladder — medium comes after
+        // high in preference order, so a ["low","medium"] model gets "medium".
+        XCTAssertEqual(ThinkingRuleResolver.capabilityEffort(for: .high, declared: ["low", "medium"]), "medium")
     }
 
     /// [thinking-blocks] The catalog's `reasoning` bit does NOT gate the field.

@@ -194,7 +194,9 @@ extension AIChatViewModel {
             //   "reasoning_effort is not enabled for this model"
             //   "reasoning_effort low is not supported for this model"
             // Both mean "strip it and retry", exactly like the unknown-param case.
-            "not enabled", "not supported",
+            // Phrase-scoped on purpose: bare "not supported" would also match
+            // unrelated capability complaints and cost the turn its thinking.
+            "not enabled for this model", "not supported for this model",
         ]
         return thinkingTokens.contains { text.contains($0) }
             && rejectionTokens.contains { text.contains($0) }

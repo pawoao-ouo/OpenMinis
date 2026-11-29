@@ -505,13 +505,6 @@ class OpenAIProvider private constructor(
     private val isMistral: Boolean = basePath.lowercase().contains("mistral.ai")
 
     /**
-     * [thinking-blocks] This endpoint accepts a ROOT `reasoning_effort` string
-     * (user-set per provider, default off). Outranks the hostname-derived
-     * Mistral prohibition — see the gate at the injectThinkingParams call.
-     */
-    private val acceptsRootReasoningEffort: Boolean = false
-
-    /**
      * [OpenMinis#163] Talking to xAI's own API (api.x.ai), as opposed to a relay
      * that merely serves grok-named models. Mirrors iOS OpenAIProvider.isXAI.
      *
@@ -1992,14 +1985,14 @@ class OpenAIProvider private constructor(
         // OpenMinis#87) — the request-parameter half of that fix was never
         // ported, so an enabled thinking level still put `reasoning_effort` on
         // the wire to api.mistral.ai.
-        // [thinking-blocks] The Mistral prohibition was inherited from a 422
-        // that rejected the NESTED `reasoning` object; the root
-        // `reasoning_effort` string is a different key and is accepted. An
-        // explicit per-provider capability therefore outranks the hostname
-        // guess.
-        if (!isMistral || acceptsRootReasoningEffort) {
-            injectThinkingParams(body, thinkingLevel, maxTokens)
-        }
+        // [thinking-blocks] The old blanket `!isMistral` gate is GONE: the 422 it
+        // came from rejected the NESTED `reasoning` object, while the root
+        // `reasoning_effort` is a different key. The resolver's Mistral rules now
+        // own the decision — root `reasoning_effort:"high"` for the model families
+        // measured live, and `omitEverything` for everything else on that endpoint
+        // (codestral / ministral still get nothing). Gating the CALL here would
+        // make those rules unreachable.
+        injectThinkingParams(body, thinkingLevel, maxTokens)
 
         // [OpenMinis#191] Opt this request into Anthropic prompt caching.
         // OpenRouter passes the field through to Anthropic but never injects it

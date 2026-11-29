@@ -424,9 +424,17 @@ final class OpenAIAgentProvider: AgentProvider, ProviderStreamCancellable {
                             if thinkingLevel.isEnabled, !rc.isEmpty { continuation.yield(.thinkingDelta(rc)) }
                         }
                         // Also check model-specific interleaved field (e.g. "reasoning_details")
+                        //
+                        // [thinking-blocks] Exclude every name the branches above (or
+                        // below) already consume. A model whose catalog interleaved
+                        // field IS "reasoning" or "reasoning_text" would otherwise
+                        // append the same text twice — upstream carries the same
+                        // exclusion list for the same reason.
                         if thinkingLevel.isEnabled,
                            let field = self.model.interleavedReasoningField,
                            field != "reasoning_content",
+                           field != "reasoning",
+                           field != "reasoning_text",
                            let rc = delta[field] as? String {
                             sawReasoningField = true
                             reasoningContent += rc
