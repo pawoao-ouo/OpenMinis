@@ -345,6 +345,8 @@ final class ProviderConfigStore: ObservableObject {
                     // init() already removed stored `.off` values from it;
                     // this stamps the one-time flag so we never scan again.
                     runStoredThinkingOffBackfillIfNeeded()
+                    // [T-thinking-auto] 这条路也需要证据，否则上限还是被目录锁死。
+                    rebuildThinkingCapabilityEvidence()
                     return
                 }
                 // [T-thinking-rules-phase2] Prime the synchronous thinking-rule cache the
@@ -378,6 +380,8 @@ final class ProviderConfigStore: ObservableObject {
                     // Staying on the JSON config: init() already removed
                     // stored `.off` values from it; stamp the flag here.
                     runStoredThinkingOffBackfillIfNeeded()
+                    // [T-thinking-auto] 同上：JSON 权威时也要算证据。
+                    rebuildThinkingCapabilityEvidence()
                     return
                 }
                 if !migratedFlag && dbNonEmpty {
@@ -394,6 +398,11 @@ final class ProviderConfigStore: ObservableObject {
                 // deleted + tombstoned so they don't resurrect.
                 let (deduped, prunedAtLoad) = Self.dedupeEntriesByModel(fresh)
                 self.config = deduped
+                // [T-thinking-auto] 能力证据必须在权威配置（含模型条目）就位后重算。
+                // 之前只在 save() 里算，冷启动走的是"加载"不是"保存"，证据一直空着，
+                // 上限被目录的 reasoning:false 锁死，用户得手动点一下 provider 页
+                // 触发一次保存才生效 —— 观感就是"规则不会自动命中"。
+                rebuildThinkingCapabilityEvidence()
                 // [T-provider-entry-composite-key] Build the legacyUuid map from
                 // the local entries (each entry's random uuid → its composite
                 // key), then normalize any group/binding/agent-loop reference

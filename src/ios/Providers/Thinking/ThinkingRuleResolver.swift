@@ -238,6 +238,7 @@ final class LastThinkingResolve: @unchecked Sendable {
     static let shared = LastThinkingResolve()
     private let lock = NSLock()
     private var last: Snapshot?
+    private var selfHeal: String?
 
     func record(_ snapshot: Snapshot) {
         lock.lock(); last = snapshot; lock.unlock()
@@ -246,6 +247,17 @@ final class LastThinkingResolve: @unchecked Sendable {
     func current() -> Snapshot? {
         lock.lock(); defer { lock.unlock() }
         return last
+    }
+
+    /// 服务端拒了这个思考参数、我们临时关掉思考重试时记一句。
+    /// Release 版没有报错弹窗，这一行是用户唯一能看见"为什么这次没有思考"的地方。
+    func noteSelfHeal(_ text: String) {
+        lock.lock(); selfHeal = text; lock.unlock()
+    }
+
+    func currentSelfHeal() -> String? {
+        lock.lock(); defer { lock.unlock() }
+        return selfHeal
     }
 }
 

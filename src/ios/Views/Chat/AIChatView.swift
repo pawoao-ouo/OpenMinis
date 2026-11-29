@@ -6486,6 +6486,9 @@ private struct TokenUsageSheet: View {
                         if !last.gates.isEmpty {
                             StatRow(label: "Gates", value: last.gates.joined(separator: " "), icon: "exclamationmark.triangle")
                         }
+                        if let heal = LastThinkingResolve.shared.currentSelfHeal() {
+                            StatRow(label: "Auto-heal", value: heal, icon: "bandage")
+                        }
                     }
                 }
 
