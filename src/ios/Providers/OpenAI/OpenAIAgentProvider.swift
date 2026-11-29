@@ -240,7 +240,10 @@ final class OpenAIAgentProvider: AgentProvider, ProviderStreamCancellable {
         // `supportsReasoning == nil` (catalog unknown — e.g. DeepSeek V4 fetched
         // from /v1/models) is treated as "allowed"; the UI lets the user toggle
         // in this case, so honor their choice and send the params.
-        if model.supportsReasoning ?? true {
+        if model.supportsReasoning ?? true
+            || provider.acceptsRootReasoningEffort
+            || ThinkingRuleCache.shared.isCapabilityEvidenced(
+                instanceId: provider.providerInstanceId ?? "", modelId: model.id) {
             // Mistral rejects `reasoning: {effort: ...}` with 422. Don't
             // inject thinking params at all on this endpoint.
             //
@@ -1269,6 +1272,15 @@ final class OpenAIAgentProvider: AgentProvider, ProviderStreamCancellable {
         // "did anything override it, on what evidence" — the two questions the original
         // "Provider error: 400" report could not answer at all.
         thinkingLogger.info("[resolve] model=\(model.id) level=\(level.rawValue) \(trace.logLine)")
+        // [T-thinking-diag] 同一份结果留在内存里，供「用量」面板显示。
+        LastThinkingResolve.shared.record(LastThinkingResolve.Snapshot(
+            rule: trace.matchedRuleLabel,
+            level: level.rawValue,
+            keys: trace.emittedKeys.sorted(),
+            supportsReasoning: model.supportsReasoning.map(String.init(describing:)) ?? "nil",
+            gates: trace.gateEvents.map(\.logFragment),
+            isMistral: isMistral
+        ))
     }
 
     /// [T-thinking-levels-data-driven] The wire effort string for a UI level,

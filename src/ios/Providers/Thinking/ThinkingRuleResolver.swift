@@ -220,6 +220,35 @@ final class ThinkingRuleCache: @unchecked Sendable {
     }
 }
 
+/// [T-thinking-diag] 最近一次请求实际写进 body 的思考字段。
+///
+/// Release 版没有 DebugJSONRPC，手机上没有任何地方能看到"这次到底发没发参数"，
+/// 于是"没显示思考"只能靠猜，已经猜错过三轮。每次 `injectThinkingParams` 结束后
+/// 记一条，聊天「用量」面板直接显示：请求没要 / 服务端没给 / 我这边没渲染，一眼分开。
+final class LastThinkingResolve: @unchecked Sendable {
+    struct Snapshot: Sendable {
+        var rule: String
+        var level: String
+        var keys: [String]
+        var supportsReasoning: String
+        var gates: [String]
+        var isMistral: Bool
+    }
+
+    static let shared = LastThinkingResolve()
+    private let lock = NSLock()
+    private var last: Snapshot?
+
+    func record(_ snapshot: Snapshot) {
+        lock.lock(); last = snapshot; lock.unlock()
+    }
+
+    func current() -> Snapshot? {
+        lock.lock(); defer { lock.unlock() }
+        return last
+    }
+}
+
 /// Data-driven replacement for the thinking-parameter if-return chain.
 ///
 /// PHASE 1 SCOPE — read before extending:
