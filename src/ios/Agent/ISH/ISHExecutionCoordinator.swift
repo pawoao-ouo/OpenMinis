@@ -740,9 +740,27 @@ actor ISHExecutionCoordinator {
         // 手机上拿不到 App 日志，出问题只能靠猜；这一份用 `cat` 就能读，
         // 每个目录挂没挂上、host 路径是什么、失败码是多少，一目了然。
         writeMountDiagnostics(sid: sid, subdirs: subdirs)
+        writeGuestMountProbe()
 
         let elapsed = (CFAbsoluteTimeGetCurrent() - mountStart) * 1000
         logger.info("MOUNT bind-mounted \(subdirs.count) dirs for session \(sid) in \(String(format: "%.1f", elapsed))ms")
+    }
+
+    /// [T-ish-mount-probe] 从 **iSH 内部**验证挂载，不看宿主侧。
+    ///
+    /// 宿主侧那条 symlink 存在，不代表 guest 里能用：实测过 touch 返回 0、
+    /// 文件却不在，mount 清单写 true、`ls` 里没有。判断"挂上了"只能进 guest 看。
+    private func writeGuestMountProbe() {
+        let cmd = "/bin/sh -c 'for d in memory skills shared mcp-servers stickers personas; do "
+            + "if [ -d /var/minis/$d ]; then echo \"$d OK `stat -c %d /var/minis/$d 2>/dev/null`\"; "
+            + "else echo \"$d MISSING\"; fi; done'"
+        let dir = AIChatViewModel.minisSharedPersistentDir
+        let target = dir.appendingPathComponent("ish-mount-probe.txt")
+        ISHKernel.shared.executeCommandAndWait(cmd, timeout: 15) { output, error in
+            let stamp = ISO8601DateFormatter().string(from: Date())
+            let body = "\(stamp)\n\(output ?? "")\n\(error.map { "error: \($0.localizedDescription)" } ?? "")\n"
+            try? body.write(to: target, atomically: true, encoding: .utf8)
+        }
     }
 
     // [T-ish-mount-diag] 把每个目录挂没挂上写成一份 JSON，放在 shared/ 下。
