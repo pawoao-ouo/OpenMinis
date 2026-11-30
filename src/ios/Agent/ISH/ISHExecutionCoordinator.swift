@@ -656,6 +656,10 @@ actor ISHExecutionCoordinator {
             // 名字被占着（建目录 ENOENT、建软链 EPERM），但后端没了，
             // 于是 stat 说不存在。App 侧再怎么 mkdir 都补不回来。
             // 挂之前先撤一次，干净的路径不受影响。
+            // [T-ish-mount-inode] meta.db 里没有这个路径的 inode，guest 里就没有
+            // 这一格：`ls` 不显示、`mkdir` 报 ENOENT、`ln` 报 EPERM，可深层的
+            // 文件照样读得到。挂之前先在 meta.db 登记目录本身，把这一格补出来。
+            ensureFakefsMetadata(for: linuxDir, isDirectory: true)
             ISHKernel.shared.bindUnmountPath(linuxDir)
             var err = ISHKernel.shared.bindMountPath(linuxDir, toHostPath: persistDir.path)
             // [T-ish-mount-verify2] 内核返回 0 不等于真挂上：上一版就是
