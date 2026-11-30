@@ -302,11 +302,20 @@ actor ISHExecutionCoordinator {
 
     /// Kill all currently-running commands across every session. Kept as the
     /// "broad stop" used by emergency cancel paths.
+    /// [P0-7 · T-ish-killpg-main-thread-watchdog] 杀进程组一律走这条串行队列。
+    ///
+    /// killProcessGroup 要拿内核的 pids_lock，可能阻塞很久。以前它在主线程上跑，
+    /// 真机崩过：主线程卡在 __psynch_mutexwait / killProcessGroup 里，CPU 才花了
+    /// 0.069s，纯粹是被阻塞，看门狗随后把 App 杀了。串行是故意的：并发扫描只会在
+    /// 同一把内核锁上抢，等待时间翻倍而不是变短。
+    static let killQueue = DispatchQueue(label: "com.openminis.ish.killpg", qos: .userInitiated)
+
     func stopCurrentCommand() {
         for (sid, queue) in perSessionInflight {
             for entry in queue where entry.pid > 0 {
-                logger.info("Coordinator stopping command pid=\(entry.pid) sid=\(sid)")
-                ISHShellExecutor.killProcessGroup(entry.pid)
+                let pid = entry.pid
+                logger.info("Coordinator stopping command pid=\(pid) sid=\(sid)")
+                Self.killQueue.async { ISHShellExecutor.killProcessGroup(pid) }
             }
         }
     }
@@ -316,8 +325,9 @@ actor ISHExecutionCoordinator {
     func stopCurrentCommand(sessionId: String) {
         guard let queue = perSessionInflight[sessionId] else { return }
         for entry in queue where entry.pid > 0 {
-            logger.info("Coordinator stopping command pid=\(entry.pid) sid=\(sessionId)")
-            ISHShellExecutor.killProcessGroup(entry.pid)
+            let pid = entry.pid
+            logger.info("Coordinator stopping command pid=\(pid) sid=\(sessionId)")
+            Self.killQueue.async { ISHShellExecutor.killProcessGroup(pid) }
         }
     }
 
@@ -504,40 +514,27 @@ actor ISHExecutionCoordinator {
             // 还拿不到 pid（只记了请求）；这里拿到 pid 后立刻补杀并唤醒，
             // 否则进程刚生下来就没人认领、跑到它自己的超时。
             if let cont = resumeBox.consumePendingCancel() {
-                ISHShellExecutor.killProcessGroup(pid)
-                ISHShellExecutor.finalizeTimedOutPid(pid)
+                // 先把结果交回去，杀和收尾丢给 killQueue：主线程不许等 pids_lock。
                 pidCallback(0)
                 cont.resume(throwing: CancellationError())
+                Self.killQueue.async {
+                    ISHShellExecutor.killProcessGroup(pid)
+                    ISHShellExecutor.finalizeTimedOutPid(pid)
+                }
                 return
             }
 
             // Timeout safety net
             let work = DispatchWorkItem { [weak self] in
                 guard let cont = resumeBox.claim() else { return }
-                // [T-ish-thread-leak] Reap the WHOLE process group, not just the
-                // root pid. A bare killProcess(pid, SIGTERM) leaves children +
-                // their emu task threads alive after the continuation resumes —
-                // they accumulate (gh-NNN threads, footprint climbs → jetsam).
-                // killProcessGroup sweeps pgid + descendants with a SIGTERM→
-                // SIGKILL escalation, so a hung/ignoring-SIGTERM tree still dies.
-                ISHShellExecutor.killProcessGroup(pid)
-                // [T-ish-shell-timeout-leak] Release the execution context
-                // ourselves instead of waiting for the exit notification that
-                // killProcessGroup is supposed to provoke. That notification
-                // never arrives when the task has already been reaped as a
-                // zombie, and the context then leaks with its two reader
-                // threads polling a dead pipe forever — about thirty timeouts
-                // exhaust the concurrent queue and no command can run again
-                // until the device is restarted.
-                //
-                // Called AFTER the kill so output written before the deadline
-                // is still readable, and it is a no-op if the command turned
-                // out to exit in time.
-                ISHShellExecutor.finalizeTimedOutPid(pid)
+                // [P0-7] 先给结果，再杀进程。
+                // killProcessGroup 要拿 pids_lock，可能无限阻塞；以前先杀后交结果，
+                // 一条卡在宿主 I/O 里的命令能把后面所有超时和 Stop 一起堵住。
+                // [T-ish-thread-leak] 杀的是整个进程组（pgid + 后代，SIGTERM→SIGKILL），
+                // 不是只杀根 pid —— 只杀根会把子进程和它们的 emu 线程留下，越积越多。
                 Task { await self?.recordInflightPid(sessionId: sessionId, id: myId, pid: 0) }
                 pidCallback(0)
-                logger.warning("Command timed out after \(effectiveTimeout)s — killing process group pid=\(pid)")
-                // 已经出的输出要留住：超时命令最需要的往往就是它最后打印的那几行。
+                logger.warning("Command timed out after \(effectiveTimeout)s — killing process group pid=\(pid) on killQueue")
                 let snap = partial.snapshot()
                 var timedOutOutput = snap.text.trimmingCharacters(in: .whitespacesAndNewlines)
                 if snap.dropped {
@@ -550,6 +547,13 @@ actor ISHExecutionCoordinator {
                     timedOutOutput = head + "。超时前已经输出的内容如下：\n" + timedOutOutput
                 }
                 cont.resume(returning: ISHCommandResult(output: timedOutOutput, exitCode: -1))
+                Self.killQueue.async {
+                    ISHShellExecutor.killProcessGroup(pid)
+                    // [T-ish-shell-timeout-leak] 自己释放执行上下文：退出通知对已经
+                    // 被回收的僵尸永远不会来，两条读线程会一直 polling 死管道，约三十次
+                    // 超时就把并发队列耗光。放在 kill 之后，命令若其实已退出就是 no-op。
+                    ISHShellExecutor.finalizeTimedOutPid(pid)
+                }
             }
             timeoutWork = work
             DispatchQueue.main.asyncAfter(
