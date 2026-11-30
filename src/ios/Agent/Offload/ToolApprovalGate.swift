@@ -41,11 +41,16 @@ enum ToolApprovalGate {
         //    每次会话重新问，不写进默认配置。
         switch ShellCommandPolicy.evaluate(trimmed) {
         case .deny(let reason):
+            // [P1-2] 拦下的也记账：事后能看出「模型试过读密钥」。
+            ShellAuditLog.shared.record(sessionId: sessionId ?? "-", command: trimmed,
+                                        decision: .denied, exitCode: nil, output: reason)
             return .blocked(reason)
         case .ask(let reason):
             // 按类别给会话放行，不按整条命令：点过「递归删除」不代表也允许强制推。
             let grantKey = "dangerous-shell:\(reason)"
             if suspension.hasSessionGrant(grantKey, sessionId: sessionId) {
+                ShellAuditLog.shared.record(sessionId: sessionId ?? "-", command: trimmed,
+                                            decision: .askApproved, exitCode: nil, output: reason)
                 return .proceed
             }
             let denyMessage = "用户拒绝了这条危险命令（\(reason)），没有执行。"
@@ -61,7 +66,13 @@ enum ToolApprovalGate {
                 sessionId: sessionId,
                 timeoutSeconds: 30
             )
-            return outcome(of: decision, denyMessage: denyMessage)
+            let result = outcome(of: decision, denyMessage: denyMessage)
+            let approved: Bool
+            if case .proceed = result { approved = true } else { approved = false }
+            ShellAuditLog.shared.record(sessionId: sessionId ?? "-", command: trimmed,
+                                        decision: approved ? .askApproved : .askDenied,
+                                        exitCode: nil, output: reason)
+            return result
         case .allow:
             break
         }
