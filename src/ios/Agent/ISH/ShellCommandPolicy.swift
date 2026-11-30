@@ -77,7 +77,7 @@ enum ShellCommandPolicy {
         #"\b(grep|rg|ag|awk|sed|cut|sort|uniq)\b"#,
         #"\b(cp|scp|rsync|tar|zip|base64|openssl|gpg)\b"#,
         #"\bpython3?\b.*\bopen\("#,
-        #"\bcurl\b.*(-d|--data|--data-binary|-F|--form)\b.*@[\w./-]*("#,
+        #"\bcurl\b.*(-d|--data|--data-binary|-F|--form)\b.*@"#,
         #"\bfile\b"#,
         #"\bwc\b"#,
     ]
