@@ -396,9 +396,9 @@ class ISHTerminalViewModel: ObservableObject {
         // Inject user-defined environment variables
         stepStart = CFAbsoluteTimeGetCurrent()
         let customEnv = EnvVarStore.shared.allAsDict()
-        if !customEnv.isEmpty {
-            ISHKernel.shared.customEnvironment = customEnv
-        }
+        // [T-envvar-disable] 无条件赋值。以前只在非空时才写，于是「把变量删光」
+        // 这件事根本不生效——内核里留着上一轮的那份，重进终端旧变量还在。
+        ISHKernel.shared.customEnvironment = customEnv
         logger.info("[StartShell] envVars: \(String(format: "%.1f", (CFAbsoluteTimeGetCurrent() - stepStart) * 1000))ms (\(customEnv.count) vars)")
 
         // Start shell
