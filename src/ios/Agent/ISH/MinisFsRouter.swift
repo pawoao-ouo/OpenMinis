@@ -248,7 +248,11 @@ final class MinisFsRouter: @unchecked Sendable {
             // would enumerate the tree; refuse.
             return blockedPath(forSession: sid)
         }
+        // [T-ish-memory-root-listing] 目录清单里要能看到这两个入口。
+        // 裸根目录不含敏感文件，放行；真正敏感的文件下面继续按人设判断。
+        if std == prefix { return nil }
         let tail = String(std.dropFirst(prefix.count + 1))  // after "/var/minis/memory/"
+        if tail == "personas" { return nil }
         guard tail.hasPrefix("personas/") else {
             // personas.json, legacy root files — not addressable per-persona.
             return blockedPath(forSession: sid)
@@ -282,6 +286,9 @@ final class MinisFsRouter: @unchecked Sendable {
         let prefix = AIChatViewModel.minisPersonasLinuxDir
         guard guestPath == prefix || guestPath.hasPrefix(prefix + "/") else { return nil }
         let std = (guestPath as NSString).standardizingPath
+        // [T-ish-personas-root-listing] 目录清单里让人设入口可见；
+        // 名单/personas.json 仍被下面这条规则挡死。
+        if std == prefix { return nil }
         guard std == prefix + "/regex-rules.json" else {
             return blockedPath(forSession: sid)
         }
