@@ -106,7 +106,36 @@ struct TextAttributes: OptionSet, Equatable {
 
 /// A single character cell in the terminal grid
 struct TerminalCell: Equatable {
-    var character: Character = " "
+
+    /// [T-terminal-glyph-key-no-character] 格子的 Unicode 标量，写格子时算一次
+    /// 存成整数，渲染时直接用。
+    ///
+    /// 渲染器每帧每个字都要查字形宽度缓存。以前在渲染里现算
+    /// `character.unicodeScalars.map(\.value)`，等于每帧每字都走一遍 String
+    /// 存储，1.14(16) 就是在这里被 Swift 运行时抓崩的。写格子时算好，热路径
+    /// 只拿到整数。
+    ///
+    /// first 内联，因为绝大多数格子是单标量；rest 只有组合序列才非空。
+    struct Glyph: Equatable {
+        var first: UInt32
+        var rest: [UInt32]
+
+        init(_ character: Character) {
+            var it = character.unicodeScalars.makeIterator()
+            // Character 不会是空的，但这里每次写格子都会跑，防御性取值别强解包
+            self.first = it.next()?.value ?? 0x20
+            var tail: [UInt32] = []
+            while let s = it.next() { tail.append(s.value) }
+            self.rest = tail
+        }
+
+        static let blank = Glyph(" ")
+    }
+
+    /// 格子的字符。要用 setCharacter 写——直接赋值会让 glyph 变旧。
+    private(set) var character: Character = " "
+    /// character 对应的标量，所有写入口都保持同步。见 Glyph。
+    private(set) var glyph: Glyph = .blank
     var foreground: TerminalColor = .default
     var background: TerminalColor = .default
     var attributes: TextAttributes = []
@@ -115,6 +144,31 @@ struct TerminalCell: Equatable {
 
     /// Whether this cell is part of a wide character (the trailing half)
     var isWideTrailer: Bool = false
+
+    /// 显式写 init、不用成员构造，glyph 才不会被落下。
+    /// 靠 character 的 didSet 不行：didSet 在初始化器里不触发，而
+    /// CursorStyle.makeCell 每次都走构造，那样每个格子都会存成空白字形，
+    /// 整个终端宽度都会算错。
+    init(character: Character = " ",
+         foreground: TerminalColor = .default,
+         background: TerminalColor = .default,
+         attributes: TextAttributes = [],
+         width: UInt8 = 1,
+         isWideTrailer: Bool = false) {
+        self.character = character
+        self.glyph = Glyph(character)
+        self.foreground = foreground
+        self.background = background
+        self.attributes = attributes
+        self.width = width
+        self.isWideTrailer = isWideTrailer
+    }
+
+    /// 换字符，同时重算 glyph。
+    mutating func setCharacter(_ c: Character) {
+        character = c
+        glyph = Glyph(c)
+    }
 
     static let blank = TerminalCell()
 }

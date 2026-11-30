@@ -145,10 +145,29 @@ final class TerminalTextView: UITextView {
 
 // MARK: - Glyph Advance Cache Key
 
-/// Key for caching measured glyph advances, keyed by character + font identity.
+/// Key for caching measured glyph advances, keyed by scalars + font identity.
+///
+/// [T-terminal-glyph-cache-hash] 两个字段都不是 String，是故意的。
+/// 以前是 Character（里面就是一整串 String 存储）+ 字体名字符串，每个字查一次
+/// 缓存都要现算哈希：别名表、UTF-8 存储、字体名拼接全在里面。5 起同类崩溃就是
+/// 这么来的（TerminalCanvasView 里哈希时 Swift 运行时抓崩）。整数直接哈希，
+/// 字体用 ObjectIdentifier，不再碰任何字符串。
+///
+/// 为什么连 Character 都不用、退到标量：Character 是字素簇，取它就要做
+/// 规范化，缓存键里这次规范化属于白做。代价是两个规范化后相同的字符各占一行，
+/// 量出来宽度一样，只是多一行缓存。
 private struct GlyphAdvanceKey: Hashable {
-    let character: Character
-    let fontName: String  // Use font name+size as identity
+    /// 格子的标量，单标量情形（几乎所有格子：ASCII、CJK、不带组合符的字）内联；
+    /// rest 只有组合序列才非空，常见路径不分配堆内存。
+    let first: UInt32
+    let rest: [UInt32]
+    let font: ObjectIdentifier
+
+    init(glyph: TerminalCell.Glyph, font: UIFont) {
+        self.first = glyph.first
+        self.rest = glyph.rest
+        self.font = ObjectIdentifier(font)
+    }
 }
 
 // MARK: - Container View (owns UIScrollView + UITextView + cursor overlay)
@@ -210,7 +229,7 @@ final class TerminalScrollContainerView: UIView {
     private let italicFont: UIFont
     private let boldItalicFont: UIFont
 
-    /// Cache of glyph advances keyed by (character string, font pointer).
+    /// Cache of glyph advances keyed by (scalars, font pointer).
     /// Used to compute kern adjustments that snap every character to the grid.
     private var glyphAdvanceCache: [GlyphAdvanceKey: CGFloat] = [:]
 
@@ -878,7 +897,7 @@ final class TerminalScrollContainerView: UIView {
                 // Snap glyph advance to the grid so cursor and text stay aligned.
                 // kern = (expectedCellWidth - actualGlyphAdvance)
                 let expectedAdvance = CGFloat(cell.width) * metrics.cellWidth
-                let actualAdvance = glyphAdvance(for: cell.character, font: font)
+                let actualAdvance = glyphAdvance(for: cell.character, glyph: cell.glyph, font: font)
                 let kern = expectedAdvance - actualAdvance
                 if abs(kern) > 0.01 {
                     attrs[.kern] = kern
@@ -908,8 +927,9 @@ final class TerminalScrollContainerView: UIView {
     /// Measure the actual rendering advance of a character in the given font.
     /// Uses CoreText to get the true glyph advance (including font substitution
     /// for emoji, which uses Apple Color Emoji instead of Menlo).
-    private func glyphAdvance(for char: Character, font: UIFont) -> CGFloat {
-        let key = GlyphAdvanceKey(character: char, fontName: font.fontName)
+    private func glyphAdvance(for char: Character, glyph: TerminalCell.Glyph,
+                              font: UIFont) -> CGFloat {
+        let key = GlyphAdvanceKey(glyph: glyph, font: font)
         if let cached = glyphAdvanceCache[key] {
             return cached
         }
@@ -920,9 +940,19 @@ final class TerminalScrollContainerView: UIView {
         let width = CTLineGetTypographicBounds(line, nil, nil, nil)
         let advance = CGFloat(width)
 
+        // [T-terminal-glyph-cache-hash] 缓存要有上限。以前无界，靠"键会归一化"
+        // 侥幸活着（终端只会出现有限的字符集）；换成标量数组键以后，两个归一化
+        // 相同的字符算两行，exotic 输入灌进来能撑爆。到顶就整块清掉，常见字符
+        // 一次重绘内就补回来——下面只是一次 CoreText 调用，不值得为它冒涨内存的险。
+        if glyphAdvanceCache.count >= Self.glyphAdvanceCacheMax {
+            glyphAdvanceCache.removeAll(keepingCapacity: true)
+        }
         glyphAdvanceCache[key] = advance
         return advance
     }
+
+    /// 终端现实中会重复出现的字符，四种字体都够用，还留了余量。
+    private static let glyphAdvanceCacheMax = 4096
 }
 
 // MARK: - UITextViewDelegate (URL tap interception)
