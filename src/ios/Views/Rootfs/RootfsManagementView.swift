@@ -122,6 +122,7 @@ struct RootfsManagementView: View {
                 }
 
                 MirrorsSectionView()
+                ContainerNetworkSection()
             }
 
             Section("Actions") {
@@ -450,5 +451,92 @@ class RootfsManagementViewModel: ObservableObject {
 #Preview {
     NavigationStack {
         RootfsManagementView()
+    }
+}
+
+
+// MARK: - [P1-4] 容器 DNS
+
+/// 容器里 /etc/resolv.conf 用哪套 DNS：跟随系统（Auto）还是自己填（Custom）。
+/// 判断逻辑全在 ContainerDnsSettings，这里只管把选择写进 UserDefaults 再让内核重写。
+struct ContainerNetworkSection: View {
+    @AppStorage(ContainerDnsSettings.modeKey) private var modeRaw = ContainerDnsSettings.Mode.auto.rawValue
+    @AppStorage(ContainerDnsSettings.serversKey) private var savedServers = ""
+    @State private var draft = ""
+    @State private var inUse: [String] = []
+
+    private var mode: ContainerDnsSettings.Mode { ContainerDnsSettings.Mode(rawValue: modeRaw) ?? .auto }
+    private var parsed: ContainerDnsSettings.Parsed { ContainerDnsSettings.parse(draft) }
+    private var draftChanged: Bool { parsed.servers != ContainerDnsSettings.parse(savedServers).servers }
+
+    var body: some View {
+        Section {
+            Picker("DNS Mode", selection: Binding(get: { mode }, set: { setMode($0) })) {
+                Text("Auto").tag(ContainerDnsSettings.Mode.auto)
+                Text("Custom").tag(ContainerDnsSettings.Mode.custom)
+            }
+            if mode == .custom {
+                TextField("One IPv4 or IPv6 address per line", text: $draft, axis: .vertical)
+                    .lineLimit(2...6)
+                    .font(.system(.body, design: .monospaced))
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .keyboardType(.numbersAndPunctuation)
+                if !parsed.invalid.isEmpty {
+                    Text("不是合法的 IPv4 / IPv6 地址：\(parsed.invalid.joined(separator: ", "))")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                } else if parsed.servers.isEmpty {
+                    Text("至少填一个 DNS 服务器。没填之前仍然用系统 DNS。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
+                Button("保存 DNS 服务器") { save() }
+                    .disabled(!parsed.invalid.isEmpty || parsed.servers.isEmpty || !draftChanged)
+            }
+            if !inUse.isEmpty {
+                LabeledContent("正在使用", value: inUse.joined(separator: "\n"))
+                    .font(.system(.footnote, design: .monospaced))
+            }
+        } header: {
+            Text("容器网络")
+        } footer: {
+            Text(mode == .auto
+                 ? "Auto 跟随系统 DNS，网络一变就跟着更新。代理 App 跑 Fake-IP / TUN 模式，或者 VPN 自带 DNS 时，保持 Auto。"
+                 : "Custom 只把这些服务器写进容器的 /etc/resolv.conf，换网络也不覆盖。一行一个地址，也可以用逗号；Linux 只用前 3 个。")
+        }
+        .onAppear {
+            draft = ContainerDnsSettings.parse(savedServers).servers.joined(separator: "\n")
+            refreshInUse()
+        }
+    }
+
+    private func setMode(_ newMode: ContainerDnsSettings.Mode) {
+        modeRaw = newMode.rawValue
+        apply()
+    }
+
+    private func save() {
+        let result = parsed
+        guard result.invalid.isEmpty, !result.servers.isEmpty else { return }
+        savedServers = result.servers.joined(separator: "\n")
+        draft = savedServers
+        apply()
+    }
+
+    /// 马上重写一次容器的 resolv.conf，和网络变化时走的是同一条路。
+    private func apply() {
+        ISHKernel.shared.refreshDns()
+        refreshInUse()
+    }
+
+    /// 容器此刻在用的 nameserver，从 bind-mount 进去的宿主机文件回读。
+    private func refreshInUse() {
+        let url = FileManager.default.urls(for: .libraryDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("MinisChat/dns/resolv.conf")
+        let text = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        inUse = text.split(separator: "\n")
+            .filter { $0.hasPrefix("nameserver ") }
+            .map { String($0.dropFirst("nameserver ".count)) }
     }
 }

@@ -20,6 +20,7 @@ extension ConfigRegistry {
         registerProviderCollections(into: r)
         registerDefaults(into: r)
         registerRootfsMirror(into: r)
+        registerNetwork(into: r)
         registerSession(into: r)
         registerSoul(into: r)
         registerMemory(into: r)
@@ -1427,4 +1428,59 @@ extension ConfigRegistry {
             }
         ))
     }
+
+    // MARK: Network — 容器 DNS（P1-4）
+    //
+    // 对应设置里「根文件系统 › 容器网络」那一块。两个键写下去都立刻生效：
+    // 和网络变化时一样，走 ISHKernel.refreshDns 重写容器的 /etc/resolv.conf。
+
+    @MainActor
+    private static func registerNetwork(into r: ConfigRegistry) {
+        r.register(ClosureField(
+            path: ContainerDnsSettings.modeKey,
+            displayName: "Container DNS mode",
+            description: "容器 /etc/resolv.conf 的来源。auto（默认）：跟随系统 DNS，网络一变就重读，代理 App 的 Fake-IP / TUN 模式和 VPN DNS 靠这一档。custom：只用 network.dnsCustomServers 里那几个，换网络不覆盖；custom 但一个合法地址都没有时退回 auto。",
+            valueSchema: .stringEnum(ContainerDnsSettings.Mode.allCases.map(\.rawValue)),
+            risk: .normal, revertable: true,
+            reader: { .string(ContainerDnsSettings.mode().rawValue) },
+            writer: { v in
+                guard case .string(let s) = v, let mode = ContainerDnsSettings.Mode(rawValue: s) else {
+                    throw ConfigError.invalidValue("expected one of: auto, custom")
+                }
+                UserDefaults.standard.set(mode.rawValue, forKey: ContainerDnsSettings.modeKey)
+                ISHKernel.shared.refreshDns()
+            }
+        ))
+        r.register(ClosureField(
+            path: ContainerDnsSettings.serversKey,
+            displayName: "Container custom DNS servers",
+            description: "network.dnsMode 是 custom 时容器用的 DNS 服务器：IPv4 / IPv6 地址。接受 JSON 数组或者逗号/换行分隔的一串。每项必须是字面地址（不收主机名、端口、%zone），存成规范形式并去重，Linux 只用前 3 个。清空后 custom 退回 auto。",
+            valueSchema: .array(.string(maxLength: 64)),
+            risk: .normal, revertable: true,
+            reader: { .array(ContainerDnsSettings.storedServers().map { .string($0) }) },
+            writer: { v in
+                // 收三种写法：JSON 数组、数组里的字符串、逗号/换行分隔的一整串。
+                let servers: [String]
+                switch v {
+                case .array(let items):
+                    let parsed = ContainerDnsSettings.parse(items.map { $0.displayString }.joined(separator: "\n"))
+                    if !parsed.invalid.isEmpty {
+                        throw ConfigError.invalidValue("not a valid IPv4 or IPv6 address: \(parsed.invalid.joined(separator: ", "))")
+                    }
+                    servers = parsed.servers
+                case .string(let text):
+                    let parsed = ContainerDnsSettings.parse(text)
+                    if !parsed.invalid.isEmpty {
+                        throw ConfigError.invalidValue("not a valid IPv4 or IPv6 address: \(parsed.invalid.joined(separator: ", "))")
+                    }
+                    servers = parsed.servers
+                default:
+                    throw ConfigError.typeMismatch(expected: "array of strings, or a comma/newline-separated string")
+                }
+                UserDefaults.standard.set(servers.joined(separator: "\n"), forKey: ContainerDnsSettings.serversKey)
+                ISHKernel.shared.refreshDns()
+            }
+        ))
+    }
+
 }

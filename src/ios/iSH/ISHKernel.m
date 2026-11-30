@@ -6,6 +6,7 @@
 //
 
 #import "ISHKernel.h"
+#import "Minis-Swift.h"   // MinisContainerDns（容器 DNS 设置）
 #import "CurrentRoot.h"
 // [GH#175] For sizeof(sockaddr_un.sun_path) — the Darwin HOST limit that
 // iSH's unchecked sprintf in fs/sock.c writes into. Safe to include here:
@@ -780,6 +781,15 @@ static void handle_process_exit(struct task *task, int code) {
     // emitted ~10 NSLog lines each pass (~1.5k lines/day). Collapsed into a
     // single summary line at the end; the failure paths (res_ninit fail,
     // inet_ntop fail) still log individually since those are diagnostic.
+    // [P1-4 · T-container-network-dns] 用户选了自定义 DNS 就只写他填的，
+    // 系统怎么变都不覆盖；auto 走下面的老路，一点不变。
+    NSString *customDNS = [MinisContainerDns customResolvConfForKernel];
+    if (customDNS) {
+        NSLog(@"ISHKernel: [DNS] configured: mode=custom (user servers, system DNS ignored)");
+        [self writeResolvConf:customDNS];
+        return;
+    }
+
     NSMutableString *resolvConf = [NSMutableString new];
 
     struct __res_state res;
