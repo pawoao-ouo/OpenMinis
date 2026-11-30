@@ -26,6 +26,9 @@ enum ISHCommandLimits {
     /// 上游的做法也是截断 + 留文件：上下文里塞十万字，既贵又会把别的东西挤掉。
     /// 写入失败就返回 nil，调用方只报截断，不乱指路。
     static func spillFullOutput(_ text: String, sessionId: String, command: String) -> String? {
+        // 上限 4MB：这条在主线程上跑，真写出一个几百 MB 的日志会把界面卡住。
+        // 超过就干脆不落盘，只留截断提示——宁可少一份文件，不卡她一秒钟。
+        guard text.utf8.count <= 4 * 1024 * 1024 else { return nil }
         let fm = FileManager.default
         let dir = AIChatViewModel.minisWorkspacePersistentDir(for: sessionId)
             .appendingPathComponent(".tool-output", isDirectory: true)

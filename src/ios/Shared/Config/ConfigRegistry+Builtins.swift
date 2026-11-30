@@ -21,6 +21,7 @@ extension ConfigRegistry {
         registerDefaults(into: r)
         registerRootfsMirror(into: r)
         registerNetwork(into: r)
+        registerShellAudit(into: r)
         registerSession(into: r)
         registerSoul(into: r)
         registerMemory(into: r)
@@ -1480,6 +1481,29 @@ extension ConfigRegistry {
                 UserDefaults.standard.set(servers.joined(separator: "\n"), forKey: ContainerDnsSettings.serversKey)
                 ISHKernel.shared.refreshDns()
             }
+        ))
+    }
+
+
+    // MARK: Shell — 命令审计账本（P1-2）
+    //
+    // 只读：能翻最近若干条，导不导出由用户自己看文件路径拿。
+
+    @MainActor
+    private static func registerShellAudit(into r: ConfigRegistry) {
+        r.register(ReadOnlyField(
+            path: "shell.audit.recent",
+            displayName: "Recent shell commands",
+            description: "命令审计账本的最近 100 条（JSON 行）。每条记：时间、会话、批没批、命令、退出码、输出摘要哈希。账本只追加，按月切。",
+            valueSchema: .array(.string(maxLength: 2000)),
+            reader: { .array(ShellAuditLog.shared.recent(limit: 100).map { .string($0) }) }
+        ))
+        r.register(ReadOnlyField(
+            path: "shell.audit.file",
+            displayName: "Audit log file",
+            description: "当月审计账本在设备上的路径，可导出。",
+            valueSchema: .string(maxLength: 1024),
+            reader: { .string(ShellAuditLog.shared.currentFilePath ?? "") }
         ))
     }
 
