@@ -112,11 +112,9 @@ class TerminalKeyInputView: UIView, UITextInput {
 
         if ctrlActive {
             // Convert to control character
-            if let firstChar = text.lowercased().first,
-               let ascii = firstChar.asciiValue,
-               ascii >= Character("a").asciiValue!,
-               ascii <= Character("z").asciiValue! {
-                let controlCode = ascii - Character("a").asciiValue! + 1
+            // [OpenMinis#277] 走共享映射表：以前是 ascii - 'a' + 1，大写锁开着
+            // 送进来的是 'A'，UInt8 减法直接下溢崩溃。
+            if let controlCode = TerminalControlKeyMapper.controlCode(for: text.lowercased()) {
                 sendBytes([controlCode])
                 onCtrlConsumed?()
                 TerminalRedrawLog.log(String(format: "insertText ctrl='%@' dispatch=%.1fms", text, TerminalRedrawLog.nowMs() - t0))
@@ -315,12 +313,13 @@ class TerminalKeyInputView: UIView, UITextInput {
         return commands
     }
 
+    /// [OpenMinis#277] Ctrl+字母的第二条路（另一条在 pressesBegan）。
+    /// 先转小写再查共享映射表，替换掉 ascii - 'a' + 1 —— 大写输入会让 UInt8
+    /// 下溢，运行时直接崩（大写锁开着按 Ctrl+C 必崩）。
     @objc private func handleCtrlKey(_ command: UIKeyCommand) {
-        guard let input = command.input,
-              let first = input.first,
-              let ascii = first.asciiValue else { return }
-        let controlCode = ascii - Character("a").asciiValue! + 1
-        sendBytes([controlCode])
+        guard let input = command.input?.lowercased(),
+              let code = TerminalControlKeyMapper.controlCode(for: input) else { return }
+        emitControlCode(code, fromPress: false)
     }
 
     @objc private func handleAltKey(_ command: UIKeyCommand) {
@@ -417,13 +416,62 @@ class TerminalKeyInputView: UIView, UITextInput {
                 sendBytes([0x1B, 0x5B, 0x32, 0x34, 0x7E]) // ESC[24~
                 handled = true
             default:
-                break
+                // [OpenMinis#277] 硬件键盘 Ctrl+键。在 super 之前处理，iPadOS 上
+                // 否则这次按键会继续走进文本输入系统，Ctrl 组合它什么也不插、
+                // 直接丢掉：打字正常，Ctrl+C / Ctrl+D 一点反应没有。Cmd 组合留给
+                // 系统（复制、粘贴、App 快捷键）。Ctrl+方向键由上面的分支处理。
+                let flags = key.modifierFlags
+                guard flags.contains(.control), !flags.contains(.command),
+                      let code = TerminalControlKeyMapper.controlCode(for: key.charactersIgnoringModifiers)
+                else { break }
+                if flags.contains(.alternate) {
+                    // Ctrl+Alt+键 → Meta（ESC 前缀）+ 控制码
+                    sendBytes([0x1B, code])
+                    lastControlEmit = (code, true, CACurrentMediaTime())
+                } else {
+                    emitControlCode(code, fromPress: true)
+                }
+                handled = true
             }
+            if handled { consumedPresses.insert(ObjectIdentifier(press)) }
         }
 
         if !handled {
             super.pressesBegan(presses, with: event)
         }
+    }
+
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let passthrough = presses.filter { consumedPresses.remove(ObjectIdentifier($0)) == nil }
+        if !passthrough.isEmpty { super.pressesEnded(passthrough, with: event) }
+    }
+
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let passthrough = presses.filter { consumedPresses.remove(ObjectIdentifier($0)) == nil }
+        if !passthrough.isEmpty { super.pressesCancelled(passthrough, with: event) }
+    }
+
+    /// pressesBegan 里吃掉的按键。它们结束/取消的批次也要一起吃掉，否则 UIKit
+    /// 会收到一个没有 begin 的 end（OpenMinis#277 第三步）。
+    private var consumedPresses: Set<ObjectIdentifier> = []
+
+    /// 最近一次发出的控制码、走的哪条路、什么时候。
+    private var lastControlEmit: (code: UInt8, fromPress: Bool, at: CFTimeInterval)?
+
+    /// [OpenMinis#277] 硬件 Ctrl+键的唯一出口。
+    ///
+    /// 一次按键在这套东西里可能到两次：pressesBegan 一次，keyCommands 动作一次，
+    /// 看 iPadOS 版本怎么派发。两次都发就是双字节，Ctrl+D 发两次会退回两层
+    /// shell。所以同一个码从「另一条路」在 50ms 内到，就丢掉；同一条路重复到
+    /// （按住不放）永远不丢。
+    private func emitControlCode(_ code: UInt8, fromPress: Bool) {
+        let now = CACurrentMediaTime()
+        if let last = lastControlEmit, last.code == code, last.fromPress != fromPress,
+           now - last.at < 0.05 {
+            return
+        }
+        lastControlEmit = (code, fromPress, now)
+        sendBytes([code])
     }
 
     // MARK: - Helpers
@@ -486,3 +534,33 @@ private class TerminalTextRange: UITextRange {
     override var end: UITextPosition { TerminalTextPosition(offset: range.upperBound) }
     override var isEmpty: Bool { range.length == 0 }
 }
+
+// MARK: - Hardware Ctrl+key mapping
+
+// [OpenMinis#277] BEGIN control-key-mapper
+/// Maps the key pressed together with Control to the byte a terminal expects.
+/// Pure and UIKit-free so it can be unit-tested in isolation.
+enum TerminalControlKeyMapper {
+    /// `characters` is the key WITHOUT modifiers (`UIKey.charactersIgnoringModifiers`).
+    /// Returns nil for keys that have no control meaning, which are left to UIKit.
+    static func controlCode(for characters: String) -> UInt8? {
+        guard characters.count == 1, let ch = characters.first, let ascii = ch.asciiValue else { return nil }
+        switch ch {
+        case "a"..."z", "A"..."Z":
+            // 抹掉低五位同时映射大小写（a=0x61、A=0x41 都落到 0x01...0x1A），
+            // 不做减法就不会下溢。
+            return ascii & 0x1F
+        // NUL。故意不做 Ctrl+Space：iPadOS 拿它切输入法，吃掉会把中文用户困在终端里。
+        // Ctrl+@ / Ctrl+2 给 NUL，和 xterm 一致。
+        case "@", "2":      return 0x00
+        case "[", "3":      return 0x1B   // ESC
+        case "\\", "4":     return 0x1C   // FS (SIGQUIT)
+        case "]", "5":      return 0x1D   // GS
+        case "^", "6":      return 0x1E   // RS
+        case "_", "-", "/", "7": return 0x1F   // US
+        case "?", "8":      return 0x7F   // DEL
+        default:            return nil
+        }
+    }
+}
+// [OpenMinis#277] END control-key-mapper
