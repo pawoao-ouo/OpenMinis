@@ -799,7 +799,23 @@ static BOOL ISHTaskIsDescendantOf(struct task *t, pid_t_ rootPid) {
     int hops = 0;
     while (t != NULL && hops < MAX_PID) {
         if (t->pid == rootPid) return YES;
-        t = t->parent;
+        struct task *parent = t->parent;
+        // [T-ish-killpg-stale-parent] 只往 pid 表还认账的父进程走。
+        //
+        // task_destroy 会把结构体清零，但不会把留下的子进程的 parent 指针
+        // 清掉。活着的子进程因此一直指着一个死父进程；等
+        // flush_deferred_frees 把那块内存放回去、malloc 又分给别人，这个指针
+        // 既不是 NULL 也没有清零，指向的是另一个对象。读它的 ->pid 就是
+        // EXC_BAD_ACCESS（0x7a8，1.14(12)，iOS 17.0 上真机崩过）。
+        //
+        // 用 pid_get_task 重新认一遍父进程：销毁的任务 pid 槽已被置 NULL，
+        // 槽被复用时返回的是别的指针，身份对不上就停。两种都停，不许顺着
+        // 野指针往下走。代价是每一跳多一次表查询，这条路本来就在扫 MAX_PID。
+        if (parent == NULL) return NO;
+        pid_t_ parentPid = parent->pid;
+        if (parentPid == 0 || parentPid >= MAX_PID) return NO;
+        if (pid_get_task((dword_t)parentPid) != parent) return NO;
+        t = parent;
         hops++;
     }
     return NO;
@@ -830,11 +846,13 @@ static BOOL ISHTaskIsDescendantOf(struct task *t, pid_t_ rootPid) {
     struct task *rootTask = pid_get_task((dword_t)pid);
     pid_t_ pgid = 0;
     if (rootTask) {
-        pgid = rootTask->group->pgid;
+        pgid = (rootTask->group != NULL) ? rootTask->group->pgid : 0;
         for (int i = 2; i < MAX_PID; i++) {
             struct task *t = pid_get_task(i);
             if (!t) continue;
-            BOOL byPgid = (pgid != 0 && t->group->pgid == pgid);
+            // [T-ish-killpg-stale-parent] task_destroy 会先把结构体清零再延后
+            // 释放，所以还能从 pid 表拿到的任务，group 可能在这一窗口里是 NULL。
+            BOOL byPgid = (pgid != 0 && t->group != NULL && t->group->pgid == pgid);
             BOOL byAncestry = ISHTaskIsDescendantOf(t, (pid_t_)pid);
             if (byPgid || byAncestry) {
                 send_signal(t, SIGTERM_, info);
@@ -870,7 +888,7 @@ static BOOL ISHTaskIsDescendantOf(struct task *t, pid_t_ rootPid) {
         for (int i = 2; i < MAX_PID; i++) {
             struct task *t = pid_get_task(i);
             if (!t) continue;
-            BOOL byPgid = (capturedPgid != 0 && t->group->pgid == capturedPgid);
+            BOOL byPgid = (capturedPgid != 0 && t->group != NULL && t->group->pgid == capturedPgid);
             BOOL byAncestry = ISHTaskIsDescendantOf(t, (pid_t_)capturedPid);
             if (byPgid || byAncestry) {
                 send_signal(t, SIGKILL_, info);
