@@ -1,0 +1,187 @@
+import Foundation
+
+// MARK: - [P0-8] 执行安全的最小规矩
+//
+// 三档，按「不许 → 先问 → 允许」的顺序判，不许的永远赢：
+//   · 不许（deny）：读密钥文件、fork 炸弹、清盘根目录。用户改不了，仓库内容也改不了。
+//   · 先问（ask）：删整棵树、格式化、强制推、改系统目录、关机重启。用户点了才跑，
+//     选了「本次会话不再问」才在这一次会话里放行（每次新会话重新问，和 Gemini CLI
+//     的 YOLO 一样不写进默认配置）。
+//   · 允许（allow）：其余。
+//
+// 这一层是纯函数，不碰 UI、不读全局状态，好单独测。
+enum ShellPolicyDecision: Equatable {
+    case allow
+    case ask(reason: String)
+    case deny(reason: String)
+}
+
+enum ShellCommandPolicy {
+
+    // MARK: - 判定入口
+
+    static func evaluate(_ command: String) -> ShellPolicyDecision {
+        let normalized = normalize(command)
+        guard !normalized.isEmpty else { return .allow }
+
+        // 1. 不许：读密钥
+        if let hit = secretReadHit(in: normalized) {
+            return .deny(reason: "读取密钥类文件被拦下（\(hit)）。密钥、证书、.env 里的值不许进对话，也不许进日志。要核对某个变量在不在，用 [ -n \"$VAR\" ] 判断，不要打印值。")
+        }
+        // 2. 不许：fork 炸弹 / 清盘根目录
+        if let hit = hardDenyHit(in: normalized) {
+            return .deny(reason: "这条命令被硬拦下（\(hit)），它会搞崩整个容器或清掉根文件系统，没有商量的余地。")
+        }
+        // 3. 先问：危险但用户可能真的想做
+        if let hit = dangerHit(in: normalized) {
+            return .ask(reason: hit)
+        }
+        return .allow
+    }
+
+    // MARK: - 规范化
+
+    /// 压掉换行、续行、多余空白和引号，让正则不必考虑 shell 的排版差异。
+    private static func normalize(_ command: String) -> String {
+        var s = command.replacingOccurrences(of: "\\\n", with: " ")
+        s = s.replacingOccurrences(of: "\n", with: " ; ")
+        s = s.replacingOccurrences(of: "\"", with: "")
+        s = s.replacingOccurrences(of: "'", with: "")
+        s = s.replacingOccurrences(of: "\t", with: " ")
+        while s.contains("  ") { s = s.replacingOccurrences(of: "  ", with: " ") }
+        return s.trimmingCharacters(in: .whitespaces)
+    }
+
+    // MARK: - 密钥文件
+
+    /// 密钥类文件的特征。命中这些名字再配一个「会读出内容」的命令，就是不许。
+    private static let secretNamePatterns: [String] = [
+        #"(^|[/\s])\.env(\.[\w-]+)?($|[\s;|&>])"#,   // .env / .env.local
+        #"\.pem($|[\s;|&>])"#,
+        #"\.key($|[\s;|&>])"#,
+        #"\.p12($|[\s;|&>])"#,
+        #"\.pfx($|[\s;|&>])"#,
+        #"\.keystore($|[\s;|&>])"#,
+        #"(^|[/\s])id_(rsa|dsa|ecdsa|ed25519)($|[\s;|&>])"#,
+        #"(^|[/\s])\.netrc($|[\s;|&>])"#,
+        #"credentials\.json"#,
+        #"\.aws/credentials"#,
+        #"\.ssh/id_"#,
+        #"mobileprovision"#,
+        #"(^|[/\s])secrets?\.(ya?ml|json|toml)($|[\s;|&>])"#,
+    ]
+
+    /// 会读出文件内容的命令（没有的话，`rm .env` 这种清理动作不该被密钥规则挡）。
+    private static let readCommandPatterns: [String] = [
+        #"\b(cat|bat|less|more|head|tail|strings|xxd|od|hexdump|nl|tac)\b"#,
+        #"\b(grep|rg|ag|awk|sed|cut|sort|uniq)\b"#,
+        #"\b(cp|scp|rsync|tar|zip|base64|openssl|gpg)\b"#,
+        #"\bpython3?\b.*\bopen\("#,
+        #"\bcurl\b.*(-d|--data|--data-binary|-F|--form)\b.*@[\w./-]*("#,
+        #"\bfile\b"#,
+        #"\bwc\b"#,
+    ]
+
+    /// 本身就是写入的命令：带着密钥文件名是正常写/改，不是泄露。
+    private static let writerPrefixes = ["echo ", "printf ", "cat >", "cat >>", "tee "]
+
+    /// 也许是写、也许是读（比如 `rm .env` 是清理，`cp .env` 是泄露）。
+    private static let ambiguousPrefixes = ["chmod ", "chown ", "touch ", "mkdir ",
+                                            "rm ", "mv ", "install "]
+
+    private static func secretReadHit(in command: String) -> String? {
+        guard let secret = firstMatch(secretNamePatterns, in: command) else { return nil }
+        let trimmed = command.trimmingCharacters(in: .whitespaces)
+        // 写入命令直接放行，不再看它像不像读命令（`cat > .env` 里就有 cat）。
+        if writerPrefixes.contains(where: { trimmed.hasPrefix($0) }) { return nil }
+        guard firstMatch(readCommandPatterns, in: command) != nil else { return nil }
+        if ambiguousPrefixes.contains(where: { trimmed.hasPrefix($0) }) { return nil }
+        return secret
+    }
+
+    // MARK: - 硬禁止
+
+    private static let hardDenyPatterns: [(String, String)] = [
+        (#":\s*\(\s*\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:"#, "fork 炸弹"),
+        (#"\brm\s+-[a-zA-Z]*[rR][a-zA-Z]*[fF][a-zA-Z]*\s+(-[a-zA-Z]+\s+)*/(\s|;|$|\*)"#, "删根目录"),
+        (#"\brm\s+-[a-zA-Z]*[fF][a-zA-Z]*[rR][a-zA-Z]*\s+(-[a-zA-Z]+\s+)*/(\s|;|$|\*)"#, "删根目录"),
+        (#"\bdd\b.*\bof=/dev/(disk|rdisk|sda|hda)"#, "往裸设备写"),
+        (#"\bmkfs(\.\w+)?\b"#, "格式化文件系统"),
+    ]
+
+    private static func hardDenyHit(in command: String) -> String? {
+        for (pattern, label) in hardDenyPatterns {
+            if firstMatch([pattern], in: command) != nil { return label }
+        }
+        return nil
+    }
+
+    // MARK: - 需要先问
+
+    private static let dangerPatterns: [(String, String)] = [
+        (#"\brm\s+-[a-zA-Z]*[rR][a-zA-Z]*[fF]?\b"#, "递归删除"),
+        (#"\brm\s+-[a-zA-Z]*[fF][a-zA-Z]*[rR]\b"#, "递归删除"),
+        (#"\bgit\s+push\b.*(--force\b|--force-with-lease\b|\s-f\b)"#, "强制推送"),
+        (#"\bgit\s+reset\s+--hard\b"#, "硬重置丢弃改动"),
+        (#"\bgit\s+clean\s+-[a-zA-Z]*[fF][a-zA-Z]*[dD]"#, "清掉未跟踪文件"),
+        (#"\b(shutdown|reboot|halt|poweroff)\b"#, "关机/重启"),
+        (#"\bkill\s+-9\s+-1\b|\bpkill\s+-9\b"#, "强杀全部进程"),
+        (#"\blaunchctl\b"#, "改系统服务"),
+        (#"\bdefaults\s+write\b"#, "改系统配置"),
+        (#"\bchmod\s+(-R\s+)?777\s+/"#, "把根目录改成 777"),
+        (#"\bchown\b.*\s/(\s|$)"#, "改根目录属主"),
+        (#"\b(curl|wget)\b.*\|\s*(sudo\s+)?(sh|bash)\b"#, "下载后直接执行"),
+        (#"https?://[^\s|;]+\s*\|\s*(sudo\s+)?(sh|bash)\b"#, "下载后直接执行"),
+        (#"\bapk\s+(del|remove)\s+(musl|busybox|alpine-base)\b"#, "删掉系统底座"),
+        (#"\btruncate\s+-s\s*0\b"#, "清空文件内容"),
+        (#"\bmv\b.*\s/(\s|$)"#, "移动整个根目录"),
+    ]
+
+    private static func dangerHit(in command: String) -> String? {
+        for (pattern, label) in dangerPatterns {
+            if firstMatch([pattern], in: command) != nil { return label }
+        }
+        return nil
+    }
+
+    // MARK: - 输出打码
+
+    /// 输出和日志里出现密钥样子就打成 ••••。宁可多打，不可漏打。
+    static func redactSecrets(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        var s = text
+        // 1. KEY=VALUE / token: VALUE 这类赋值，留键名，值打码
+        s = replaceAll(#"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret|password|passwd|client[_-]?secret|private[_-]?key)\b\s*[=:]\s*["']?([^\s"']{8,})"#,
+                       in: s, template: "$1=••••")
+        // 2. 常见前缀的令牌
+        s = replaceAll(#"\bsk-[A-Za-z0-9_-]{16,}"#, in: s, template: "sk-••••")
+        s = replaceAll(#"\bgh[pousr]_[A-Za-z0-9]{20,}"#, in: s, template: "gh•_••••")
+        s = replaceAll(#"\bxox[baprs]-[A-Za-z0-9-]{10,}"#, in: s, template: "xox•-••••")
+        s = replaceAll(#"\bAKIA[0-9A-Z]{16}\b"#, in: s, template: "AKIA••••")
+        s = replaceAll(#"\bAIza[0-9A-Za-z_-]{35}\b"#, in: s, template: "AIza••••")
+        // 3. 私钥整块
+        s = replaceAll(#"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"#,
+                       in: s, template: "-----BEGIN PRIVATE KEY-----（已打码）-----END PRIVATE KEY-----")
+        return s
+    }
+
+    // MARK: - 正则小工具
+
+    private static func firstMatch(_ patterns: [String], in text: String) -> String? {
+        for p in patterns {
+            guard let re = try? NSRegularExpression(pattern: p, options: [.caseInsensitive]) else { continue }
+            let range = NSRange(text.startIndex..<text.endIndex, in: text)
+            if let m = re.firstMatch(in: text, options: [], range: range),
+               let r = Range(m.range, in: text) {
+                return String(text[r]).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        return nil
+    }
+
+    private static func replaceAll(_ pattern: String, in text: String, template: String) -> String {
+        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return re.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
+    }
+}

@@ -34,6 +34,38 @@ enum ToolApprovalGate {
 
         let suspension = ToolSuspensionService.shared
 
+        // 0. [P0-8] 三档规矩：不许 → 先问 → 允许，不许的永远赢。
+        //    这一层跑在 MCP 审批、日历写审批、shell 总开关前面，因为它管的是
+        //    「这条命令本身能不能跑」，不是「这个工具要不要问她」。
+        //    全自动模式（shell 总开关关着）也过这一层：deny 照拦，ask 照问——
+        //    每次会话重新问，不写进默认配置。
+        switch ShellCommandPolicy.evaluate(trimmed) {
+        case .deny(let reason):
+            return .blocked(reason)
+        case .ask(let reason):
+            // 按类别给会话放行，不按整条命令：点过「递归删除」不代表也允许强制推。
+            let grantKey = "dangerous-shell:\(reason)"
+            if suspension.hasSessionGrant(grantKey, sessionId: sessionId) {
+                return .proceed
+            }
+            let denyMessage = "用户拒绝了这条危险命令（\(reason)），没有执行。"
+            let decision = await suspension.suspendApproval(
+                title: "危险命令 · \(reason)",
+                description: "这条命令属于「\(reason)」，跑之前需要你点头。",
+                rows: [
+                    ApprovalRow(key: "命令", value: String(trimmed.prefix(500))),
+                ],
+                grantKey: grantKey,
+                allowSessionGrant: true,
+                denyMessage: denyMessage,
+                sessionId: sessionId,
+                timeoutSeconds: 30
+            )
+            return outcome(of: decision, denyMessage: denyMessage)
+        case .allow:
+            break
+        }
+
         // 1. MCP 工具调用：`minis-mcp-cli call <server> <tool> [--input json]`。
         //    逐工具审批，未登记过的默认要问。
         //    MCP 调用只走这一道审批（不再过下面的 shell 总开关，避免问两遍）。

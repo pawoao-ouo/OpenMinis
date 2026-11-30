@@ -10,6 +10,7 @@
 
 import SwiftUI
 import UIKit
+import QuartzCore  // CACurrentMediaTime：Ctrl 双路去重要用它
 
 /// Invisible UIView that captures keyboard input and forwards to the terminal
 struct TerminalInputView: UIViewRepresentable {

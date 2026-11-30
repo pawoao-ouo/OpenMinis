@@ -193,7 +193,9 @@ extension AIChatViewModel {
         // every update is captured verbatim, ballooning the output with hundreds of redundant lines.
         // We replay each \r as a real terminal would: later text on the same line overwrites earlier text,
         // so only the final state of each line is kept — matching what you would actually see on screen.
-        var output = Self.sanitizeTerminalOutput(result.output)
+        // [P0-8] 输出里出现密钥样子先打码，再截断——打码要在截断之前，
+        // 否则半截密钥正好落在截断边界上，照样漏出去。
+        var output = ShellCommandPolicy.redactSecrets(Self.sanitizeTerminalOutput(result.output))
 
         // Apply truncation — keep head + tail so the model sees both the beginning and end
         if output.count > Self.kMaxToolResultChars {
