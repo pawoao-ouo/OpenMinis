@@ -373,7 +373,8 @@ actor ISHExecutionCoordinator {
         pidCallback: @escaping (Int32) -> Void,
         resumeBox: ISHCommandResumeBox
     ) async throws -> ISHCommandResult {
-        let effectiveTimeout = timeout ?? 300 // 5 minute default
+        // [P1-1] 默认超时只在一处定义，别在这里写死数字
+        let effectiveTimeout = timeout ?? ISHCommandLimits.defaultTimeout
 
         // Load user-defined env vars (nonisolated, reads from disk + Keychain)
         let customEnv = EnvVarStore.shared.allAsDict()
@@ -431,6 +432,10 @@ actor ISHExecutionCoordinator {
             // claim closure.
             var timeoutWork: DispatchWorkItem?
 
+            // [P1-1] 把每条输出镜像一份，超时的时候把已经出的内容带回去。
+            // 以前超时只回一句「timed out」，前面跑出多少全丢，模型等于摸黑。
+            let partial = ISHPartialOutputBox()
+
             let pid = ISHShellExecutor.executeExecutable(
                 "/bin/sh",
                 arguments: nil,
@@ -438,6 +443,7 @@ actor ISHExecutionCoordinator {
                 stdinData: stdinData,
                 fsContext: fsContext,
                 lineCallback: { line, _ in
+                partial.append(line)
                 lineCallback(line)
             }, completion: { [weak self] result in
                 guard let cont = resumeBox.claim() else { return }
@@ -531,7 +537,19 @@ actor ISHExecutionCoordinator {
                 Task { await self?.recordInflightPid(sessionId: sessionId, id: myId, pid: 0) }
                 pidCallback(0)
                 logger.warning("Command timed out after \(effectiveTimeout)s — killing process group pid=\(pid)")
-                cont.resume(returning: ISHCommandResult(output: "(command timed out after \(Int(effectiveTimeout))s)", exitCode: -1))
+                // 已经出的输出要留住：超时命令最需要的往往就是它最后打印的那几行。
+                let snap = partial.snapshot()
+                var timedOutOutput = snap.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if snap.dropped {
+                    timedOutOutput = "…（中间部分因为输出太多被省略）\n" + timedOutOutput
+                }
+                let head = "(command timed out after \(Int(effectiveTimeout))s)"
+                if timedOutOutput.isEmpty {
+                    timedOutOutput = head + " — 没有任何输出"
+                } else {
+                    timedOutOutput = head + "。超时前已经输出的内容如下：\n" + timedOutOutput
+                }
+                cont.resume(returning: ISHCommandResult(output: timedOutOutput, exitCode: -1))
             }
             timeoutWork = work
             DispatchQueue.main.asyncAfter(

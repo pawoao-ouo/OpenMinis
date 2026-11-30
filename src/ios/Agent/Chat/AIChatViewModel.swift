@@ -21,7 +21,8 @@ extension Notification.Name {
 final class AIChatViewModel: ObservableObject, SpeechControlling {
 
     /// Maximum characters returned in a single tool result to the model
-    static let kMaxToolResultChars = 15000
+    // [P1-1] 真正的数字在 ISHCommandLimits；这里只是给老调用点留的名字。
+    static let kMaxToolResultChars = ISHCommandLimits.toolResultCharLimit
 
     /// Maximum number of images retained in agent history when building the
     /// context sent to the model. Older images are replaced with a text
@@ -2650,7 +2651,8 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     var foregroundObserver: NSObjectProtocol?
     /// Timer that logs tool execution status while the app is backgrounded.
     var backgroundStatusTimer: Timer?
-    let defaultCommandTimeout: TimeInterval = 900 // 15 minutes
+    // [P1-1] 数字在 ISHCommandLimits，别在这里另开一个
+    let defaultCommandTimeout: TimeInterval = ISHCommandLimits.defaultTimeout
     /// PID of the currently running shell command (0 = none).
     @Published var runningCommandPid: Int32 = 0
     /// Start time of the currently running command (nil = no command running).

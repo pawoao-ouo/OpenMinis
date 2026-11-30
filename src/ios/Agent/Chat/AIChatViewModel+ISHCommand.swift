@@ -188,6 +188,11 @@ extension AIChatViewModel {
 
         await ShellCommandRingBuffer.shared.didExit(index: cmdIdx, exitCode: result.exitCode)
 
+        // [P1-2] 跑完记一条：谁、哪条命令、退出码、输出摘要（哈希 + 前 200 字）。
+        ShellAuditLog.shared.record(sessionId: sid, command: command,
+                                    decision: .executed, exitCode: result.exitCode,
+                                    output: result.output)
+
         // Fold carriage-return sequences: simulate terminal line-overwrite behaviour.
         // Tools like yt-dlp emit "\r[download] X%" to overwrite the current line; without a TTY
         // every update is captured verbatim, ballooning the output with hundreds of redundant lines.
@@ -198,17 +203,20 @@ extension AIChatViewModel {
         var output = ShellCommandPolicy.redactSecrets(Self.sanitizeTerminalOutput(result.output))
 
         // Apply truncation — keep head + tail so the model sees both the beginning and end
-        if output.count > Self.kMaxToolResultChars {
+        // [P1-1] 上限只在一处定义。全文不丢：超过就落一份到工作区，告诉模型去哪读，
+        // 上下文里只留头尾（塞十万字既费钱又挤掉别的东西）。
+        let limit = ISHCommandLimits.toolResultCharLimit
+        if output.count > limit {
             let totalChars = output.count
             let totalLines = output.components(separatedBy: "\n").count
-            let halfLen = Self.kMaxToolResultChars / 2
+            let halfLen = limit / 2
             let head = String(output.prefix(halfLen))
             let tail = String(output.suffix(halfLen))
-            output = head
-                + "\n\n...\n\n"
-                + tail
-                + "\n\n[OUTPUT TRUNCATED] Showing first & last \(halfLen) of \(totalChars) chars (\(totalLines) lines total)."
-                + "\nUse file_read tool to read specific sections."
+            var note = "\n\n[OUTPUT TRUNCATED] Showing first & last \(halfLen) of \(totalChars) chars (\(totalLines) lines total)."
+            if let path = ISHCommandLimits.spillFullOutput(output, sessionId: sid, command: command) {
+                note += "\nFull output: \(path) （用 file_read 或 shell 的 head/tail/rg 去看）"
+            }
+            output = head + "\n\n...\n\n" + tail + note
         }
 
         return CommandResult(output: output, exitCode: result.exitCode)
