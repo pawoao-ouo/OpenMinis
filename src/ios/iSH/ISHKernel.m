@@ -216,7 +216,24 @@ static void minis_fork_guard_start_pressure_source(void) {
 
 // Current phys_footprint in bytes, or 0 if unavailable. Matches the TASK_VM_INFO
 // pattern already used by HangDetector.m and BrowserResourceMonitor.swift.
-static uint64_t minis_current_phys_footprint(void) {
+//
+// [T-ish-forkguard-port-exhaustion] 走缓存，最多 250ms 读一次。
+//
+// task_info 是 MIG 调用，每次都要向系统要一个 reply port；iSH 每个客人任务
+// 起一条 detached 线程，fork 一多就是几千条短命线程，每条第一次碰 MIG 都要
+// 新占一个 port。这些 port 要等线程的 port set 拆掉才回收，而 detached 线程
+// 是懒回收的——分配速度超过回收速度，进程就被 EXC_RESOURCE / PORT_SPACE
+// 杀掉（单进程 11 万 port 上限），崩溃栈正好落在 task_info 上。
+//
+// 缓存把「fork 频率」和「MIG 调用频率」解耦：大部分 fork 根本不碰 MIG。
+// 对这个守门来说，250ms 的旧值完全够用——它本来就是粗粒度的天花板检查，
+// 读不到（0）都会放行，250ms 远短于它要拦的那种内存飙升。
+#define MINIS_FORK_GUARD_FOOTPRINT_TTL_NS (250ull * NSEC_PER_MSEC)
+
+static _Atomic uint64_t g_fork_guard_footprint_cached = 0;
+static _Atomic uint64_t g_fork_guard_footprint_stamp = 0;   // mach_absolute_time
+
+static uint64_t minis_read_phys_footprint(void) {
     task_vm_info_data_t info;
     mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
     kern_return_t kr = task_info(mach_task_self(), TASK_VM_INFO,
@@ -224,6 +241,25 @@ static uint64_t minis_current_phys_footprint(void) {
     if (kr != KERN_SUCCESS)
         return 0;
     return (uint64_t) info.phys_footprint;
+}
+
+static uint64_t minis_current_phys_footprint(void) {
+    static mach_timebase_info_data_t tb;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ mach_timebase_info(&tb); });
+
+    uint64_t now = mach_absolute_time();
+    uint64_t stamp = atomic_load_explicit(&g_fork_guard_footprint_stamp, memory_order_relaxed);
+    if (stamp != 0 && tb.denom != 0) {
+        uint64_t elapsed_ns = ((now - stamp) * tb.numer) / tb.denom;
+        if (elapsed_ns < MINIS_FORK_GUARD_FOOTPRINT_TTL_NS)
+            return atomic_load_explicit(&g_fork_guard_footprint_cached, memory_order_relaxed);
+    }
+
+    uint64_t footprint = minis_read_phys_footprint();
+    atomic_store_explicit(&g_fork_guard_footprint_cached, footprint, memory_order_relaxed);
+    atomic_store_explicit(&g_fork_guard_footprint_stamp, now, memory_order_relaxed);
+    return footprint;
 }
 
 static int minis_fork_memory_guard(void) {
