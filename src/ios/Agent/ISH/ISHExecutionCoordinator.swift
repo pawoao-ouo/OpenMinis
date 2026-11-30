@@ -776,8 +776,26 @@ actor ISHExecutionCoordinator {
         for (idx, item) in subdirs.enumerated() {
             let ok = mountedPaths[item.linuxDir] != nil
             let hostExists = fm.fileExists(atPath: item.persistDir.path)
+            // [T-ish-mount-diag2] 入口那条在 rootfs 的 data 目录里到底是什么：
+            // 残留软链（指向旧容器）会让 mkdir 报 ENOENT、stat 说不存在，
+            // 却在深层仍能命中；把它记下来才能一眼分清。
+            var entryKind = "none"
+            var entryTarget = ""
+            if let hostDir = resolveHostPath(item.linuxDir) {
+                var st = stat()
+                if lstat(hostDir.path, &st) == 0 {
+                    if (st.st_mode & S_IFMT) == S_IFLNK {
+                        entryKind = "symlink"
+                        entryTarget = (try? fm.destinationOfSymbolicLink(atPath: hostDir.path)) ?? "?"
+                    } else if (st.st_mode & S_IFMT) == S_IFDIR {
+                        entryKind = "dir"
+                    } else {
+                        entryKind = "file"
+                    }
+                }
+            }
             let comma = idx == subdirs.count - 1 ? "" : ","
-            lines.append("    {\"index\": \(idx), \"linux\": \"\(item.linuxDir)\", \"host\": \"\(item.persistDir.path)\", \"mounted\": \(ok), \"hostExists\": \(hostExists)}\(comma)")
+            lines.append("    {\"index\": \(idx), \"linux\": \"\(item.linuxDir)\", \"host\": \"\(item.persistDir.path)\", \"mounted\": \(ok), \"hostExists\": \(hostExists), \"entryKind\": \"\(entryKind)\", \"entryTarget\": \"\(entryTarget)\"}\(comma)")
         }
         lines.append("  ]")
         lines.append("}")
