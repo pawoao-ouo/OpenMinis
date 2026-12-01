@@ -236,60 +236,40 @@ final class MinisFsRouter: @unchecked Sendable {
         let prefix = AIChatViewModel.minisMemoryLinuxDir
         guard guestPath == prefix || guestPath.hasPrefix(prefix + "/") else { return nil }
 
-        // [T-ish-memory-persona-isolation] 会话 shell 的记忆根 = 这个会话自己的那份。
-        //
-        // 以前这里做的是"放行/拒绝"：放行之后落到静态挂载，而静态挂载是共享的
-        // memory 整根——于是任何会话 `ls /var/minis/memory` 就把所有人设的东西
-        // 看全了（原话、经验、教训、OPEN、brain.db）。路径翻译赢不过挂载点，
-        // 只在翻译层拦是拦不住的，必须换掉会话这一侧的挂载目标。
-        //
-        // 现在：人设明确的人看到自己的目录（默认人设就是记忆根，老文件都在那儿）；
-        // 认不出人设的会话给一个只属于自己的空目录，绝不回退到别人的记忆。
-        let hostRoot = memoryHostDir(forSession: sid)
+        // [T-ish-memory-persona-isolation] 记忆根是共享挂载（不挂就看不见目录），
+        // 隔离在"挑路径"这一层做：
+        //   · 默认人设（她自己）：根、根上的老文件、自己的 personas/<id>/ 都放行，
+        //     别人的目录一律挡。
+        //   · 其他人设：只放行 personas/<自己>/...；根、根上的老文件、别人的目录
+        //     全挡——读不到，也写不进。
+        //   · 认不出人设：全挡（fail closed），绝不回退到她的记忆。
+        guard let persona = persona(forSession: sid) else {
+            return blockedPath(forSession: sid)
+        }
+        let isOwner = (persona == PersonaStore.defaultPersonaID ||
+                       persona == PersonaStore.userProfilePersonaID)
         let std = (guestPath as NSString).standardizingPath
-        guard std.hasPrefix(prefix + "/") else { return hostRoot.path }
+        guard std.hasPrefix(prefix + "/") else {
+            // 裸根：她自己能列，别人不给。
+            return isOwner ? nil : blockedPath(forSession: sid)
+        }
         let tail = String(std.dropFirst(prefix.count + 1))
 
-        // 非默认人设：整根都是自己的，路径直接拼下去；不许再套 personas/ 结构。
-        if hostRoot != AIChatViewModel.minisMemoryPersistentDir {
-            guard !tail.hasPrefix("personas/") && !tail.hasPrefix(".unmapped/") else {
-                return blockedPath(forSession: sid)
-            }
-            return hostRoot.appendingPathComponent(tail).path
+        if tail == "personas" {
+            guard isOwner else { return blockedPath(forSession: sid) }
+            return AIChatViewModel.minisMemoryPersistentDir
+                .appendingPathComponent("personas", isDirectory: true).path
         }
-
-        // 默认人设（她自己）：根上的老文件（经验、教训、OPEN、brain.db……）是她的。
-        // 记忆不再有静态挂载，所以每条都要给明确宿主路径，不能再 return nil。
         guard tail.hasPrefix("personas/") else {
-            return hostRoot.appendingPathComponent(tail).path
+            // 根上的老文件（经验、教训、OPEN、brain.db……）是她的，别人不给。
+            return isOwner ? nil : blockedPath(forSession: sid)
         }
-        // personas/ 这一层的清单会点名所有存在的人设，不给。
-        if tail == "personas" { return blockedPath(forSession: sid) }
-        let persona = persona(forSession: sid) ?? PersonaStore.defaultPersonaID
         let afterPersonas = String(tail.dropFirst("personas/".count))
         let seg = afterPersonas.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: true).first.map(String.init) ?? ""
         if seg == persona || seg == PersonaStore.userProfilePersonaID {
-            return hostRoot.appendingPathComponent(tail).path
+            return nil  // 自己的目录，走挂载
         }
         return blockedPath(forSession: sid)
-    }
-
-    /// 这个会话的记忆宿主目录。
-    ///
-    /// - 默认人设：记忆根（她的老文件都在根上）。
-    /// - 其他人设：`personas/<id>/`。
-    /// - 认不出人设：`.unmapped/<会话>`，空的、只属于这一个会话，宁可看不见也不看别人的。
-    ///
-    /// 路由和挂载共用这一个口径，两边各拼一份路径迟早会分叉。
-    func memoryHostDir(forSession sid: String) -> URL {
-        let root = AIChatViewModel.minisMemoryPersistentDir
-        guard let pid = persona(forSession: sid) else {
-            return root.appendingPathComponent(".unmapped/\(sid)", isDirectory: true)
-        }
-        if pid == PersonaStore.defaultPersonaID || pid == PersonaStore.userProfilePersonaID {
-            return root
-        }
-        return PersonaStore.memoryDir(for: pid)
     }
 
     /// ［persona］F1: the personas registry mirror is not readable from a

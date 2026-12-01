@@ -589,16 +589,14 @@ actor ISHExecutionCoordinator {
         // routed dynamically by MinisFsRouter's path-translate hook based on
         // the calling task's fs_context, so they don't need a static mount and
         // don't need to be swapped on session change.
-        // [T-ish-memory-persona-isolation] memory 故意不挂。
+        // [T-ish-memory-persona-isolation] memory 必须有挂载才看得见。
         //
-        // 挂载表是内核级的、全局的：同一个 guest 路径只能有一个目标，后挂的
-        // 会话会把前一个顶掉。想在挂载上做"每人一份"，多开两个会话就互相串。
-        // 所以记忆交给路径翻译层——它按 fs_context 分会话，天然是每人一份。
-        // 这里只把目录 inode 补出来，免得 `/var/minis` 的清单里又没有这一行。
-        try? fm.createDirectory(at: MinisFsRouter.shared.memoryHostDir(forSession: sid),
-                                withIntermediateDirectories: true)
+        // 试过不挂、全靠路径翻译：`ls /var/minis/memory` 直接 No such file or
+        // directory——翻译层只决定"这扇门通向哪"，给不了目录项本身。所以挂载
+        // 恢复成共享记忆根，隔离靠下面那层按人设挑路径（别人的读不到、写不进）。
         ensureFakefsMetadata(for: AIChatViewModel.minisMemoryLinuxDir, isDirectory: true)
         let subdirs: [(persistDir: URL, linuxDir: String)] = [
+            (AIChatViewModel.minisMemoryPersistentDir, AIChatViewModel.minisMemoryLinuxDir),
             (AIChatViewModel.minisSkillsPersistentDir, AIChatViewModel.minisSkillsLinuxDir),
             (AIChatViewModel.minisSharedPersistentDir, AIChatViewModel.minisSharedLinuxDir),
             (AIChatViewModel.minisMcpServersPersistentDir, AIChatViewModel.minisMcpServersLinuxDir),
