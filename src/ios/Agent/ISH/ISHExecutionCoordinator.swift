@@ -196,20 +196,17 @@ actor ISHExecutionCoordinator {
 
         try Task.checkCancellation()
 
-        mountedSessionId = sessionId
-        ensureStaticMountsInitialized(for: sessionId)
-
-        // ［persona］F1: make sure the fs router knows this session's
-        // persona before any guest path translation runs for this command.
-        // loadSession normally notes it already; this is the backstop for
-        // sessions that run a command without a load (scheduled .new
-        // sessions, sub-agent children, retries). A lookup failure leaves
-        // the router unnoted, and the hook then fails closed for that
-        // session's memory paths — never the global current persona.
+        // ［persona］F1: 先定人设，再挂载。挂载目标就是"这个人设的记忆目录"，
+        // 顺序反了就会挂到"认不出人设"的兜底空目录里去，记忆看起来像丢了。
+        // loadSession 正常已经记过；这里是没走 load 的会话（定时任务、子代理、
+        // 重试）的兜底。查不到就留空，翻译层会 fail closed，绝不回退到别人的记忆。
         if MinisFsRouter.shared.persona(forSession: sessionId) == nil,
            let pid = await ChatStore.shared.personaId(for: sessionId) {
             MinisFsRouter.shared.notePersona(sessionId: sessionId, personaId: pid)
         }
+
+        mountedSessionId = sessionId
+        ensureStaticMountsInitialized(for: sessionId)
 
         let fsContext = MinisFsRouter.shared.context(for: sessionId)
 
@@ -592,8 +589,16 @@ actor ISHExecutionCoordinator {
         // routed dynamically by MinisFsRouter's path-translate hook based on
         // the calling task's fs_context, so they don't need a static mount and
         // don't need to be swapped on session change.
+        // [T-ish-memory-persona-isolation] memory 故意不挂。
+        //
+        // 挂载表是内核级的、全局的：同一个 guest 路径只能有一个目标，后挂的
+        // 会话会把前一个顶掉。想在挂载上做"每人一份"，多开两个会话就互相串。
+        // 所以记忆交给路径翻译层——它按 fs_context 分会话，天然是每人一份。
+        // 这里只把目录 inode 补出来，免得 `/var/minis` 的清单里又没有这一行。
+        try? fm.createDirectory(at: MinisFsRouter.shared.memoryHostDir(forSession: sid),
+                                withIntermediateDirectories: true)
+        ensureFakefsMetadata(for: AIChatViewModel.minisMemoryLinuxDir, isDirectory: true)
         let subdirs: [(persistDir: URL, linuxDir: String)] = [
-            (AIChatViewModel.minisMemoryPersistentDir, AIChatViewModel.minisMemoryLinuxDir),
             (AIChatViewModel.minisSkillsPersistentDir, AIChatViewModel.minisSkillsLinuxDir),
             (AIChatViewModel.minisSharedPersistentDir, AIChatViewModel.minisSharedLinuxDir),
             (AIChatViewModel.minisMcpServersPersistentDir, AIChatViewModel.minisMcpServersLinuxDir),

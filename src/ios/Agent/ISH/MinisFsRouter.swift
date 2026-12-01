@@ -235,36 +235,61 @@ final class MinisFsRouter: @unchecked Sendable {
     private func translateMemory(guestPath: String, sid: String) -> String? {
         let prefix = AIChatViewModel.minisMemoryLinuxDir
         guard guestPath == prefix || guestPath.hasPrefix(prefix + "/") else { return nil }
-        // Unknown persona fails closed: an unnoted session sees no memory.
-        // [T-ish-memory-persona-fallback] 认不出人设时按默认人设看，不再一律挡死。
-        // 工具路/新建会话的 shell 拿不到人设映射，之前直接判成外人：
-        // `ls /var/minis` 里就少了 memory 和 personas，看起来像目录丢了，
-        // 补挂载、重建目录都没用——它本来就在，只是被这条规则挡住。
-        // 隔离仍在：显式映射到某个人设时照样按那个人的规则走。
-        let persona = persona(forSession: sid) ?? PersonaStore.defaultPersonaID
-        let std = (guestPath as NSString).standardizingPath
-        // [T-ish-memory-persona-isolation] 根和 personas 这一层不给共享目录，
-        // 直接落到「自己那个人设」的宿主目录。
+
+        // [T-ish-memory-persona-isolation] 会话 shell 的记忆根 = 这个会话自己的那份。
         //
-        // 以前根层回的是共享的 memory 根：`ls /var/minis/memory` 就能把所有人设
-        // 的目录列出来，`ls /var/minis/memory/personas` 更是直接点名。读文件的
-        // 深层规则拦得住，可"谁存在"本身也是对方的东西。现在这两个入口都只看得见
-        // 自己——宁可结构上不像共享根，也不让两个会话互相看见、互相写脏。
-        // 路径口径和人设自己的记忆目录同一个来源，别在这里另拼一份
-        let ownDir = PersonaStore.memoryDir(for: persona)
-        guard std.hasPrefix(prefix + "/") else { return ownDir.path }
-        let tail = String(std.dropFirst(prefix.count + 1))  // after "/var/minis/memory/"
-        if tail == "personas" { return ownDir.path }
-        guard tail.hasPrefix("personas/") else {
-            // personas.json, legacy root files — not addressable per-persona.
-            return blockedPath(forSession: sid)
+        // 以前这里做的是"放行/拒绝"：放行之后落到静态挂载，而静态挂载是共享的
+        // memory 整根——于是任何会话 `ls /var/minis/memory` 就把所有人设的东西
+        // 看全了（原话、经验、教训、OPEN、brain.db）。路径翻译赢不过挂载点，
+        // 只在翻译层拦是拦不住的，必须换掉会话这一侧的挂载目标。
+        //
+        // 现在：人设明确的人看到自己的目录（默认人设就是记忆根，老文件都在那儿）；
+        // 认不出人设的会话给一个只属于自己的空目录，绝不回退到别人的记忆。
+        let hostRoot = memoryHostDir(forSession: sid)
+        let std = (guestPath as NSString).standardizingPath
+        guard std.hasPrefix(prefix + "/") else { return hostRoot.path }
+        let tail = String(std.dropFirst(prefix.count + 1))
+
+        // 非默认人设：整根都是自己的，路径直接拼下去；不许再套 personas/ 结构。
+        if hostRoot != AIChatViewModel.minisMemoryPersistentDir {
+            guard !tail.hasPrefix("personas/") && !tail.hasPrefix(".unmapped/") else {
+                return blockedPath(forSession: sid)
+            }
+            return hostRoot.appendingPathComponent(tail).path
         }
+
+        // 默认人设（她自己）：根上的老文件（经验、教训、OPEN、brain.db……）是她的。
+        // 记忆不再有静态挂载，所以每条都要给明确宿主路径，不能再 return nil。
+        guard tail.hasPrefix("personas/") else {
+            return hostRoot.appendingPathComponent(tail).path
+        }
+        // personas/ 这一层的清单会点名所有存在的人设，不给。
+        if tail == "personas" { return blockedPath(forSession: sid) }
+        let persona = persona(forSession: sid) ?? PersonaStore.defaultPersonaID
         let afterPersonas = String(tail.dropFirst("personas/".count))
         let seg = afterPersonas.split(separator: "/", maxSplits: 1, omittingEmptySubsequences: true).first.map(String.init) ?? ""
         if seg == persona || seg == PersonaStore.userProfilePersonaID {
-            return nil  // own dir (or the user profile) — fall through to the mount.
+            return hostRoot.appendingPathComponent(tail).path
         }
         return blockedPath(forSession: sid)
+    }
+
+    /// 这个会话的记忆宿主目录。
+    ///
+    /// - 默认人设：记忆根（她的老文件都在根上）。
+    /// - 其他人设：`personas/<id>/`。
+    /// - 认不出人设：`.unmapped/<会话>`，空的、只属于这一个会话，宁可看不见也不看别人的。
+    ///
+    /// 路由和挂载共用这一个口径，两边各拼一份路径迟早会分叉。
+    func memoryHostDir(forSession sid: String) -> URL {
+        let root = AIChatViewModel.minisMemoryPersistentDir
+        guard let pid = persona(forSession: sid) else {
+            return root.appendingPathComponent(".unmapped/\(sid)", isDirectory: true)
+        }
+        if pid == PersonaStore.defaultPersonaID || pid == PersonaStore.userProfilePersonaID {
+            return root
+        }
+        return PersonaStore.memoryDir(for: pid)
     }
 
     /// ［persona］F1: the personas registry mirror is not readable from a
