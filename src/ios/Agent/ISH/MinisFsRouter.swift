@@ -243,19 +243,18 @@ final class MinisFsRouter: @unchecked Sendable {
         // 隔离仍在：显式映射到某个人设时照样按那个人的规则走。
         let persona = persona(forSession: sid) ?? PersonaStore.defaultPersonaID
         let std = (guestPath as NSString).standardizingPath
-        guard std.hasPrefix(prefix + "/") else {
-            // The bare root (or a trailing-slash form of it) — a listing
-            // would enumerate the tree; refuse.
-            return blockedPath(forSession: sid)
-        }
-        // [T-ish-memory-root-host] 静态挂载那一层对 memory 根是坏的：深层目录
-        // 好、根自己 ENOENT。这里直接给宿主真实目录，绕开坏掉的那层。
-        if std == prefix { return AIChatViewModel.minisMemoryPersistentDir.path }
+        // [T-ish-memory-persona-isolation] 根和 personas 这一层不给共享目录，
+        // 直接落到「自己那个人设」的宿主目录。
+        //
+        // 以前根层回的是共享的 memory 根：`ls /var/minis/memory` 就能把所有人设
+        // 的目录列出来，`ls /var/minis/memory/personas` 更是直接点名。读文件的
+        // 深层规则拦得住，可"谁存在"本身也是对方的东西。现在这两个入口都只看得见
+        // 自己——宁可结构上不像共享根，也不让两个会话互相看见、互相写脏。
+        // 路径口径和人设自己的记忆目录同一个来源，别在这里另拼一份
+        let ownDir = PersonaStore.memoryDir(for: persona)
+        guard std.hasPrefix(prefix + "/") else { return ownDir.path }
         let tail = String(std.dropFirst(prefix.count + 1))  // after "/var/minis/memory/"
-        if tail == "personas" {
-            return AIChatViewModel.minisMemoryPersistentDir
-                .appendingPathComponent("personas", isDirectory: true).path
-        }
+        if tail == "personas" { return ownDir.path }
         guard tail.hasPrefix("personas/") else {
             // personas.json, legacy root files — not addressable per-persona.
             return blockedPath(forSession: sid)
