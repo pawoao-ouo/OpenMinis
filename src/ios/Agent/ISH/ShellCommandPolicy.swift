@@ -125,8 +125,13 @@ enum ShellCommandPolicy {
                   let m = re.firstMatch(in: part, options: [],
                                         range: NSRange(part.startIndex..<part.endIndex, in: part)),
                   let r = Range(m.range(at: 1), in: part) else { continue }
-            let targets = part[r...].split(whereSeparator: { $0 == " " || $0 == "\t" })
-                .map(String.init).filter { !$0.hasPrefix("-") }
+            let slice = part[r]
+            let raw = slice.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            var targets: [String] = []
+            for piece in raw {
+                let t = String(piece)
+                if !t.hasPrefix("-") { targets.append(t) }
+            }
             for t in targets where t.hasPrefix("/") && lexicallyResolvesToRoot(t) {
                 return "删根目录"
             }
@@ -136,11 +141,12 @@ enum ShellCommandPolicy {
 
     static func lexicallyResolvesToRoot(_ path: String) -> Bool {
         var stack: [String] = []
-        for part in path.split(separator: "/", omittingEmptySubsequences: true) {
+        for piece in path.split(separator: "/", omittingEmptySubsequences: true) {
+            let part = String(piece)
             switch part {
             case ".": continue
             case "..": if !stack.isEmpty { stack.removeLast() }
-            default: stack.append(String(part))
+            default: stack.append(part)
             }
         }
         return stack.isEmpty
@@ -192,7 +198,12 @@ enum ShellCommandPolicy {
         guard let m = re.firstMatch(in: command, options: [], range: range),
               let r = Range(m.range(at: 1), in: command) else { return false }
         let allowed = ["/tmp/", "/var/minis/workspace/", "/var/minis/offloads/", "/var/tmp/"]
-        let targets = command[r...].split(separator: " ").map(String.init).filter { !$0.hasPrefix("-") }
+        let raw = command[r].split(separator: " ")
+        var targets: [String] = []
+        for piece in raw {
+            let t = String(piece)
+            if !t.hasPrefix("-") { targets.append(t) }
+        }
         guard !targets.isEmpty else { return false }
         return targets.allSatisfy { t in
             allowed.contains { t.hasPrefix($0) || t == String($0.dropLast()) }
