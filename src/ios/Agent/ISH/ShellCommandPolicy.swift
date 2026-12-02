@@ -139,9 +139,27 @@ enum ShellCommandPolicy {
 
     private static func dangerHit(in command: String) -> String? {
         for (pattern, label) in dangerPatterns {
-            if firstMatch([pattern], in: command) != nil { return label }
+            guard firstMatch([pattern], in: command) != nil else { continue }
+            // 递归删除落在自己的临时地盘里不算危险：工作区、offloads、/tmp。
+            // 不然每次清个编译目录都弹窗，问到最后她会习惯性点同意，反而更糟。
+            if label == "递归删除" && isScopedDelete(command) { continue }
+            return label
         }
         return nil
+    }
+
+    /// `rm -r*` 删的每一个路径都在允许的临时目录里，就放行。
+    private static func isScopedDelete(_ command: String) -> Bool {
+        guard let re = try? NSRegularExpression(pattern: #"\brm\s+-[a-zA-Z]+\s+(.+)$"#) else { return false }
+        let range = NSRange(command.startIndex..<command.endIndex, in: command)
+        guard let m = re.firstMatch(in: command, options: [], range: range),
+              let r = Range(m.range(at: 1), in: command) else { return false }
+        let allowed = ["/tmp/", "/var/minis/workspace/", "/var/minis/offloads/", "/var/tmp/"]
+        let targets = command[r...].split(separator: " ").map(String.init).filter { !$0.hasPrefix("-") }
+        guard !targets.isEmpty else { return false }
+        return targets.allSatisfy { t in
+            allowed.contains { t.hasPrefix($0) || t == String($0.dropLast()) }
+        }
     }
 
     // MARK: - 输出打码
