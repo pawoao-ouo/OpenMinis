@@ -122,6 +122,7 @@ struct RootfsManagementView: View {
                 }
 
                 MirrorsSectionView()
+                AOJITSettingsSection()
                 ContainerNetworkSection()
             }
 

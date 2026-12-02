@@ -35,6 +35,14 @@ typedef void (^ISHCommandCompletionCallback)(NSString *output, NSError * _Nullab
 /// @return 0 on success, negative error code on failure
 - (int)bootWithRootPath:(NSString *)rootPath;
 
+/// [AOJIT] AOT 运行时：能覆盖到的模块走预编译镜像，不再纯解释。
+/// 没设过键按开处理；设过就听用户的。改完立即生效，只影响之后启动的命令。
++ (BOOL)isAOJITEnabled;
++ (void)setAOJITEnabled:(BOOL)enabled;
+/// 运行时自己的报告（和 guest 里 /proc/ish/jit 同一份文本）：模式、每个镜像、
+/// 每个模块的块数和命中数。
++ (NSString *)aojitStatusReport;
+
 /// Execute a command (starts interactive shell)
 /// @param command Command and arguments array, e.g. @[@"/bin/sh", @"-l"]
 /// @return 0 on success, negative error code on failure

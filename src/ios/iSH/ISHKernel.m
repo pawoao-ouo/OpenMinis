@@ -7,6 +7,11 @@
 
 #import "ISHKernel.h"
 #import "Minis-Swift.h"   // MinisContainerDns（容器 DNS 设置）
+// [AOJIT] AOT 运行时入口（deps/ish asbestos/guest-arm64/jit.h 不在拷贝头里）。
+// libish 用 -Djit=true -Djit_emit=false 编，这两个符号一定存在。
+int jit_control(const char *cmd, size_t len);
+size_t jit_describe(char *buf, size_t size);
+static NSString *const AOJITEnabledDefaultsKey = @"aojitEnabled";
 #import "CurrentRoot.h"
 // [GH#175] For sizeof(sockaddr_un.sun_path) — the Darwin HOST limit that
 // iSH's unchecked sprintf in fs/sock.c writes into. Safe to include here:
@@ -573,6 +578,37 @@ static void handle_process_exit(struct task *task, int code) {
     dispatch_queue_t _commandQueue;
 }
 
+#pragma mark - AOJIT
+
++ (BOOL)isAOJITEnabled {
+    // 没设过这个键时按开处理（新装就是开），用户关过就一直关。
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    if ([defaults objectForKey:AOJITEnabledDefaultsKey] == nil) return YES;
+    return [defaults boolForKey:AOJITEnabledDefaultsKey];
+}
+
++ (void)setAOJITEnabled:(BOOL)enabled {
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:AOJITEnabledDefaultsKey];
+    [self applyAOJIT];
+}
+
++ (void)applyAOJIT {
+    BOOL on = [self isAOJITEnabled];
+    const char *cmd = on ? "on" : "off";
+    int rc = jit_control(cmd, strlen(cmd));
+    NSLog(@"ISHKernel: [AOJIT] %s (rc=%d)", cmd, rc);
+}
+
++ (NSString *)aojitStatusReport {
+    size_t size = 16384;
+    char *buf = malloc(size);
+    if (buf == NULL) return @"";
+    jit_describe(buf, size);
+    NSString *report = [NSString stringWithUTF8String:buf] ?: @"";
+    free(buf);
+    return report;
+}
+
 + (ISHKernel *)shared {
     static ISHKernel *instance = nil;
     static dispatch_once_t onceToken;
@@ -637,6 +673,9 @@ static void handle_process_exit(struct task *task, int code) {
     } else {
         NSLog(@"ISHKernel: realpath(_dataPath) failed (errno=%d), bind-mount cycle guard disabled", errno);
     }
+
+    // [AOJIT] 在跑任何客人代码之前把运行时开关设好。
+    [ISHKernel applyAOJIT];
 
     // 2. Become init process (PID 1)
     err = become_first_process();

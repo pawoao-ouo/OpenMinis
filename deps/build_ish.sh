@@ -255,14 +255,18 @@ build_ish() {
             -Dlog_handler=nslog \
             -Dkernel=ish \
             -Dengine=asbestos \
-            -Dguest_arch=arm64
+            -Dguest_arch=arm64 \
+            -Djit=true \
+            -Djit_emit=false
     else
         # Reconfigure both options: an existing build-ios/ from before
         # b_ndebug was introduced would otherwise keep asserts enabled.
         log_info "Meson already configured, reconfiguring..."
         meson configure "$BUILD_DIR" \
             --buildtype="$MESON_BUILDTYPE" \
-            -Db_ndebug="$MESON_NDEBUG"
+            -Db_ndebug="$MESON_NDEBUG" \
+            -Djit=true \
+            -Djit_emit=false
     fi
 
     # Build libraries
@@ -480,6 +484,11 @@ main() {
     build_ish
     copy_outputs
     create_umbrella_header
+    # [AOJIT] AOT 镜像（deps/aot/aot_*.S）→ 平台库目录下的 libish_aot.a。
+    # 没有镜像也会产一个空壳，因为 App 是强制加载它的：镜像靠构造函数自己
+    # 注册，普通的 -l 链接会把没人引用的目标文件丢掉。
+    IOS_DEPLOYMENT_TARGET="$IOS_DEPLOYMENT_TARGET" \
+        bash "$SCRIPT_DIR/build_aot.sh"
     print_summary
 }
 

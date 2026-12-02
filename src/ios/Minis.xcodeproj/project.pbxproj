@@ -263,6 +263,8 @@
 		E5CFG0021 /* EnvVarsCollection.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5CFG0031 /* EnvVarsCollection.swift */; };
 		E5CKB0001 /* CookieBackupStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5CKB0002 /* CookieBackupStore.swift */; };
 		E5CR00001 /* ShellCommandRingBuffer.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5CR00011 /* ShellCommandRingBuffer.swift */; };
+		E5AJ00001 /* AOJITShellStats.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5AJ00011 /* AOJITShellStats.swift */; };
+		E5AJ00002 /* AOJITSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5AJ00012 /* AOJITSettingsView.swift */; };
 		E5CR00002 /* CrashReporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5CR00012 /* CrashReporter.swift */; };
 		E5CR00003 /* CrashSignalHandler.m in Sources */ = {isa = PBXBuildFile; fileRef = E5CR00013 /* CrashSignalHandler.m */; };
 		E5D00001 /* ProviderTypes.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5D00011 /* ProviderTypes.swift */; };
@@ -299,6 +301,7 @@
 		E5E000008 /* ShareCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5E000019 /* ShareCoordinator.swift */; };
 		E5E000009 /* MinisShare.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = E5E000010 /* MinisShare.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		E5E00000A /* MainInterface.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = E5E00001A /* MainInterface.storyboard */; };
+		E5A000A01 /* AOJITRestore in Resources */ = {isa = PBXBuildFile; fileRef = E5A000A11 /* AOJITRestore */; };
 		E5E0000A1 /* ExternalFileImporter.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5E0000A2 /* ExternalFileImporter.swift */; };
 		E5F000001 /* ISHExecutionCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5F000011 /* ISHExecutionCoordinator.swift */; };
 		E5F000031 /* ShellCommandPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5F000032 /* ShellCommandPolicy.swift */; };
@@ -1046,6 +1049,8 @@
 		E5CFG0031 /* EnvVarsCollection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = EnvVarsCollection.swift; path = Config/Collections/EnvVarsCollection.swift; sourceTree = "<group>"; };
 		E5CKB0002 /* CookieBackupStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CookieBackupStore.swift; sourceTree = "<group>"; };
 		E5CR00011 /* ShellCommandRingBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShellCommandRingBuffer.swift; sourceTree = "<group>"; };
+		E5AJ00011 /* AOJITShellStats.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AOJITShellStats.swift; sourceTree = "<group>"; };
+		E5AJ00012 /* AOJITSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AOJITSettingsView.swift; sourceTree = "<group>"; };
 		E5CR00012 /* CrashReporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CrashReporter.swift; sourceTree = "<group>"; };
 		E5CR00013 /* CrashSignalHandler.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = CrashSignalHandler.m; sourceTree = "<group>"; };
 		E5CR00014 /* CrashSignalHandler.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = CrashSignalHandler.h; sourceTree = "<group>"; };
@@ -1083,6 +1088,7 @@
 		E5E000017 /* SharedContainerStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedContainerStore.swift; sourceTree = "<group>"; };
 		E5E000018 /* Minis.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Minis.entitlements; sourceTree = "<group>"; };
 		E5E000019 /* ShareCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareCoordinator.swift; sourceTree = "<group>"; };
+		E5A000A11 /* AOJITRestore */ = {isa = PBXFileReference; lastKnownFileType = folder; path = AOJITRestore; sourceTree = "<group>"; };
 		E5E00001A /* MainInterface.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = MainInterface.storyboard; sourceTree = "<group>"; };
 		E5E0000A2 /* ExternalFileImporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExternalFileImporter.swift; sourceTree = "<group>"; };
 		E5F000011 /* ISHExecutionCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ISHExecutionCoordinator.swift; sourceTree = "<group>"; };
@@ -2498,6 +2504,7 @@
 				E5F000042 /* ISHCommandLimits.swift */,
 				E5F000052 /* ShellAuditLog.swift */,
 				E5CR00011 /* ShellCommandRingBuffer.swift */,
+				E5AJ00011 /* AOJITShellStats.swift */,
 			);
 			path = ISH;
 			sourceTree = "<group>";
@@ -2725,6 +2732,8 @@
 				AA26CCBD2F31080100AECF2D /* ISHTerminalView.swift */,
 				AA0838FE2F3B941A00049557 /* MirrorSpeedTestView.swift */,
 				AA0838BE2F3B941A00049557 /* RootfsManagementView.swift */,
+				E5AJ00012 /* AOJITSettingsView.swift */,
+				E5A000A11 /* AOJITRestore */,
 				AA0838BF2F3B941A00049557 /* RootfsResetButton.swift */,
 			);
 			path = Rootfs;
@@ -2993,6 +3002,7 @@
 				AA71B0222F44BEB200A28A5E /* Launch Screen.storyboard in Resources */,
 				F1T00032 /* user-manual.md in Resources */,
 				E51000003 /* Assets.xcassets in Resources */,
+				E5A000A01 /* AOJITRestore in Resources */,
 				E5PV00001 /* PrivacyInfo.xcprivacy in Resources */,
 				E5LC00001 /* Localizable.xcstrings in Resources */,
 				E5IP00001 /* InfoPlist.strings in Resources */,
@@ -3354,6 +3364,8 @@
 				E5F000051 /* ShellAuditLog.swift in Sources */,
 				E5F000002 /* MinisFsRouter.swift in Sources */,
 				E5CR00001 /* ShellCommandRingBuffer.swift in Sources */,
+				E5AJ00001 /* AOJITShellStats.swift in Sources */,
+				E5AJ00002 /* AOJITSettingsView.swift in Sources */,
 				E5BRM0001 /* BrowserResourceMonitor.swift in Sources */,
 				E5SRM0001 /* SystemResourceMonitor.swift in Sources */,
 				E5CR00002 /* CrashReporter.swift in Sources */,
@@ -4056,12 +4068,15 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				LIBRARY_SEARCH_PATHS = "$(SRCROOT)/../../deps/libs";
+				ISH_LIBS_DIR = "$(SRCROOT)/../../deps/libs";
+				LIBRARY_SEARCH_PATHS = "$(ISH_LIBS_DIR)";
 				MARKETING_VERSION = 1.13;
 				OTHER_LDFLAGS = (
 					"-lish_emu",
 					"-lish",
 					"-lfakefs",
+					"-force_load",
+					"$(ISH_LIBS_DIR)/libish_aot.a",
 				);
 				OTHER_SWIFT_FLAGS = "";
 				PRODUCT_BUNDLE_IDENTIFIER = com.openminis.clone;
@@ -4110,12 +4125,15 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				LIBRARY_SEARCH_PATHS = "$(SRCROOT)/../../deps/libs";
+				ISH_LIBS_DIR = "$(SRCROOT)/../../deps/libs";
+				LIBRARY_SEARCH_PATHS = "$(ISH_LIBS_DIR)";
 				MARKETING_VERSION = 1.13;
 				OTHER_LDFLAGS = (
 					"-lish_emu",
 					"-lish",
 					"-lfakefs",
+					"-force_load",
+					"$(ISH_LIBS_DIR)/libish_aot.a",
 				);
 				OTHER_SWIFT_FLAGS = "";
 				PRODUCT_BUNDLE_IDENTIFIER = com.openminis.clone;
