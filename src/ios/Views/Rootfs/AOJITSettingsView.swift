@@ -57,7 +57,7 @@ struct AOJITImage: Identifiable, Equatable {
     /// [T-aojit-restore] Plan B for core packages, only offered when the
     /// installed file is not in the image's family at all: put these packages
     /// back to the build bundled with the app, from the original signed Alpine
-    /// packages in the app bundle (AOJITRestore/, run by restore.sh with a
+    /// packages in the app bundle (AOJIT恢复/, run by restore.sh with a
     /// rollback download, a dry run and a rollback on failure).
     let restorePackages: [String]
     /// What the core package does, for the restore warning.
@@ -520,7 +520,7 @@ final class AOJITSettingsModel: ObservableObject {
     func fix(_ image: AOJITImage) {
         guard let spec = image.apkSpec, fixing == nil else { return }
         guard ISHKernel.shared.isBooted else {
-            fixError = AppLocalized("The Shell Container is not running yet. Open the terminal once, then try again.")
+            fixError = AppLocalized("容器还没启动。先打开一次终端，再回来试。")
             return
         }
         fixing = image.id
@@ -531,7 +531,7 @@ final class AOJITSettingsModel: ObservableObject {
                 self.fixing = nil
                 if result.exitCode != 0 {
                     let tail = result.output.split(separator: "\n").suffix(3).joined(separator: "\n")
-                    self.fixError = AppLocalized("apk add \(spec) failed: \(tail)")
+                    self.fixError = AppLocalized("apk add \(spec) 失败：\(tail)")
                 }
                 self.refresh()
             }
@@ -542,15 +542,15 @@ final class AOJITSettingsModel: ObservableObject {
     /// the build bundled with the app. Only offered when the installed build
     /// matches none of the recorded images, and only called from the warning
     /// alert (AOJITSettingsSection). The work is done in the guest by
-    /// AOJITRestore/restore.sh; see its header for the safety steps.
+    /// AOJIT恢复/restore.sh; see its header for the safety steps.
     func restore(_ image: AOJITImage) {
         guard !image.restorePackages.isEmpty, fixing == nil else { return }
         guard ISHKernel.shared.isBooted else {
-            fixError = AppLocalized("The Shell Container is not running yet. Open the terminal once, then try again.")
+            fixError = AppLocalized("容器还没启动。先打开一次终端，再回来试。")
             return
         }
-        guard let bundled = Bundle.main.url(forResource: "AOJITRestore", withExtension: nil) else {
-            fixError = AppLocalized("The bundled packages are missing from this build of the app.")
+        guard let bundled = Bundle.main.url(forResource: "AOJIT恢复", withExtension: nil) else {
+            fixError = AppLocalized("这个安装包里没带恢复用的那几个 apk。")
             return
         }
         fixing = image.id
@@ -577,13 +577,13 @@ final class AOJITSettingsModel: ObservableObject {
             await MainActor.run {
                 self.fixing = nil
                 switch code {
-                case 0: self.fixNotice = AppLocalized("Restored \(target). Commands started from now on use AOJIT.")
-                case 1: self.fixNotice = AppLocalized("\(target) is already installed.")
-                case 11: self.fixError = AppLocalized("Nothing was changed: the installed build could not be downloaded as a rollback (offline, or the repository has another build). Try again online.")
-                case 12: self.fixError = AppLocalized("Nothing was changed: the dry run would also change other packages.\n\(tail)")
-                case 13: self.fixError = AppLocalized("The install failed and was rolled back to the previous build. Nothing else was changed.\n\(tail)")
-                case 14: self.fixError = AppLocalized("The install and the rollback both failed. The previous packages are kept: run “apk add /var/cache/minis-aojit/rollback/*.apk” in the terminal.\n\(tail)")
-                default: self.fixError = AppLocalized("Restoring \(target) failed: \(tail)")
+                case 0: self.fixNotice = AppLocalized("已恢复 \(target)。从现在起新启动的命令会用 AOJIT。")
+                case 1: self.fixNotice = AppLocalized("\(target) 已经是这个版本，不用恢复。")
+                case 11: self.fixError = AppLocalized("什么都没改：装着的那个版本下载不下来，没法回滚（可能没网，或仓库里没有那个包）。联网后再试。")
+                case 12: self.fixError = AppLocalized("什么都没改：试运行发现会连带改动别的软件包。\n\(tail)")
+                case 13: self.fixError = AppLocalized("安装失败，已经回滚到原来的版本，别的东西没动。\n\(tail)")
+                case 14: self.fixError = AppLocalized("安装和回滚都失败了，原来的包还在：在终端里跑 “apk add /var/cache/minis-aojit/rollback/*.apk” 可以手动回去。\n\(tail)")
+                default: self.fixError = AppLocalized("恢复 \(target) 失败：\(tail)")
                 }
                 self.refresh()
             }
@@ -597,12 +597,12 @@ struct AOJITSettingsSection: View {
     /// The module whose Fix is waiting for the user to confirm it.
     @State private var pendingFix: AOJITImage?
     /// The core module whose restore is waiting for the user to confirm it.
-    @State private var pendingRestore: AOJITImage?
+    @State private var pending恢复: AOJITImage?
 
     var body: some View {
         Section {
             Toggle(isOn: Binding(get: { model.enabled }, set: { model.setEnabled($0) })) {
-                Label("AOJIT Optimization", systemImage: "bolt.horizontal.circle")
+                Label("AOJIT 加速", systemImage: "bolt.horizontal.circle")
             }
             if model.enabled {
                 ForEach(AOJITImage.catalog) { image in
@@ -619,11 +619,11 @@ struct AOJITSettingsSection: View {
             Text("AOJIT")
         } footer: {
             VStack(alignment: .leading, spacing: 6) {
-                Text("Runs JIT code recorded and compiled ahead of time for the libraries below, instead of emulating them instruction by instruction. Shell pipelines typically run 2–4× faster. Applies to commands started after switching.")
+                Text("把预先录好、提前编译好的 JIT 代码直接跑，不再一条一条解释执行。终端里的管道命令通常快 2–4 倍。只影响切换之后新启动的命令。")
                 // [T-aojit-family]
-                Text("Each library has one image, recorded from the build listed: that build runs at full speed. Other versions of the same library still run the code that did not change from the image and emulate the rest, so they get part of the gain.")
+                Text("每个库一个镜像，按下面列的版本录制：那个版本全速跑。同一个库的其它版本，跟镜像里一致的部分照样走镜像，剩下的还是解释执行，所以能拿到一部分加速。")
                 if !model.enabled {
-                    Text("Covers: \(AOJITImage.catalog.map(\.name).joined(separator: ", "))")
+                    Text("覆盖：\(AOJITImage.catalog.map(\.name).joined(separator: ", "))")
                 }
             }
         }
@@ -632,28 +632,28 @@ struct AOJITSettingsSection: View {
         // user's container, which can replace (even downgrade) an installed
         // package. Say exactly what will be installed and let the user confirm.
         .confirmationDialog(
-            pendingFix.map { AppLocalized("Install \($0.build.package)?") } ?? "",
+            pendingFix.map { AppLocalized("安装 \($0.build.package)？") } ?? "",
             isPresented: Binding(get: { pendingFix != nil }, set: { if !$0 { pendingFix = nil } }),
             titleVisibility: .visible,
             presenting: pendingFix
         ) { image in
-            Button("Install \(image.build.package)") { model.fix(image) }
-            Button("Cancel", role: .cancel) {}
+            Button("安装 \(image.build.package)") { model.fix(image) }
+            Button("取消", role: .cancel) {}
         } message: { image in
-            Text("Runs “apk add \(image.apkSpec ?? "")” in the Shell Container. If another version of \(image.name) is installed, it is replaced with this one, which may be older. Other packages are not changed.")
+            Text("会在容器里跑 “apk add \(image.apkSpec ?? "")”。如果装着 \(image.name) 的别的版本，会被换成这个（可能更旧）。其它包不动。")
         }
         // [T-aojit-restore] Plan B for a core package: a warning, not a plain
         // confirmation. The destructive button is the only way to start it.
         .alert(
-            pendingRestore.map { AppLocalized("Restore \($0.build.package)?") } ?? "",
-            isPresented: Binding(get: { pendingRestore != nil }, set: { if !$0 { pendingRestore = nil } }),
-            presenting: pendingRestore
+            pending恢复.map { AppLocalized("恢复 \($0.build.package)？") } ?? "",
+            isPresented: Binding(get: { pending恢复 != nil }, set: { if !$0 { pending恢复 = nil } }),
+            presenting: pending恢复
         ) { image in
-            Button("Restore", role: .destructive) { model.restore(image) }
-            Button("Cancel", role: .cancel) {}
+            Button("恢复", role: .destructive) { model.restore(image) }
+            Button("取消", role: .cancel) {}
         } message: { image in
             Text(image.coreRole ?? "") + Text(verbatim: "\n\n")
-                + Text("This is a core system package: if it breaks, no program in the Shell Container can start. Minis first downloads the installed build for a rollback and does a dry run, stops without changing anything if other packages would be affected, and rolls back if the install fails. Back up files you cannot lose before continuing. The next apk upgrade may replace the restored build again.")
+                + Text("这是系统底层的包：它坏了，容器里任何程序都起不来。Minis 会先下载当前版本做回滚，再试运行；发现会连带影响别的包就原地停手；装失败就自动回滚。继续之前把不能丢的文件备份好。下一次 apk upgrade 可能又把它换掉。")
         }
     }
 
@@ -668,37 +668,37 @@ struct AOJITSettingsSection: View {
             }
             Text(image.binaries).font(.caption.monospaced()).foregroundStyle(.secondary)
             Text(image.affects).font(.caption).foregroundStyle(.secondary)
-            Text("Image recorded from \(image.build.package)").font(.caption2).foregroundStyle(.tertiary)
+            Text("镜像录制版本：\(image.build.package)").font(.caption2).foregroundStyle(.tertiary)
             // [T-aojit-family] What the installed file gets from the image.
             switch state {
             case .matched:
-                Text("Full speed: this is the recorded build.").font(.caption2).foregroundStyle(.secondary)
+                Text("全速：就是录制的那个版本。").font(.caption2).foregroundStyle(.secondary)
             case .family(let file):
-                Text("Another version is installed (\(file)): code unchanged since \(image.build.package) runs from the image, the rest is emulated.")
+                Text("装着的是另一个版本（\(file)）：从 \(image.build.package) 起没变的代码走镜像，其余解释执行。")
                     .font(.caption2).foregroundStyle(.secondary)
             case .mismatch:
-                Text("The installed file is not a version this image can serve, so it runs without AOJIT.")
+                Text("装着的文件不是这个镜像能用的版本，所以不启用 AOJIT。")
                     .font(.caption2).foregroundStyle(.secondary)
             default:
                 EmptyView()
             }
             if let c = model.runtime.coverage(for: image), c.blocks > 0 {
-                Text("AOT coverage: \(Self.percent(c.hits, of: c.blocks)) of \(c.blocks) blocks").font(.caption2).foregroundStyle(.tertiary)
+                Text("AOT 覆盖：\(c.blocks) 块里命中 \(Self.percent(c.hits, of: c.blocks))").font(.caption2).foregroundStyle(.tertiary)
                 if c.moved > 0 {
-                    Text("\(c.moved) of them reused from another version by content").font(.caption2).foregroundStyle(.tertiary)
+                    Text("其中 \(c.moved) 块按内容复用了别的版本").font(.caption2).foregroundStyle(.tertiary)
                 }
             }
             // Plan B only when the installed file is not in the family at all.
             if !image.restorePackages.isEmpty, case .mismatch = state {
-                Text("You can put back the build bundled with Minis.")
+                Text("可以把它换回 Minis 自带的那版。")
                     .font(.caption2).foregroundStyle(.secondary)
                 Button(role: .destructive) {
-                    pendingRestore = image
+                    pending恢复 = image
                 } label: {
                     if model.fixing == image.id {
-                        HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Restoring…") }
+                        HStack(spacing: 6) { ProgressView().controlSize(.small); Text("正在恢复…") }
                     } else {
-                        Text("Restore bundled \(image.build.package)")
+                        Text("恢复 bundled \(image.build.package)")
                     }
                 }
                 .buttonStyle(.bordered)
@@ -710,11 +710,11 @@ struct AOJITSettingsSection: View {
                     pendingFix = image
                 } label: {
                     if model.fixing == image.id {
-                        HStack(spacing: 6) { ProgressView().controlSize(.small); Text("Installing…") }
+                        HStack(spacing: 6) { ProgressView().controlSize(.small); Text("正在安装…") }
                     } else if case .family = state {
-                        Text("Install \(image.build.package) for full speed")
+                        Text("安装 \(image.build.package) for full speed")
                     } else {
-                        Text("Fix: install \(image.build.package)")
+                        Text("修复：安装 \(image.build.package)")
                     }
                 }
                 .buttonStyle(.bordered)
