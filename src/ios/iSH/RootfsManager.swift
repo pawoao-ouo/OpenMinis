@@ -662,6 +662,24 @@ class RootfsManager {
         sqlite3_bind_blob(stmt, index, utf8, Int32(utf8.count), Self.SQLITE_TRANSIENT)
     }
 
+    /// 把一个 bundle 目录里的文件逐个放进 rootfs 的某个 guest 目录。
+    /// AOJIT 的恢复包（restore.sh + 几个 apk）就是靠它落进去再执行的。
+    func stageFiles(from dir: URL, toLinuxDir linuxDir: String) throws {
+        let fm = FileManager.default
+        for name in try fm.contentsOfDirectory(atPath: dir.path) {
+            let src = dir.appendingPathComponent(name)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: src.path, isDirectory: &isDir), !isDir.boolValue else { continue }
+            let relativePath = "\(linuxDir)/\(name)"
+            let dest = dataPath.appendingPathComponent(String(relativePath.dropFirst()))
+            try fm.createDirectory(at: dest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if fm.fileExists(atPath: dest.path) { try fm.removeItem(at: dest) }
+            try fm.copyItem(at: src, to: dest)
+            ensureParentDirsInMetaDB(for: relativePath)
+            ensureFakefsMetadata(for: relativePath, isDirectory: false, mode: 0o100644)
+        }
+    }
+
     func ensureFakefsMetadata(for linuxPath: String, isDirectory: Bool, mode: UInt32? = nil) {
         let metaDBPath = rootfsPath.appendingPathComponent("meta.db").path
         var db: OpaquePointer?
