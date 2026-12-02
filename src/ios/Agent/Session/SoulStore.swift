@@ -887,6 +887,25 @@ enum SoulMDParser {
         return out
     }
 
+    /// [user-profile-freeform 12-03] 只写正文，不生成 frontmatter。
+    /// 「我自己」这页不需要 name/style/lang 头——她写什么就是什么，
+    /// AI 读到的是同一段原文。文件里已经有头的（旧版本写的）保留头，
+    /// 只替换正文，别把人设的元数据冲掉。
+    static func saveBody(_ body: String, for personaID: String) throws {
+        let url = fileURL(for: personaID)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                 withIntermediateDirectories: true)
+        let existing = (try? String(contentsOf: url, encoding: .utf8)) ?? ""
+        var header = ""
+        if existing.hasPrefix("---") {
+            let after = existing.index(existing.startIndex, offsetBy: 3)
+            if let close = existing.range(of: "\n---", range: after..<existing.endIndex) {
+                header = String(existing[existing.startIndex..<close.upperBound]) + "\n\n"
+            }
+        }
+        try (header + body + "\n").write(to: url, atomically: true, encoding: .utf8)
+    }
+
     private static func escape(_ s: String) -> String {
         s.replacingOccurrences(of: "\\", with: "\\\\")
          .replacingOccurrences(of: "\"", with: "\\\"")
@@ -1339,60 +1358,94 @@ enum SystemPromptBuilder {
     }
 
     static func userProfileSection(from file: SoulFile?) -> String {
-        guard let raw = file?.body, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        else { return "" }
-        let body = raw
+        var bodyText = (file?.body ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        // [nsfw-separate 12-03] NSFW 单独一页写，存在 NSFW.md；开关只控制
+        // 这一页进不进模型。「我自己」的正文原样注入，不做格式解析。
+        let nsfwText = userProfileNSFWInjectionEnabled
+            ? userProfileNSFWBody(for: PersonaStore.userProfilePersonaID)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            : ""
+        // 新页面有内容时，正文里遗留的旧 `## NSFW` 小节不再重复注入。
+        if !nsfwText.isEmpty {
+            bodyText = removingNSFWSection(from: bodyText)
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        guard !bodyText.isEmpty || !nsfwText.isEmpty else { return "" }
 
         var blocks: [String] = []
-        var pendingTitle: String?
-        var pendingLines: [String] = []
-
-        func flush() {
-            guard let title = pendingTitle else { pendingLines = []; return }
-            // 只保留真填了的行：形如 "- x：" 冒号后为空的是模板占位。
-            let filled = pendingLines.filter { line in
-                let stripped = line.replacingOccurrences(of: "- ", with: "").trimmingCharacters(in: .whitespaces)
-                guard let colon = stripped.firstIndex(of: "：") ?? stripped.firstIndex(of: ":") else {
-                    return !stripped.isEmpty
-                }
-                let value = stripped[stripped.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                return !value.isEmpty
-            }
-            if !filled.isEmpty {
-                blocks.append("## \(title)\n" + filled.joined(separator: "\n"))
-            }
-            pendingTitle = nil
-            pendingLines = []
-        }
-
-        for rawLine in body.split(separator: "\n", omittingEmptySubsequences: false) {
-            let line = rawLine.trimmingCharacters(in: .whitespaces)
-            if line.hasPrefix("# ") {
-                flush()
-                pendingTitle = String(line.dropFirst(2)).trimmingCharacters(in: .whitespaces)
-            } else if line.hasPrefix("- ") || line.hasPrefix("* ") {
-                pendingLines.append(line)
-            }
-        }
-        flush()
-
-        // NSFW 小节：开关关掉时整段不进模型。
-        if !userProfileNSFWInjectionEnabled {
-            // flush() 已把小节统一成 "## 标题"，模板里写 # 还是 ## 都能命中。
-            blocks.removeAll { $0.hasPrefix("## NSFW") }
-        }
-        guard !blocks.isEmpty else { return "" }
+        if !bodyText.isEmpty { blocks.append(bodyText) }
+        if !nsfwText.isEmpty { blocks.append("## NSFW\n" + nsfwText) }
 
         return "\n\n# 关于正在和你说话的人\n\n"
-            + "下面是关于**用户本人**的档案，由本人自己维护、并由你在长期互动里补充。"
+            + "下面是**对方**（用户本人）自己写的话，由本人维护、并由你在长期互动里补充。"
             + "这不是你的性格，不要把它当自己的设定；说的是坐在你对面那个人。\n"
-            + "档案原文在 /var/minis/memory/personas/me/SOUL.md（iSH 里就是这个路径）：你确认过的新信息可以直接写进去"
+            + "原文在 /var/minis/memory/personas/me/SOUL.md（iSH 里就是这个路径）：你确认过的新信息可以直接写进去"
             + "（先读后改，只动你自己那一行，别覆盖用户写的），并在「变更历史」补一条。"
             + "规则：以「用户明确写下的」为准，你推断的一律标\"（我的推断）\"、只当参考；"
             + "用户本人写的优先级最高，冲突时先按新的、并把差异提出来让对方定；"
             + "「雷区」写了就必须照做；提到用户时用第三人称，称呼照档案里的来。\n\n"
             + blocks.joined(separator: "\n\n")
             + "\n"
+    }
+
+    /// NSFW 那页的文件：memory/personas/me/NSFW.md，和正文分开。
+    static func userProfileNSFWURL(for personaID: String) -> URL {
+        PersonaStore.memoryDir(for: personaID).appendingPathComponent("NSFW.md", isDirectory: false)
+    }
+
+    /// 读 NSFW 页。新文件不存在时，兼容旧格式——从正文的 `## NSFW` 小节取，
+    /// 保证拆页之前写的内容不丢。
+    static func userProfileNSFWBody(for personaID: String) -> String {
+        let url = userProfileNSFWURL(for: personaID)
+        if let text = try? String(contentsOf: url, encoding: .utf8) { return text }
+        guard let body = load(for: personaID)?.body else { return "" }
+        return extractNSFWSection(from: body)
+    }
+
+    static func saveUserProfileNSFW(_ text: String, for personaID: String) throws {
+        let url = userProfileNSFWURL(for: personaID)
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                 withIntermediateDirectories: true)
+        try text.write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    /// 取正文里的旧 NSFW 小节（`# NSFW` / `## NSFW` 到下一个一/二级标题）。
+    private static func extractNSFWSection(from body: String) -> String {
+        var kept: [String] = []
+        var inside = false
+        for line in body.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("#") {
+                let hashes = trimmed.prefix(while: { $0 == "#" }).count
+                let title = trimmed.drop(while: { $0 == "#" }).trimmingCharacters(in: .whitespaces)
+                if title.uppercased().hasPrefix("NSFW") { inside = true; continue }
+                if inside, hashes <= 2 { break }
+            }
+            if inside { kept.append(line) }
+        }
+        return kept.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// 删掉显式标注的 NSFW 小节（`# NSFW` / `## NSFW` 到下一个一/二级标题）。
+    /// 只在 NSFW 注入开关关闭时调用；没写这个小节就原样返回。
+    private static func removingNSFWSection(from body: String) -> String {
+        var kept: [String] = []
+        var skipping = false
+        for line in body.components(separatedBy: "\n") {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("#") {
+                let hashes = trimmed.prefix(while: { $0 == "#" }).count
+                let title = trimmed.drop(while: { $0 == "#" }).trimmingCharacters(in: .whitespaces)
+                if title.uppercased().hasPrefix("NSFW") {
+                    skipping = true
+                    continue
+                } else if skipping, hashes <= 2 {
+                    skipping = false
+                }
+            }
+            if !skipping { kept.append(line) }
+        }
+        return kept.joined(separator: "\n")
     }
 
     private static func identitySection(from file: SoulFile?) -> String {

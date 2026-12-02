@@ -23,6 +23,8 @@ struct UserProfileView: View {
     @State private var appeared = false
     @State private var showBodyDrawer = false
     @State private var showPreviewDrawer = false
+    @State private var showNSFWEditor = false
+    @State private var nsfwInjection = SystemPromptBuilder.userProfileNSFWInjectionEnabled
 
     private let profileId = PersonaStore.userProfilePersonaID
 
@@ -76,8 +78,7 @@ struct UserProfileView: View {
                 heroCard
                 nameCard
                 contentCard
-                injectionCard
-                previewCard
+                nsfwCard
             }
             .padding(.horizontal, 16)
             .padding(.top, 8)
@@ -93,7 +94,11 @@ struct UserProfileView: View {
         .navigationBarTitleDisplayMode(.inline)
         .onAppear {
             reload()
+            nsfwInjection = SystemPromptBuilder.userProfileNSFWInjectionEnabled
             appeared = true
+        }
+        .onChange(of: nsfwInjection) { value in
+            SystemPromptBuilder.userProfileNSFWInjectionEnabled = value
         }
         .onDisappear { commitName() }
         // AI 是用 shell 直接写 SOUL.md 的，不会走 SoulStore.save，也就没有通知。
@@ -106,6 +111,13 @@ struct UserProfileView: View {
             NavigationStack {
                 UserProfileBodyEditor(bodyText: $draft, original: loadedBody, personaId: profileId)
                     .onAppear { reload() }
+            }
+            .presentationDetents([.large])
+            .presentationDragIndicator(.visible)
+        }
+        .sheet(isPresented: $showNSFWEditor) {
+            NavigationStack {
+                UserProfileNSFWEditor(personaId: profileId)
             }
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
@@ -196,7 +208,7 @@ struct UserProfileView: View {
                 Spacer(minLength: 0)
             }
 
-            Text(AppLocalized("这份档案描述的是你，不是任何一只 AI。你写进去的东西，AI 每次对话都会读到；它也可以在长期互动里补充。"))
+            Text(AppLocalized("这页写的是你。你写下的，AI 每次开口都会先读一遍。"))
                 .font(ChatFont.font(12))
                 .lineSpacing(2)
                 .foregroundStyle(ChatColors.secondaryText)
@@ -232,11 +244,11 @@ struct UserProfileView: View {
     }
 
     private var contentCard: some View {
-        card(title: AppLocalized("内容"), footnote: AppLocalized("按小节写，一行一条。冒号后面留空的条目不会进模型的上下文，所以不必删模板。")) {
+        card(title: AppLocalized("内容"), footnote: AppLocalized("想怎么写就怎么写。模板留着不占地方，冒号后留空的条目不会进模型。")) {
             Button {
                 showBodyDrawer = true
             } label: {
-                row(icon: "person.text.rectangle", title: AppLocalized("档案内容"), detail: fieldSummary())
+                row(icon: "person.text.rectangle", title: AppLocalized("内容"), detail: fieldSummary())
             }
             .buttonStyle(.plain)
 
@@ -251,13 +263,22 @@ struct UserProfileView: View {
         }
     }
 
-    private var injectionCard: some View {
-        card(title: AppLocalized("注入范围"), footnote: AppLocalized("关掉后 NSFW 那一节完全不进模型——有些敏感模型一看尺度描写就整段拒答。其余内容照常注入。")) {
-            Toggle(isOn: Binding(
-                get: { SystemPromptBuilder.userProfileNSFWInjectionEnabled },
-                set: { SystemPromptBuilder.userProfileNSFWInjectionEnabled = $0 }
-            )) {
-                Text(AppLocalized("把 NSFW 小节给 AI 看"))
+    private var nsfwCard: some View {
+        card(title: AppLocalized("NSFW"),
+             footnote: AppLocalized("单独一页写，不和上面的内容混在一起。关掉开关，AI 就完全看不到这一页。")) {
+            Button {
+                showNSFWEditor = true
+            } label: {
+                row(icon: "eye.slash",
+                    title: AppLocalized("写这一页"),
+                    detail: nsfwSummary())
+            }
+            .buttonStyle(.plain)
+
+            Divider().opacity(0.4)
+
+            Toggle(isOn: $nsfwInjection) {
+                Text(AppLocalized("给 AI 看"))
                     .font(ChatFont.font(14))
                     .foregroundStyle(ChatColors.primaryText)
             }
@@ -265,17 +286,10 @@ struct UserProfileView: View {
         }
     }
 
-    private var previewCard: some View {
-        card(title: AppLocalized("小节进度"), footnote: nil) {
-            let stats = sectionStats()
-            VStack(alignment: .leading, spacing: 8) {
-                ProgressView(value: Double(stats.filled), total: Double(max(stats.total, 1)))
-                    .tint(accent)
-                Text(String(format: AppLocalized("已填 %d / %d 节"), stats.filled, stats.total))
-                    .font(ChatFont.font(12))
-                    .foregroundStyle(ChatColors.secondaryText)
-            }
-        }
+    private func nsfwSummary() -> String {
+        let text = SoulStore.userProfileNSFWBody(for: profileId)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.isEmpty ? AppLocalized("还没写") : String(format: AppLocalized("已写 %d 字"), text.count)
     }
 
     // MARK: - 卡片外壳
@@ -380,13 +394,14 @@ struct UserProfileView: View {
         return (filled, total)
     }
 
-    /// 给"档案内容"那行当副标题。
+    /// 给"内容"那行当副标题。
     private func fieldSummary() -> String {
         let file = SoulStore.load(for: profileId)
-        guard let text = file?.body, !text.isEmpty else { return AppLocalized("未填写") }
-        let filled = SystemPromptBuilder.userProfileSection(from: file)
-        let sections = filled.components(separatedBy: "## ").filter { $0.count > 1 }.count
-        return sections > 0 ? String(format: AppLocalized("已填 %d 节"), sections) : AppLocalized("未填写")
+        guard let text = file?.body?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty else { return AppLocalized("未填写") }
+        // [user-profile-freeform 12-03] 不再按「## 小节」数数——自由写法
+        // 没有小节标题，按旧逻辑会一直显示「未填写」。
+        return String(format: AppLocalized("已写 %d 字"), text.count)
     }
 
     /// 改「怎么称呼：」那一行。找不到就补在「# 身份」下面。
@@ -408,7 +423,7 @@ struct UserProfileView: View {
             lines.append("- \(key)：\(value)")
         }
         let merged = lines.joined(separator: "\n")
-        try? merged.write(to: SoulStore.fileURL(for: profileId), atomically: true, encoding: .utf8)
+        try? SoulStore.saveBody(merged, for: profileId)
         loadedBody = merged
         draft = merged
         // 先落盘再广播，否则监听方读到的还是旧文件。
@@ -439,7 +454,7 @@ private struct UserProfileBodyEditor: View {
                     .disabled(bodyText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
-            .navigationTitle(AppLocalized("我的档案"))
+            .navigationTitle(AppLocalized("我自己"))
             .navigationBarTitleDisplayMode(.inline)
     }
 
@@ -447,7 +462,9 @@ private struct UserProfileBodyEditor: View {
         let text = bodyText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         do {
-            try text.write(to: SoulStore.fileURL(for: personaId), atomically: true, encoding: .utf8)
+            // [user-profile-freeform 12-03] 只写正文，不生成 frontmatter。
+            // 旧头还在就保留，不会被 serialize 强行加一份新头。
+            try SoulStore.saveBody(text, for: personaId)
         } catch {
             MinisToast.show(AppLocalized("保存失败"))
             return
@@ -473,7 +490,7 @@ private struct UserProfilePreview: View {
     var body: some View {
         ScrollView {
             let section = SystemPromptBuilder.userProfileSection(for: personaId)
-            Text(section.isEmpty ? AppLocalized("档案还是空的，暂时不会给 AI 加任何内容。") : section)
+            Text(section.isEmpty ? AppLocalized("这里还空着，暂时不会给 AI 加任何内容。") : section)
                 .font(.system(size: 12, design: .monospaced))
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .textSelection(.enabled)
@@ -482,5 +499,50 @@ private struct UserProfilePreview: View {
         .background(studio.color(.canvas, scope: .chat).ignoresSafeArea())
         .navigationTitle(AppLocalized("AI 实际读到什么"))
         .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+
+/// NSFW 单独一页：写在这里，和「我自己」的正文分开。
+/// 开关只控制这一页进不进模型，不影响保存。
+private struct UserProfileNSFWEditor: View {
+    let personaId: String
+    @Environment(\.dismiss) private var dismiss
+    @ObservedObject private var studio = AppearanceStudio.shared
+    @State private var text = ""
+    @State private var original = ""
+
+    var body: some View {
+        TextEditor(text: $text)
+            .font(ChatFont.font(13, design: .monospaced))
+            .scrollContentBackground(.hidden)
+            .background(studio.color(.canvas, scope: .chat))
+            .padding(.horizontal, 12)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button(text == original ? AppLocalized("完成") : AppLocalized("保存")) {
+                        save()
+                    }
+                    .disabled(text == original)
+                }
+            }
+            .navigationTitle(AppLocalized("NSFW"))
+            .navigationBarTitleDisplayMode(.inline)
+            .onAppear {
+                let body = SoulStore.userProfileNSFWBody(for: personaId)
+                text = body
+                original = body
+            }
+    }
+
+    private func save() {
+        do {
+            try SoulStore.saveUserProfileNSFW(text, for: personaId)
+            original = text
+            MinisToast.show(AppLocalized("已保存，下次对话开始生效"))
+            dismiss()
+        } catch {
+            MinisToast.show(AppLocalized("保存失败"))
+        }
     }
 }

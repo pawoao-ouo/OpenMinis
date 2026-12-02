@@ -146,6 +146,10 @@ actor ISHExecutionCoordinator {
     /// need to be re-mounted on session switch.
     private var staticMountsInitialized: Set<String> = []
 
+    /// [T-ish-mount-retry 12-03] 已初始化过之后，缺目录最多补挂几次。
+    /// 不设上限会在某些机型上变成每条命令都全量重挂。
+    private var mountRepairAttempts = 0
+
     /// Maps linux mount paths (e.g. "/var/minis/memory") to their host
     /// persistent URLs. Holds only the static (global) mounts today.
     /// Per-session buckets are no longer in this map; use
@@ -266,9 +270,30 @@ actor ISHExecutionCoordinator {
         // to log against; once the first session has initialized them, all
         // others are no-ops. The per-session buckets are NOT touched here —
         // they're hooked by MinisFsRouter.
-        if !staticMountsInitialized.isEmpty { return }
+        //
+        // [T-ish-mount-retry 12-03] 以前只要 staticMountsInitialized 非空就
+        // 直接 return。第一次挂载时只要有一个目录（典型是 personas）失败，
+        // 这个进程就再也不重试——iSH 里永远缺那一个，status 也停在旧快照。
+        // 现在每次进来都对一遍，缺了补挂，最多补 3 次。
+        if staticMountsInitialized.isEmpty {
+            performMount(sessionId)
+            staticMountsInitialized.insert(sessionId)
+            return
+        }
+
+        let expected = [
+            AIChatViewModel.minisMemoryLinuxDir,
+            AIChatViewModel.minisSkillsLinuxDir,
+            AIChatViewModel.minisSharedLinuxDir,
+            AIChatViewModel.minisMcpServersLinuxDir,
+            AIChatViewModel.minisStickersLinuxDir,
+            AIChatViewModel.minisPersonasLinuxDir,
+        ]
+        let missing = expected.filter { mountedPaths[$0] == nil }
+        guard !missing.isEmpty, mountRepairAttempts < 3 else { return }
+        mountRepairAttempts += 1
+        logger.warning("MOUNT repair #\(mountRepairAttempts): missing \(missing.joined(separator: ", "))")
         performMount(sessionId)
-        staticMountsInitialized.insert(sessionId)
     }
 
     /// Resolve a Linux path under /var/minis/ to its current host URL.
@@ -589,6 +614,13 @@ actor ISHExecutionCoordinator {
         let fm = FileManager.default
 
         logger.info("MOUNT START for session \(sid)")
+
+        // [user-profile-path 12-03] 用户画像固定存在 memory/personas/me/SOUL.md。
+        // personas 目录不建，guest 里 /var/minis/memory/personas 就不存在，
+        // AI 按注入文本里的路径读会报 No such file。
+        try? fm.createDirectory(
+            at: AIChatViewModel.minisMemoryPersistentDir.appendingPathComponent("personas", isDirectory: true),
+            withIntermediateDirectories: true)
 
         // Ensure parent dirs exist in meta.db
         ensureParentDirsInMetaDB(for: "\(AIChatViewModel.minisLinuxBaseDir)/placeholder")
