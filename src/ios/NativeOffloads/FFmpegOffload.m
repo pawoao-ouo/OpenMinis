@@ -512,13 +512,13 @@ void ffmpeg_offload_register(void) {
     //     emulation, so official ffmpeg keeps working
     //   - basename-only names (below) stay available as an explicit escape
     //     hatch that never collides with apk or user scripts
-    int err = native_offload_add_handler("/usr/bin/ffmpeg", ffmpeg_handler);
+    int err = native_offload_add_handler("ffmpeg", ffmpeg_handler);
     if (err == 0) {
-        NSLog(@"NativeOffloads: ffmpeg handler registered for /usr/bin/ffmpeg (path-scoped)");
+        NSLog(@"NativeOffloads: ffmpeg handler registered for ffmpeg (basename)");
         // [T-ish-offload-signal-forward] Opt in to guest signal delivery, so a
         // `kill` on a wedged transcode reaches us instead of being queued for a
         // thread that will never look at it.
-        if (native_offload_set_abort_handler("/usr/bin/ffmpeg", ffmpeg_abort_requested) == 0)
+        if (native_offload_set_abort_handler("ffmpeg", ffmpeg_abort_requested) == 0)
             NSLog(@"NativeOffloads: ffmpeg abort handler registered");
         else
             NSLog(@"NativeOffloads: failed to register ffmpeg abort handler");

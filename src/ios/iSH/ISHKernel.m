@@ -349,15 +349,29 @@ extern __thread volatile uint64_t jit_saved_pc;
 // Assembly trampoline: returns INT_JIT_CRASH via fiber_exit (defined in entry.S)
 extern void jit_crash_trampoline(void);
 
-// cpu_state field offsets (must match cpu-offsets.h)
-#define CRASH_CPU_pc 272
-#define CRASH_CPU_segfault_addr 832
-#define CRASH_CPU_segfault_was_write 840
-#define CRASH_LOCAL_jit_exit_sp 920
+// [P0-1] 偏移量不再手抄：meson 为同一个 libish 生成的 cpu-offsets.h 才是准的。
+// 以前写死 272/832/840/920，实际是 272/840/848/952；最致命的是 exit_sp 读错槽位，
+// 恢复后 SP 指向虚空，XNU 推不进第二个信号帧，整个 App 被 SIGILL 杀掉。
+#include "ish/cpu-offsets.h"
+#define CRASH_CPU_pc                  CPU_pc
+#define CRASH_CPU_segfault_addr       CPU_segfault_addr
+#define CRASH_CPU_segfault_was_write  CPU_segfault_was_write
+#define CRASH_LOCAL_jit_exit_sp       LOCAL_jit_exit_sp
 
 /// Handles SIGSEGV/SIGBUS from JIT code (stale TLB pointers from concurrent CoW).
 /// Uses ucontext PC manipulation to redirect to jit_crash_trampoline.
+extern bool jit_crash_sync(void *ucontext) __attribute__((weak_import));
+
 static void jit_crash_handler(int sig, siginfo_t *info, void *ctx) {
+    // [P0-1] 主线程永远不是 iSH 线程。先判，别碰 __thread —— TLV thunk 被清零时，
+    // 读 in_jit 本身就会跳到 0x0，真正的崩溃现场反而被盖掉。
+    if (pthread_main_np()) {
+        struct sigaction sa_default = {0};
+        sa_default.sa_handler = SIG_DFL;
+        sigaction(sig, &sa_default, NULL);
+        raise(sig);
+        return;
+    }
 #ifdef __aarch64__
     if ((sig == SIGSEGV || sig == SIGBUS) && in_jit) {
         ucontext_t *uc = (ucontext_t *)ctx;
@@ -372,27 +386,40 @@ static void jit_crash_handler(int sig, siginfo_t *info, void *ctx) {
 
         // Determine read/write from host ESR
         uint64_t esr = uc->uc_mcontext->__es.__esr;
-        int was_write = (esr & 0x40) != 0;
+        bool was_write = (esr & 0x40) != 0;
 
-        // Write crash info directly to cpu_state
-        *(uint64_t *)(cpu_ptr + CRASH_CPU_segfault_addr) = guest_addr;
-        *(int *)(cpu_ptr + CRASH_CPU_segfault_was_write) = was_write;
-        *(uint64_t *)(cpu_ptr + CRASH_CPU_pc) = (uint64_t)jit_saved_pc;
-
-        // Restore SP to the value saved by fiber_enter
+        // [P0-1] 恢复前必须验 SP：不是本线程的栈、没对齐、落在当前 sp 之上才安全。
         uint64_t exit_sp = *(uint64_t *)(cpu_ptr + CRASH_LOCAL_jit_exit_sp);
-        uc->uc_mcontext->__ss.__sp = exit_sp;
+        uint64_t cur_sp = uc->uc_mcontext->__ss.__sp;
+        uint64_t stack_top = (uint64_t)pthread_get_stackaddr_np(pthread_self());
+        bool sp_ok = exit_sp != 0 && (exit_sp & 0xf) == 0
+            && exit_sp > cur_sp && exit_sp <= stack_top;
+        if (sp_ok) {
+            if (jit_crash_sync) jit_crash_sync(uc);
 
-        // Redirect execution to crash trampoline
-        uc->uc_mcontext->__ss.__pc = (uint64_t)jit_crash_trampoline;
+            // Write crash info directly to cpu_state
+            *(uint64_t *)(cpu_ptr + CRASH_CPU_segfault_addr) = guest_addr;
+            // segfault_was_write 是 bool：只写 1 字节，写成 int 会踩到相邻字段。
+            *(bool *)(cpu_ptr + CRASH_CPU_segfault_was_write) = was_write;
+            *(uint64_t *)(cpu_ptr + CRASH_CPU_pc) = (uint64_t)jit_saved_pc;
+            uc->uc_mcontext->__ss.__sp = exit_sp;
 
-        // Unblock signal so it can fire again
-        sigset_t unblock;
-        sigemptyset(&unblock);
-        sigaddset(&unblock, sig);
-        sigprocmask(SIG_UNBLOCK, &unblock, NULL);
+            // Redirect execution to crash trampoline
+            uc->uc_mcontext->__ss.__pc = (uint64_t)jit_crash_trampoline;
 
-        return;
+            // Unblock signal so it can fire again
+            sigset_t unblock;
+            sigemptyset(&unblock);
+            sigaddset(&unblock, sig);
+            sigprocmask(SIG_UNBLOCK, &unblock, NULL);
+
+            return;
+        }
+        char msg[160];
+        int mlen = snprintf(msg, sizeof(msg),
+            "\n=== iSH JIT recovery refused: exit_sp 0x%llx outside (sp 0x%llx, top 0x%llx] ===\n",
+            (unsigned long long)exit_sp, (unsigned long long)cur_sp, (unsigned long long)stack_top);
+        write(STDERR_FILENO, msg, mlen);
     }
 #endif
     // Check if this is an iSH guest thread by testing the thread-local `in_jit` variable.
