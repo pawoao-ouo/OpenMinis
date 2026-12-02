@@ -1049,7 +1049,7 @@
 		E5CFG0031 /* EnvVarsCollection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = EnvVarsCollection.swift; path = Config/Collections/EnvVarsCollection.swift; sourceTree = "<group>"; };
 		E5CKB0002 /* CookieBackupStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CookieBackupStore.swift; sourceTree = "<group>"; };
 		E5CR00011 /* ShellCommandRingBuffer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShellCommandRingBuffer.swift; sourceTree = "<group>"; };
-		E5AJ00011 /* AOJITShellStats.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AOJITShellStats.swift; sourceTree = "<group>"; };
+		E5AJ00011 /* AOJITShellStats.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "../Chat/AOJITShellStats.swift"; sourceTree = "<group>"; };
 		E5AJ00012 /* AOJITSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AOJITSettingsView.swift; sourceTree = "<group>"; };
 		E5CR00012 /* CrashReporter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CrashReporter.swift; sourceTree = "<group>"; };
 		E5CR00013 /* CrashSignalHandler.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = CrashSignalHandler.m; sourceTree = "<group>"; };
