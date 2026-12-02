@@ -29,7 +29,7 @@ enum ShellCommandPolicy {
             return .deny(reason: "读取密钥类文件被拦下（\(hit)）。密钥、证书、.env 里的值不许进对话，也不许进日志。要核对某个变量在不在，用 [ -n \"$VAR\" ] 判断，不要打印值。")
         }
         // 2. 不许：fork 炸弹 / 清盘根目录
-        if let hit = hardDenyHit(in: normalized) {
+        if let hit = hardDenyHit(in: normalized) ?? rootWipeHit(in: normalized) {
             return .deny(reason: "这条命令被硬拦下（\(hit)），它会搞崩整个容器或清掉根文件系统，没有商量的余地。")
         }
         // 3. 先问：危险但用户可能真的想做
@@ -56,7 +56,7 @@ enum ShellCommandPolicy {
 
     /// 密钥类文件的特征。命中这些名字再配一个「会读出内容」的命令，就是不许。
     private static let secretNamePatterns: [String] = [
-        #"(^|[/\s])\.env(\.[\w-]+)?($|[\s;|&>])"#,   // .env / .env.local
+        #"(^|[/\s(\[{=:,])\.env(\.[\w-]+)?($|[\s;|&>*?\[])"#,   // .env / .env.local / .env* / open(".env")
         #"\.pem($|[\s;|&>])"#,
         #"\.key($|[\s;|&>])"#,
         #"\.p12($|[\s;|&>])"#,
@@ -68,7 +68,14 @@ enum ShellCommandPolicy {
         #"\.aws/credentials"#,
         #"\.ssh/id_"#,
         #"mobileprovision"#,
-        #"(^|[/\s])secrets?\.(ya?ml|json|toml)($|[\s;|&>])"#,
+        #"(^|[/\s(\[{=:,])secrets?\.(ya?ml|json|toml)($|[\s;|&>*?\[])"#,
+        // [A-07] 下面这些位置也都放着明文凭据，别等 cat 出来才想起来。
+        #"etc/shadow"#,
+        #"\.config/gh/hosts\.ya?ml"#,
+        #"\.docker/config\.json"#,
+        #"(^|[/\s])\.npmrc($|[\s;|&>])"#,
+        #"\.kube/config"#,
+        #"\.git-credentials"#,
     ]
 
     /// 会读出文件内容的命令（没有的话，`rm .env` 这种清理动作不该被密钥规则挡）。
@@ -108,6 +115,36 @@ enum ShellCommandPolicy {
         (#"\bdd\b.*\bof=/dev/(disk|rdisk|sda|hda)"#, "往裸设备写"),
         (#"\bmkfs(\.\w+)?\b"#, "格式化文件系统"),
     ]
+
+    /// [A-04] `/tmp/../`、`//`、`/a/b/../../` 都是同一个根。正则挡不住无穷变体，
+    /// 把 rm 的目标做一次词法折叠，折到 "/" 就是清盘。
+    private static func rootWipeHit(in command: String) -> String? {
+        for segment in command.split(whereSeparator: { $0 == ";" || $0 == "|" }) {
+            let part = String(segment)
+            guard let re = try? NSRegularExpression(pattern: #"\brm\s+-[a-zA-Z]+\s+(.+)$"#),
+                  let m = re.firstMatch(in: part, options: [],
+                                        range: NSRange(part.startIndex..<part.endIndex, in: part)),
+                  let r = Range(m.range(at: 1), in: part) else { continue }
+            let targets = part[r...].split(whereSeparator: { $0 == " " || $0 == "\t" })
+                .map(String.init).filter { !$0.hasPrefix("-") }
+            for t in targets where t.hasPrefix("/") && lexicallyResolvesToRoot(t) {
+                return "删根目录"
+            }
+        }
+        return nil
+    }
+
+    static func lexicallyResolvesToRoot(_ path: String) -> Bool {
+        var stack: [String] = []
+        for part in path.split(separator: "/", omittingEmptySubsequences: true) {
+            switch part {
+            case ".": continue
+            case "..": if !stack.isEmpty { stack.removeLast() }
+            default: stack.append(String(part))
+            }
+        }
+        return stack.isEmpty
+    }
 
     private static func hardDenyHit(in command: String) -> String? {
         for (pattern, label) in hardDenyPatterns {
@@ -169,7 +206,7 @@ enum ShellCommandPolicy {
         guard !text.isEmpty else { return text }
         var s = text
         // 1. KEY=VALUE / token: VALUE 这类赋值，留键名，值打码
-        s = replaceAll(#"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|secret|password|passwd|client[_-]?secret|private[_-]?key)\b\s*[=:]\s*["']?([^\s"']{8,})"#,
+        s = replaceAll(#"(?i)\b(api[_-]?key|access[_-]?token|refresh[_-]?token|auth[_-]?token|authorization|bearer|secret|password|passwd|client[_-]?secret|private[_-]?key)\b\s*[=:]\s*["']?([^\s"']{8,})"#,
                        in: s, template: "$1=••••")
         // 2. 常见前缀的令牌
         s = replaceAll(#"\bsk-[A-Za-z0-9_-]{16,}"#, in: s, template: "sk-••••")
@@ -177,6 +214,12 @@ enum ShellCommandPolicy {
         s = replaceAll(#"\bxox[baprs]-[A-Za-z0-9-]{10,}"#, in: s, template: "xox•-••••")
         s = replaceAll(#"\bAKIA[0-9A-Z]{16}\b"#, in: s, template: "AKIA••••")
         s = replaceAll(#"\bAIza[0-9A-Za-z_-]{35}\b"#, in: s, template: "AIza••••")
+        s = replaceAll(#"\bgithub_pat_[A-Za-z0-9_]{20,}"#, in: s, template: "github_pat_••••")
+        s = replaceAll(#"\bhf_[A-Za-z0-9]{20,}"#, in: s, template: "hf_••••")
+        s = replaceAll(#"\bnpm_[A-Za-z0-9]{20,}"#, in: s, template: "npm_••••")
+        s = replaceAll(#"\bpypi-[A-Za-z0-9_-]{20,}"#, in: s, template: "pypi-••••")
+        // 裸 JWT：三段点分，base64url；只打有明显 token 形状的，别误伤普通句子。
+        s = replaceAll(#"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b"#, in: s, template: "eyJ••••.••••.••••")
         // 3. 私钥整块
         s = replaceAll(#"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"#,
                        in: s, template: "-----BEGIN PRIVATE KEY-----（已打码）-----END PRIVATE KEY-----")

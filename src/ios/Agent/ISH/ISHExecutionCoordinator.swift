@@ -63,10 +63,12 @@ final class ISHCommandResumeBox: @unchecked Sendable {
         continuation = nil
         let p = pid
         lock.unlock()
-        ISHShellExecutor.killProcessGroup(p)
-        // 与超时路径同理：kill 激起的退出通知在僵尸场景下可能永远不来，
-        // 自己释放执行上下文（幂等，已释放就是 no-op）。
-        ISHShellExecutor.finalizeTimedOutPid(p)
+        // [A-02] onCancel 可能在任意线程（含主线程）触发，杀进程一律丢给 killQueue。
+        ISHExecutionCoordinator.killQueue.async { ISHShellExecutor.killProcessGroup(p) }
+        // [A-03] kill 被 pids_lock 堵死时，finalize 不能陪着无限等；幂等，兜底一次。
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) {
+            ISHShellExecutor.finalizeTimedOutPid(p)
+        }
         c.resume(throwing: CancellationError())
     }
 
@@ -518,6 +520,9 @@ actor ISHExecutionCoordinator {
                     ISHShellExecutor.killProcessGroup(pid)
                     ISHShellExecutor.finalizeTimedOutPid(pid)
                 }
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) {
+                    ISHShellExecutor.finalizeTimedOutPid(pid)
+                }
                 return
             }
 
@@ -549,6 +554,11 @@ actor ISHExecutionCoordinator {
                     // [T-ish-shell-timeout-leak] 自己释放执行上下文：退出通知对已经
                     // 被回收的僵尸永远不会来，两条读线程会一直 polling 死管道，约三十次
                     // 超时就把并发队列耗光。放在 kill 之后，命令若其实已退出就是 no-op。
+                    ISHShellExecutor.finalizeTimedOutPid(pid)
+                }
+                // [A-03] killQueue 是串行的，一次堵死的 kill 会把它后面全排住；
+                // finalize 幂等，另给一条有界兜底，泄漏不再取决于 kill 能不能返回。
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 3) {
                     ISHShellExecutor.finalizeTimedOutPid(pid)
                 }
             }
@@ -890,7 +900,8 @@ actor ISHExecutionCoordinator {
         for (sid, pids) in snapshot where sessionId == nil || sid == sessionId {
             for pid in pids where pid > 0 {
                 logger.info("Coordinator stopping command pid=\(pid) sid=\(sid) (nonisolated)")
-                ISHShellExecutor.killProcessGroup(pid)
+                // [A-01] 真停止路径在这里，以前直接同步杀 —— 主线程等 pids_lock 会招来看门狗。
+                Self.killQueue.async { ISHShellExecutor.killProcessGroup(pid) }
                 killed += 1
             }
         }

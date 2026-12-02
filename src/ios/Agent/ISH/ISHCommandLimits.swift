@@ -35,7 +35,8 @@ enum ISHCommandLimits {
         do {
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             let stamp = Int(Date().timeIntervalSince1970)
-            let name = "cmd-\(stamp)-\(UInt32.random(in: 0...0xFFFF)).log"
+            // [A-12] 原来是 16 位随机数，同秒并发会撞名，后写静默覆盖前一条的输出。
+            let name = "cmd-\(stamp)-\(UUID().uuidString.prefix(8)).log"
             let url = dir.appendingPathComponent(name)
             // 头两行写清来龙去脉，翻日志时不用再猜是谁跑的。
             let header = "# \(Date())\n# command: \(command.prefix(500))\n\n"

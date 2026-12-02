@@ -66,6 +66,12 @@ done
 # 3. dry run
 sim=$(apk add --simulate --no-network $files 2>&1); rc=$?
 echo "$sim"
+# [B-02] fail closed：一行都没解析出来，说明输出格式变了，等于什么都没验。
+parsed=$(echo "$sim" | grep -cE '^\([0-9]+/[0-9]+\) ')
+if [ "$parsed" -eq 0 ]; then
+    echo "simulation produced no parseable lines; refusing to install"; echo "nothing was changed"
+    rm -rf "$ROLLBACK"; exit 12
+fi
 bad=$(echo "$sim" | grep -E '^\([0-9]+/[0-9]+\) ' | while read -r _ verb name _; do
     case "$verb" in Downgrading|Upgrading|Replacing) ;; *) echo "$verb $name"; continue ;; esac
     case " $names " in *" $name "*) ;; *) echo "$verb $name" ;; esac
@@ -85,5 +91,7 @@ echo "install failed, rolling back"
 if apk add --no-network "$ROLLBACK"/*.apk && healthy; then
     restore_world; rm -rf "$ROLLBACK"; echo "rolled back to the previous build"; exit 13
 fi
+# [B-03] 回滚也失败时，world 文件仍要还原——不然包被悄悄钉住。
+restore_world
 echo "rollback failed; the rollback packages are kept in $ROLLBACK"
 exit 14

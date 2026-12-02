@@ -25,6 +25,7 @@ final class ShellAuditLog {
     private let queue = DispatchQueue(label: "com.openminis.shell.audit", qos: .utility)
     private let lock = NSLock()
     private var cachedURL: URL?
+    private var cachedMonth: String?   // [A-14] 缓存必须跟着年月走，跨月不能记旧账
 
     private init() {}
 
@@ -84,16 +85,18 @@ final class ShellAuditLog {
     private func fileURL() -> URL? {
         lock.lock()
         defer { lock.unlock() }
-        if let cachedURL { return cachedURL }
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM"
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        let month = formatter.string(from: Date())
+        if let cachedURL, cachedMonth == month { return cachedURL }
         let fm = FileManager.default
         guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
         let dir = docs.appendingPathComponent("shell-audit", isDirectory: true)
         try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM"
-        formatter.locale = Locale(identifier: "en_US_POSIX")
-        let url = dir.appendingPathComponent("\(formatter.string(from: Date())).jsonl")
+        let url = dir.appendingPathComponent("\(month).jsonl")
         cachedURL = url
+        cachedMonth = month
         return url
     }
 }

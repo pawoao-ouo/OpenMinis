@@ -92,6 +92,34 @@ final class ShellCommandPolicyTests: XCTestCase {
         XCTAssertEqual(ShellCommandPolicy.redactSecrets(out), out)
     }
 
+    // MARK: - [A-04~A-09] 漏网回归
+
+    func testRootEscapeFormsAreDenied() {
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("rm -rf /tmp/../")), .deny)
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("rm -rf //")), .deny)
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("rm -rf /a/b/../../")), .deny)
+    }
+
+    func testScopedTmpDeleteStillAllowed() {
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("rm -rf /tmp/build-123")), .allow)
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("rm -rf /var/minis/workspace/out")), .allow)
+    }
+
+    func testSecretReadsInsideExpressionsAreDenied() {
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("python3 -c \"open('.env').read()\"")), .deny)
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("cat .env*")), .deny)
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("cat /etc/shadow")), .deny)
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("cat ~/.config/gh/hosts.yml")), .deny)
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("cat ~/.npmrc")), .deny)
+    }
+
+    func testRedactsBearerAndNewTokenPrefixes() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U"
+        XCTAssertFalse(ShellCommandPolicy.redactSecrets("Authorization: Bearer \(jwt)").contains(jwt))
+        XCTAssertFalse(ShellCommandPolicy.redactSecrets("token github_pat_11ABCDEFG0123456789").contains("11ABCDEFG0123456789"))
+        XCTAssertFalse(ShellCommandPolicy.redactSecrets("hf_abcdefghijklmnopqrstuvwxyz").contains("abcdefghijklmnopqrstuvwxyz"))
+    }
+
     // MARK: - 辅助
 
     private enum Kind { case allow, ask, deny }

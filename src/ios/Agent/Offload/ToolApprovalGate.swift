@@ -58,7 +58,7 @@ enum ToolApprovalGate {
                 title: "危险命令 · \(reason)",
                 description: "这条命令属于「\(reason)」，跑之前需要你点头。",
                 rows: [
-                    ApprovalRow(key: "命令", value: String(trimmed.prefix(500))),
+                    ApprovalRow(key: "命令", value: String(ShellCommandPolicy.redactSecrets(trimmed).prefix(500))),
                 ],
                 grantKey: grantKey,
                 allowSessionGrant: true,
@@ -94,7 +94,7 @@ enum ToolApprovalGate {
                     rows: [
                         ApprovalRow(key: "服务器", value: server),
                         ApprovalRow(key: "工具", value: tool),
-                        ApprovalRow(key: "命令", value: String(trimmed.prefix(300))),
+                        ApprovalRow(key: "命令", value: String(ShellCommandPolicy.redactSecrets(trimmed).prefix(300))),
                     ],
                     grantKey: grantKey,
                     allowSessionGrant: true,
@@ -122,7 +122,7 @@ enum ToolApprovalGate {
                 let decision = await suspension.suspendApproval(
                     title: "\(offloadCmd) · \(subcommand)",
                     description: "AI 想\(actionDesc)，会改动你的\(offloadCmd == "apple-calendar" ? "日历" : "提醒事项")。",
-                    rows: [ApprovalRow(key: "命令", value: String(trimmed.prefix(300)))],
+                    rows: [ApprovalRow(key: "命令", value: String(ShellCommandPolicy.redactSecrets(trimmed).prefix(300)))],
                     grantKey: nil, // 写动作每次都问
                     allowSessionGrant: false,
                     denyMessage: denyMessage,
@@ -150,7 +150,7 @@ enum ToolApprovalGate {
             let decision = await suspension.suspendApproval(
                 title: "执行命令",
                 description: "AI 想在工作区执行一条命令。",
-                rows: [ApprovalRow(key: "命令", value: String(trimmed.prefix(500)))],
+                rows: [ApprovalRow(key: "命令", value: String(ShellCommandPolicy.redactSecrets(trimmed).prefix(500)))],
                 grantKey: grantKey,
                 allowSessionGrant: true,
                 denyMessage: denyMessage,
@@ -180,9 +180,10 @@ enum ToolApprovalGate {
     /// 日历/提醒子命令是不是写动作。依据 NativeOffloads/CalendarOffload.m
     /// 与 RemindersOffload.m 的子命令分发（源码为准）。
     static func writeSubcommand(command: String, fullCommand: String) -> (isWrite: Bool, subcommand: String) {
-        let tokens = fullCommand.split(separator: " ").map(String.init)
+        let tokens = fullCommand.split(whereSeparator: { $0 == " " || $0 == "\t" }).map(String.init)
         guard tokens.count >= 2 else { return (false, "") }
-        let sub = tokens[1]
+        // [A-11] 子命令不一定是 argv[1]：前面可能有 --flag。
+        let sub = tokens.dropFirst().first(where: { !$0.hasPrefix("-") }) ?? tokens[1]
         let writes: Set<String>
         switch command {
         case "apple-calendar":
@@ -218,8 +219,11 @@ enum ToolApprovalGate {
         switch decision {
         case .approved:
             return .proceed
-        case .denied, .timedOut:
+        case .denied:
             return .blocked(denyMessage)
+        case .timedOut:
+            // [A-24] 30 秒没人点不等于她拒绝。别让模型转述"你拒绝了"。
+            return .blocked("用户在 30 秒内没有回应，这条命令没有执行。需要的话请再说一次。")
         default:
             // 问用户/跳过不会出现在审批挂起里，防御性地按拒绝处理。
             return .blocked(denyMessage)

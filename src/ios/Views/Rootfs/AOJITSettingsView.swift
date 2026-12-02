@@ -549,7 +549,7 @@ final class AOJITSettingsModel: ObservableObject {
             fixError = AppLocalized("容器还没启动。先打开一次终端，再回来试。")
             return
         }
-        guard let bundled = Bundle.main.url(forResource: "AOJIT恢复", withExtension: nil) else {
+        guard let bundled = Bundle.main.url(forResource: "AOJITRestore", withExtension: nil) else {
             fixError = AppLocalized("这个安装包里没带恢复用的那几个 apk。")
             return
         }
