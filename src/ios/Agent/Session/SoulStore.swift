@@ -1365,11 +1365,11 @@ enum SystemPromptBuilder {
             ? userProfileNSFWBody(for: PersonaStore.userProfilePersonaID)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             : ""
-        // 新页面有内容时，正文里遗留的旧 `## NSFW` 小节不再重复注入。
-        if !nsfwText.isEmpty {
-            bodyText = removingNSFWSection(from: bodyText)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        }
+        // 旧格式的 `## NSFW` 小节永远从正文里剔掉：它已经归 NSFW 页管，
+        // 开关关闭时更不能从正文漏进去。新页没有内容时，
+        // userProfileNSFWBody 会回退读这段旧内容（开关开才追加）。
+        bodyText = removingNSFWSection(from: bodyText)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !bodyText.isEmpty || !nsfwText.isEmpty else { return "" }
 
         var blocks: [String] = []

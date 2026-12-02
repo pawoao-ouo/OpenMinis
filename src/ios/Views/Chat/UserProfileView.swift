@@ -24,6 +24,8 @@ struct UserProfileView: View {
     @State private var showBodyDrawer = false
     @State private var showPreviewDrawer = false
     @State private var showNSFWEditor = false
+    /// 关掉 NSFW 页后让字数重新算一次（sheet 关闭不一定会重算父视图）。
+    @State private var nsfwVersion = 0
     @State private var nsfwInjection = SystemPromptBuilder.userProfileNSFWInjectionEnabled
 
     private let profileId = PersonaStore.userProfilePersonaID
@@ -115,7 +117,7 @@ struct UserProfileView: View {
             .presentationDetents([.large])
             .presentationDragIndicator(.visible)
         }
-        .sheet(isPresented: $showNSFWEditor) {
+        .sheet(isPresented: $showNSFWEditor, onDismiss: { nsfwVersion &+= 1 }) {
             NavigationStack {
                 UserProfileNSFWEditor(personaId: profileId)
             }
@@ -287,6 +289,7 @@ struct UserProfileView: View {
     }
 
     private func nsfwSummary() -> String {
+        _ = nsfwVersion
         let text = SoulStore.userProfileNSFWBody(for: profileId)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         return text.isEmpty ? AppLocalized("还没写") : String(format: AppLocalized("已写 %d 字"), text.count)
