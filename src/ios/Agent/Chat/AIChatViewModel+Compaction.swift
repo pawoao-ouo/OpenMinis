@@ -774,7 +774,11 @@ extension AIChatViewModel {
 
         defer {
             isCompacting = false
-            isProcessing = wasProcessingOnEntry
+            // [compact-cancel 12-03] 循环内压缩被 cancel() 打断时，currentTask
+            // 已被清空、isProcessing 也被写成 false；这里再无条件恢复
+            // wasProcessingOnEntry(true)，暂停键就会永久卡在生成态。
+            // 还有活任务才恢复。
+            isProcessing = wasProcessingOnEntry && currentTask != nil
             compactTask = nil
         }
 

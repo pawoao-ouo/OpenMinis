@@ -3238,7 +3238,9 @@ struct AIChatView: View {
 
         return Button {
             if generating {
-                // 跟 sendPauseKey 同一套：有内容就插队，没内容才是停。
+                // 跟 sendPauseKey 同一套：加载中先提示，不杀轮；有内容插队，
+                // 没内容才是停。
+                if vm.hasLoadingAttachments { notifyNoUsableModel(); return }
                 if canEnqueue { performEnqueue() } else { vm.cancel() }
                 return
             }
@@ -3585,6 +3587,14 @@ struct AIChatView: View {
                 // the Stop affordance is the tap on an empty composer. (The
                 // canEnqueue gate is text-or-ready-attachment, matching
                 // handleReturnKey — an attachments-only composer queues too.)
+                //
+                // [pause-loading 12-03] 图片还在加载时 canEnqueue 为假，主键
+                // 显示的是暂停；以前点下去直接 cancel，把整轮杀掉。她刚选了
+                // 图，想的是发出去不是停——和回车一样只提示，不杀轮。
+                if vm.hasLoadingAttachments {
+                    notifyNoUsableModel()
+                    return
+                }
                 if canEnqueue {
                     performEnqueue()
                 } else {

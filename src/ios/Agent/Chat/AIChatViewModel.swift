@@ -7544,6 +7544,16 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                         messages[msgIdx].error = AppLocalized("Model returned an empty response. Please try again or switch models.")
                     }
                     canResume = true
+                } else if stopReason == .toolUse {
+                    // [tooluse-empty 12-03] provider 报了 tool_use，但整条流
+                    // 一个完整的工具调用都没交出来（Responses API 漏发
+                    // output_item.done、Anthropic 缺 contentBlockStop 等）。
+                    // 以前四个分支全不命中，这里直接 break：无错误、无 Resume，
+                    // 空 assistant 还会被 ChatStore 的空过滤整行丢掉——
+                    // 用户看到的就是「不发消息，自己停了」。
+                    logger.warning("Agent loop ended at toolUse with zero tool entries — provider dropped the tool call")
+                    messages[msgIdx].error = AppLocalized("The model signalled a tool call but sent no tool details. Please try again or switch models.")
+                    canResume = true
                 }
 
                 let interruptCount = await MainActor.run { messages[msgIdx].streamInterruptCount }
@@ -7578,6 +7588,11 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     if msgIdx < messages.count {
                         await ChatStore.shared.updateMessageErrorInfo(messageId: persistedId, errorInfo: messages[msgIdx].error)
                     }
+                } else if msgIdx < messages.count, let err = messages[msgIdx].error {
+                    // [error-carrier 12-03] 空 assistant 被 ChatStore 的空过滤
+                    // 整行丢掉时 persistAgentMessage 返回 nil，上面那条错误
+                    // 就只活在内存里，切会话/重载即消失。补一条 carrier 行。
+                    await persistErrorInfo(err)
                 }
                 hitTurnLimit = false
 
@@ -7987,9 +8002,15 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 // stream ended without a proper terminal event — same abnormal
                 // interruption as the no-tool exit above. Surface with content-aware
                 // wording + Resume instead of the old bare "ended unexpectedly".
-                if stopReason == nil && toolEntries.isEmpty {
+                if stopReason == nil {
                     logger.warning("Agent loop stopped: stream ended without stop reason")
-                    if assistantText.isEmpty {
+                    if !toolEntries.isEmpty {
+                        // [stream-drop-tool 12-03] 工具已跑完、结果已落盘，
+                        // 终端事件却没到。以前条件带 toolEntries.isEmpty，
+                        // 这一支被整个跳过：模型不补正文，用户只看到工具卡片
+                        // 跑完就没了。结果还在，给她 Resume 继续。
+                        messages[msgIdx].error = AppLocalized("The connection dropped after the tool ran — the result was saved but the model's reply is missing. Tap Resume to continue.")
+                    } else if assistantText.isEmpty {
                         messages[msgIdx].error = AppLocalized("Response ended unexpectedly (no content received)")
                     } else {
                         messages[msgIdx].error = AppLocalized("The connection dropped — this reply may be incomplete. Tap Resume to continue.")

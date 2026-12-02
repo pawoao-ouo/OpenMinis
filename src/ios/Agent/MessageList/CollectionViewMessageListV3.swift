@@ -3537,7 +3537,9 @@ extension CollectionViewMessageListV3 {
                             // Results are cached by NSAttributedString identity to avoid
                             // redundant TextKit layout on repeated snapshots.
                             if let attrStr = block.cachedAttributedString {
-                                let textWidth = max(cvWidth - 32, 100)
+                                let textMetrics = Self.assistantTextMetrics(containerWidth: cvWidth,
+                                                                           content: block.content)
+                                let textWidth = textMetrics.width
                                 let key = ObjectIdentifier(attrStr)
                                 let height: CGFloat
                                 if let cached = attrStringHeightCache[key] {
@@ -3546,12 +3548,12 @@ extension CollectionViewMessageListV3 {
                                     height = Self.measureAttributedStringHeight(attrStr, width: textWidth)
                                     attrStringHeightCache[key] = height
                                 }
-                                // height includes the text view's 8pt insets;
-                                // +4 = the SwiftUI wrapper's .padding(.vertical, 2)
-                                // that the historical "+8" never accounted for
-                                // (the constant +5 first-measure growth in the
-                                // debug.scrollMetrics traces = this 4pt + ceil).
-                                layout.setPrecalcHeight(height + 4, at: i)
+                                // height 已含文本视图的 8pt insets。气泡形态
+                                // 还要加上下各 8（共 16）；平铺/文稿只有上下
+                                // 各 4（共 8）。多段正文还要补每段自己的
+                                // padding 和段间 spacing。以前这里一律只加 4，
+                                // 气泡每块矮 12pt，正好吃掉 10pt 的 itemSpacing。
+                                layout.setPrecalcHeight(height + textMetrics.vertical + textMetrics.segmentExtra, at: i)
                                 #if DEBUG
                                 // [T-ios-scroll-metrics-ring] Record content
                                 // features at the seed site (the only place the
@@ -3562,7 +3564,7 @@ extension CollectionViewMessageListV3 {
                                     let c = block.content
                                     let feats = "code=\(c.contains("```") ? 1 : 0)|tbl=\(c.contains("|") ? 1 : 0)|list=\(c.range(of: #"(?m)^\s*[-*+] "#, options: .regularExpression) != nil ? 1 : 0)|head=\(c.range(of: #"(?m)^#{1,6} "#, options: .regularExpression) != nil ? 1 : 0)|icode=\(c.contains("`") ? 1 : 0)|bold=\(c.contains("**") ? 1 : 0)|nl=\(c.filter { $0 == "\n" }.count)|n=\(c.count)"
                                     ScrollMetricsRecorder.shared.record(
-                                        kind: "seed", idx: i, a: height + 4,
+                                        kind: "seed", idx: i, a: height + textMetrics.vertical + textMetrics.segmentExtra,
                                         key: contentKey, src: "tv", note: feats,
                                         tag: Self.stableCellTag(for: item, messages: messages, messageIndex: messageIndex))
                                 }
@@ -4416,6 +4418,43 @@ extension CollectionViewMessageListV3 {
             }
         }
 
+        /// [bubble-metrics 12-03] 文本块真正可用于排版的宽度，以及文本视图之外的
+        /// 垂直开销。
+        ///
+        /// cell 自身左右各 16 是固定开销；气泡形态还要再扣气泡的左右 padding、
+        /// 上下各 8。种子以前按 `cvWidth - 32` 量宽、只加 4pt 高：
+        /// 宽度多算 2*assistantPadding，长文本因此少换行、量得更矮；高度少算
+        /// 12pt，而相邻气泡之间只有 10pt 间距——12pt 亏空直接把间距吃光，
+        /// 这就是「气泡粘一块」。两个方向都低估，必须一起修。
+        ///
+        /// 另外渲染层会把多段正文按空行拆成多个独立气泡
+        /// （`AssistantBlockView.splitBubbleSegments`），每段各自有上下 padding，
+        /// 段间还有 VStack spacing 8。种子按整块测量，这部分也要补回来，
+        /// 否则段落越多低估越多。
+        ///
+        /// 返回的 `vertical` 是加在「已含文本视图 8pt insets 的测量值」上的；
+        /// CT 分支的 textH 不含 insets，额外再补 8。
+        static func assistantTextMetrics(containerWidth: CGFloat,
+                                         content: String = "") -> (width: CGFloat, vertical: CGFloat, segmentExtra: CGFloat) {
+            let display = AppearanceChatDisplay.parse(
+                AppearanceStudio.shared.currentThemePack().chatDisplay)
+            let bubbled = display != .flat && display != .document
+            let width = bubbled
+                ? max(containerWidth - 32 - 2 * MinisThemeShape.assistantPadding, 100)
+                : max(containerWidth - 32, 100)
+            let vertical: CGFloat = bubbled ? 16 : 8
+
+            let parts = content.components(separatedBy: "\n\n").filter {
+                !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            let perSegment: CGFloat = bubbled ? 16 : 8
+            let segmentExtra = parts.count > 1
+                ? CGFloat(parts.count - 1) * (perSegment + 8)
+                : 0
+
+            return (width, vertical, segmentExtra)
+        }
+
         static func estimateItemHeight(_ item: MessageListItem, messages: [ChatMessage], width: CGFloat) -> CGFloat {
             let scale = FontSettings.shared.scaledMessage(16)
             let lineHeight = scale * 1.4
@@ -4469,14 +4508,18 @@ extension CollectionViewMessageListV3 {
                 case .assistant: return 200
                 }
             case .assistantHeader:
-                return 44
+                // 与种子循环用同一公式（实测渲染 50pt）。以前这里写死 44，
+                // 缓存被清、走回退估值时 header 先占 44，实测 50 后再跳 6pt。
+                return MinisThemeShape.avatarSize + 12
             case .assistantBlock(let msgId, let blockId):
                 guard let msg = messages.first(where: { $0.id == msgId }),
                       let block = msg.blocks.first(where: { $0.id == blockId }) else { return 44 }
                 switch block.kind {
                 case .text:
                     if let attrStr = block.cachedAttributedString {
-                        let textWidth = max(width - 32, 100)
+                        let textMetrics = Self.assistantTextMetrics(containerWidth: width,
+                                                                   content: block.content)
+                        let textWidth = textMetrics.width
                         // [T-ios-longreply-boundingRect-watchdog] CTFramesetter instead
                         // of NSAttributedString.boundingRect. estimateItemHeight runs
                         // in prefetch/scroll-back for every not-yet-measured cell;
@@ -4487,11 +4530,11 @@ extension CollectionViewMessageListV3 {
                         // block's cachedAttributedString is attachment-free markdown
                         // text (attachments render as separate blocks), so it's safe.
                         let textH = SelectableMarkdownView.ctFramesetterHeight(for: attrStr, width: textWidth)
-                        // +12 = text view insets (8) + SwiftUI wrapper vertical
-                        // padding (4). This CT path is the coarse prefetch
-                        // fallback; the seed loop's precalc uses the exact
-                        // render-engine measure (measureAttributedStringHeight).
-                        return textH + 12
+                        // CT 高度不含文本视图 insets，先补 8；再按形态加
+                        // 气泡上下各 8（共 16）或平铺上下各 4（共 8）；
+                        // 多段正文再补每段的 padding 与段间 spacing。
+                        // 以前一律 +12，气泡形态同样矮 12pt。
+                        return textH + 8 + textMetrics.vertical + textMetrics.segmentExtra
                     }
                     return Self.estimateTextBlockHeight(block.content, width: width, scale: scale, lineHeight: lineHeight)
                 case .thinking:
