@@ -673,7 +673,9 @@ extension AIChatViewModel {
             //
             // Killing needs nothing from the actor but the pid, which is
             // mirrored under a lock, so this runs right here on the caller.
-            let killed = ISHExecutionCoordinator.stopAllNonisolated()
+            // [P1-5] 只杀本会话：以前不传 sessionId，点一个对话的停止会把兄弟
+            // 会话里正在跑的命令一起杀掉。
+            let killed = ISHExecutionCoordinator.stopAllNonisolated(sessionId: sessionId)
             logger.info("⏹️ stopCurrentCommand — signalled \(killed) shell pid(s)")
         }
         runningCommandPids.removeAll()
