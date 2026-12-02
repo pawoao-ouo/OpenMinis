@@ -1145,20 +1145,7 @@ static void handle_process_exit(struct task *task, int code) {
             memcpy(argv + pos, exec_path, len);
             pos += len;
             exec_argc++;
-            // Inject V8 flags to work around scope corruption in emulation
-            static const char *v8_flags[] = {
-                "--jitless",
-                "--no-lazy",
-                "--no-expose-wasm",
-                "--max-old-space-size=512",
-            };
-            for (int fi = 0; fi < (int)(sizeof(v8_flags)/sizeof(v8_flags[0])); fi++) {
-                len = strlen(v8_flags[fi]) + 1;
-                if (pos + len >= sizeof(argv)) break;
-                memcpy(argv + pos, v8_flags[fi], len);
-                pos += len;
-                exec_argc++;
-            }
+        // [P1-3] V8 标志由内核在 exec 时决定，App 侧不再注入（见 ShellExecutor 同款注释）。
             // Copy remaining args (skip argv[0])
             for (NSUInteger ai = 1; ai < commandCopy.count; ai++) {
                 const char *carg = commandCopy[ai].UTF8String;

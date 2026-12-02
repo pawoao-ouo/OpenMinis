@@ -510,20 +510,9 @@ static int32_t _sweptContexts = 0;
         memcpy(argv_buf + pos, exec_path, len);
         pos += len;
         exec_argc++;
-        // Inject V8 flags
-        static const char *v8_flags[] = {
-            "--jitless",
-            "--no-lazy",
-            "--no-expose-wasm",
-            "--max-old-space-size=512",
-        };
-        for (int fi = 0; fi < (int)(sizeof(v8_flags)/sizeof(v8_flags[0])); fi++) {
-            len = strlen(v8_flags[fi]) + 1;
-            if (pos + len >= sizeof(argv_buf) - 1) break;
-            memcpy(argv_buf + pos, v8_flags[fi], len);
-            pos += len;
-            exec_argc++;
-        }
+        // [P1-3] 不再从这里塞 V8 标志：内核每次 exec node 会加对的标志
+        // （默认模式，或 ISH_NODE_MODE=jitless 时的回退）。App 再塞 --jitless
+        // 会把 node 推进回退，AOT 命中率减半，WASM 直接没了。
         // Copy remaining arguments
         for (NSString *arg in arguments) {
             const char *str = arg.UTF8String;
