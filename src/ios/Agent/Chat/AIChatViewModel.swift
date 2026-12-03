@@ -7521,8 +7521,15 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     logger.warning("Agent loop ended with stop_reason=refusal — model declined the request")
                     messages[msgIdx].error = AppLocalized("The model declined to respond to this request. Try rephrasing, or switch to a different model.")
                     canResume = true
-                } else if stopReason == .endTurn && assistantText.isEmpty
-                            && (streamResult.reasoningContent ?? "").isEmpty {
+                } else if stopReason == .endTurn && assistantText.isEmpty {
+                    // [reasoning-only 12-03] 只有 reasoning、没有正文的轮：
+                    // ChatStore 的空过滤会整行丢掉，用户看到的就是「不发消息
+                    // 自己停」。单独报一句，不再当成正常完成。
+                    if !(streamResult.reasoningContent ?? "").isEmpty {
+                        logger.warning("Agent loop ended at endTurn with reasoning only, no visible text")
+                        messages[msgIdx].error = AppLocalized("The model returned reasoning but no reply text. Please try again or switch models.")
+                        canResume = true
+                    } else {
                     // Empty endTurn that survived all upstream retries — typically
                     // OpenAI gpt-5.5 on long contexts returning `finish_reason=stop`
                     // with no text/tool/reasoning. Surface it instead of silently
@@ -7544,6 +7551,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                         messages[msgIdx].error = AppLocalized("Model returned an empty response. Please try again or switch models.")
                     }
                     canResume = true
+                    }
                 } else if stopReason == .toolUse {
                     // [tooluse-empty 12-03] provider 报了 tool_use，但整条流
                     // 一个完整的工具调用都没交出来（Responses API 漏发

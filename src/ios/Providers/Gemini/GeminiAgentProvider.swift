@@ -86,6 +86,10 @@ final class GeminiAgentProvider: AgentProvider {
                             } else {
                                 mapped = switch reason {
                                 case "max_tokens": .maxTokens
+                                // [gemini-safety 12-03] SAFETY / RECITATION 由
+                                // provider 映射成 refusal，主循环直接亮拒绝，
+                                // 不再当成过载空回复反复重试。
+                                case "refusal": .refusal
                                 default: .endTurn
                                 }
                             }

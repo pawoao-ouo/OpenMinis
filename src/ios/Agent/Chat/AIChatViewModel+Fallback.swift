@@ -687,6 +687,10 @@ extension AIChatViewModel {
             let isEmpty = result.assistantText.isEmpty && result.toolEntries.isEmpty
                 && !hasReasoning && !result.isStreamInterrupted
                 && result.stopReason != .maxTokens
+                // [refusal-deterministic 12-03] 安全拒绝是确定性的，换个成员
+                // 再烧一次请求也一样被拒。主循环的 isEmptyResponse 已经排除了
+                // .refusal，这条回退路径要对齐，不然只会拖长等待、白计费。
+                && result.stopReason != .refusal
 
             guard isEmpty else { return result }
 

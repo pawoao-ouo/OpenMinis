@@ -641,6 +641,10 @@ final class GeminiProvider: LLMProvider {
                 events.append(.finishReason("end_turn"))
             } else if finishReason == "MAX_TOKENS" {
                 events.append(.finishReason("max_tokens"))
+            } else if finishReason == "SAFETY" || finishReason == "RECITATION" {
+                // [gemini-safety 12-03] 安全拦截 / 版权拦截是确定性的。
+                // 以前直接忽略，最后被下游当成「空回复（过载）」重试整组。
+                events.append(.finishReason("refusal"))
             }
             // Note: Gemini doesn't have a "tool_use" finish reason; function calls
             // come as parts in the same response chunk. We detect them from the events.

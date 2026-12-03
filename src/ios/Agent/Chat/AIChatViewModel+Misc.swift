@@ -94,6 +94,16 @@ extension AIChatViewModel {
         }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         let pendingAttachments = overrideText == nil ? attachments : []
+        // [sticker-double-tap 12-03] 贴纸托盘连点两下：第一下空闲走 send()，
+        // 第二下 isProcessing 已为 true 走到这里，同一句又排一次队。
+        // 同文同附件、1 秒内的重复入队直接吞掉。
+        if let last = promptQueue.last,
+           last.text == text,
+           last.attachments.count == pendingAttachments.count,
+           Date().timeIntervalSince(last.timestamp) < 1.0 {
+            logger.info("⏭️ enqueuePrompt: duplicate within 1s dropped")
+            return
+        }
         let prompt = QueuedPrompt(text: text, attachments: pendingAttachments)
         promptQueue.append(prompt)
         // Show in chat immediately with queued styling
