@@ -2549,7 +2549,10 @@ struct AIChatView: View {
                 onDeleteSingle: { vm.deleteSingleMessage($0) },
                 onWithdraw: { vm.withdrawQueuedMessage($0) },
                 onResume: { vm.resume(); vm.forceScrollToBottom.send() },
-                onStop: { vm.stopCurrentCommand() },
+                // [tool-stop-whole-turn 12-03] 胶囊上的红方块以前只杀当前
+                // shell：非 shell 工具直接空操作，杀完模型还会接着跑下一轮，
+                // 主键的暂停还亮着。她要的「停止」是整轮停，跟主键同义。
+                onStop: { vm.cancel() },
                 onCompact: { msgId in compactConfirmMessageId = msgId },
                 onRequestDeleteAssistant: { msgId in pendingAssistantDeleteId = msgId },
                 onRevertCompact: { Task { await vm.revertCompact() } },
