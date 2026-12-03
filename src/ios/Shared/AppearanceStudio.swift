@@ -173,6 +173,10 @@ enum AppearanceColorRole: String, CaseIterable, Identifiable {
     /// contrast audit, which still covers primary/secondary/bubble text.
     case tertiaryText
     case accent, userBubble, assistantBubble, border
+    /// [thinking-color 12-03] 思考色：thinking 卡片标题/图标、输入栏 AI
+    /// 呼吸点、思考摘要标签。以前固定跟 accent 走，她想要单独调。
+    /// 默认仍跟 accent（hex() 里特判），没动过的主题看起来完全一样。
+    case thinking
     /// [fixer-F1] Base bc659d7 added only a comment here and never
     /// declared the case, so .bubbleText did not exist and the commit
     /// could not compile. Declaring both text slots here.
@@ -214,6 +218,7 @@ enum AppearanceColorRole: String, CaseIterable, Identifiable {
         case .tertiaryText: return AppLocalized("三级文字")
         case .shellText: return AppLocalized("终端黑卡里的字")
         case .accent: return AppLocalized("强调色")
+        case .thinking: return AppLocalized("思考色")
         case .userBubble: return AppLocalized("我的气泡")
         case .assistantBubble: return AppLocalized("AI 气泡")
         case .bubbleText: return AppLocalized("我的气泡文字")
@@ -242,6 +247,7 @@ enum AppearanceColorRole: String, CaseIterable, Identifiable {
         case .tertiaryText: return AppLocalized("三级文字：占位、最淡说明，只做标签不做正文")
         case .shellText: return AppLocalized("聊天里黑卡上的终端输出文字")
         case .accent: return AppLocalized("强调色：按钮、选中、开关")
+        case .thinking: return AppLocalized("思考卡片、输入栏 AI 呼吸点、思考摘要")
         case .userBubble: return AppLocalized("你的聊天气泡")
         case .assistantBubble: return AppLocalized("AI 聊天气泡")
         case .bubbleText: return AppLocalized("我的气泡里的字，默认跟主文字走")
@@ -316,7 +322,7 @@ enum AppearanceColorRoleGroup: String, CaseIterable, Identifiable {
         case .backgrounds: return [.canvas, .surface, .raised, .mutedSurface]
         case .controls: return [.iconTile, .chip, .field, .border, .disabled]
         case .accentGroup: return [.accent]
-        case .chat: return [.userBubble, .assistantBubble, .bubbleText, .assistantBubbleText]
+        case .chat: return [.userBubble, .assistantBubble, .bubbleText, .assistantBubbleText, .thinking]
         case .status: return [.success, .warning, .destructive]
         }
     }
@@ -705,6 +711,11 @@ final class AppearanceStudio: ObservableObject {
         // terminates: primaryText is neither bubble text role.
         if role == .bubbleText || role == .assistantBubbleText {
             return hex(.primaryText, scope: scope, variant: variant)
+        }
+        // [thinking-color 12-03] 思考色没单独调过就跟强调色走，
+        // 老主题和旧备份一个字都不用改。
+        if role == .thinking {
+            return hex(.accent, scope: scope, variant: variant)
         }
         return (variant == .light ? Self.lightDefaults : Self.darkDefaults)[role] ?? "808080"
     }
@@ -2038,7 +2049,7 @@ private enum AppearancePaletteBook {
         .canvas: "F5F5F7", .surface: "FFFFFF", .raised: "FBFBFD",
         .mutedSurface: "F7F7F9", .primaryText: "111113", .secondaryText: "636366",
         .tertiaryText: "8E8E93", .shellText: "E5E5EA",
-        .accent: "111113", .userBubble: "E5E5EA", .assistantBubble: "FFFFFF",
+        .accent: "111113", .thinking: "111113", .userBubble: "E5E5EA", .assistantBubble: "FFFFFF",
         .border: "E8E8E8",
         .field: "F4F4F7", .iconTile: "F2F2F5", .chip: "EBEBEF",
         .disabled: "B8B8BD",
@@ -2065,7 +2076,7 @@ private enum AppearancePaletteBook {
         .canvas: "000000", .surface: "1C1C1E", .raised: "2C2C2E",
         .mutedSurface: "242426", .primaryText: "FFFFFF", .secondaryText: "AEAEB2",
         .tertiaryText: "8E8E93", .shellText: "E5E5EA",
-        .accent: "FFFFFF", .userBubble: "3A3A3C", .assistantBubble: "1C1C1E",
+        .accent: "FFFFFF", .thinking: "FFFFFF", .userBubble: "3A3A3C", .assistantBubble: "1C1C1E",
         .border: "38383A",
         .field: "262628", .iconTile: "2C2C2E", .chip: "3A3A3C",
         .disabled: "5A5A5F",

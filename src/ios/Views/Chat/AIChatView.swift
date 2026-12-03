@@ -3239,7 +3239,8 @@ struct AIChatView: View {
         // 只挂一张图不打字时，展开态显示"语音"、收起态显示"发送"，
         // 同一颗键两个答案。以展开态为准（[T-composer-edit-clear] 她定的：
         // 没字就是语音键），附件能不能发由 canSend/canEnqueue 另算。
-        let hasContent = hasDraftText
+        // [sticker-send 12-03] 贴纸也算内容：纯贴纸时主键是发送箭头。
+        let hasContent = hasDraftText || vm.pendingSticker != nil
         let showPause = generating && !canEnqueue
         let showSend = (hasContent && !generating) || (generating && canEnqueue)
         let showVoice = !showPause && !showSend
@@ -3573,7 +3574,10 @@ struct AIChatView: View {
         let editing = vm.editingMessageIndex != nil
         let generating = vm.isProcessing
         let hasText = hasDraftText
-        let showArrow = (hasText && !generating) || (generating && canEnqueue)
+        // [sticker-send 12-03] 挂了贴纸也算「有东西可发」，主键变发送箭头，
+        // 不再显示成语音。纯贴纸也能直接发。
+        let hasBody = hasText || vm.pendingSticker != nil
+        let showArrow = (hasBody && !generating) || (generating && canEnqueue)
         let showPause = generating && !canEnqueue
         let showClose = editing && !hasText && !generating
         // [one-key 11-24 醒醒] 原来的 showIdle（空输入时那颗 45% 灰箭头，
@@ -3582,7 +3586,7 @@ struct AIChatView: View {
         //
         // 编辑中且没字时仍然是关闭（showClose），不进语音——那时她正在改
         // 一条已发消息，点进语音会把编辑态丢掉。
-        let showVoice = !editing && !hasText && !generating
+        let showVoice = !editing && !hasBody && !generating
 
         // 卡片选的四张图。没选就是 nil,四颗键全走系统符号(默认干净界面)。
         let sendIcon = appearanceStudio.currentThemePack().composerSendImage
@@ -3614,11 +3618,11 @@ struct AIChatView: View {
             voiceSendTapCount &+= 1
             if editing {
                 if hasText { performSaveEdit() } else { vm.cancelEdit() }
-            } else if hasText && canEnqueue {
+            } else if hasBody && canEnqueue {
                 performEnqueue()
-            } else if hasText && canSend {
+            } else if hasBody && canSend {
                 performSend()
-            } else if hasText {
+            } else if hasBody {
                 notifyNoUsableModel()
             } else if showVoice {
                 // [one-key 11-24] 空输入 → 这颗键就是语音入口。
@@ -8802,6 +8806,8 @@ private struct StickerRepresentable: UIViewRepresentable {
 }
 
 public struct StickerThumbnailView: View {
+    /// 贴纸在消息里的最大边长。量高那边也用这个常量，两边不许各写一个数。
+    public static let maxSide: CGFloat = 130
     public let sticker: StickerItem
     @State private var showZoomSheet = false
 
@@ -8815,7 +8821,7 @@ public struct StickerThumbnailView: View {
         } label: {
             if let uiImage = StickerStore.shared.image(for: sticker) {
                 StickerAnimatedImageView(image: uiImage)
-                    .frame(maxWidth: 130, maxHeight: 130)
+                    .frame(maxWidth: Self.maxSide, maxHeight: Self.maxSide)
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)

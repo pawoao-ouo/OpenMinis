@@ -4133,6 +4133,16 @@ extension CollectionViewMessageListV3 {
                     .trimmingCharacters(in: .whitespacesAndNewlines)
             }
 
+            // [sticker-size 12-03] 带贴纸的用户消息：渲染层在文字气泡下面
+            // 叠一张 StickerThumbnailView（130pt 图 + 6pt 间距）。以前量高
+            // 只算文字，cell 被裁成一条细线，发出去先扁 3–4 秒，要等 AI
+            // 开始回复重新测量才撑开。这里把标签从正文里摘掉、把贴纸高度
+            // 加进去，和渲染共用同一个常量。
+            let (cleanText, stickerMatch) = StickerParser.parseFirst(in: text)
+            let hasSticker = stickerMatch != nil
+            if hasSticker { text = cleanText }
+            let stickerH: CGFloat = hasSticker ? StickerThumbnailView.maxSide + 6 : 0
+
             // [T-user-bubble-plain 11-11] 用户气泡里彻底没有代码块了(自动判和
             // 她自己写围栏都不认),所以这里只剩纯文本一条量法——不留 hasCode
             // 分支,免得哪天视图和预计算又分家(那会先按错高度占位、滚动时再纠正,
@@ -4164,16 +4174,19 @@ extension CollectionViewMessageListV3 {
             )
 
             guard !text.isEmpty else {
-                // Attachment-only message: return tiles height if any, else nil
-                // so the caller uses the coarse estimate (covers oddball cases).
-                return attachCount > 0 ? attachH : nil
+                // Attachment-only / sticker-only message: return the block
+                // height if any, else nil so the caller uses the coarse
+                // estimate (covers oddball cases).
+                if attachCount > 0 { return attachH }
+                if hasSticker { return stickerH + rowChrome + 1 }
+                return nil
             }
 
             // `usableTextWidth` is part of the key, so the queued vs sent forms
             // (which differ by the withdraw button's 28pt) can't share a cached
             // measurement — the entry is invalidated implicitly when the queue
             // drains. Stated here because that is load-bearing, not incidental.
-            let key = "\(text.count)|\(Int(usableTextWidth))|\(Int(fontSize))|\(attachCount)|\(text.hashValue)"
+            let key = "\(text.count)|\(Int(usableTextWidth))|\(Int(fontSize))|\(attachCount)|\(text.hashValue)|\(hasSticker ? 136 : 0)"
             if let cached = cache[key] {
                 return cached
             }
@@ -4251,7 +4264,7 @@ extension CollectionViewMessageListV3 {
             // relayouts a full-height row (visible blank strip), while on a 42pt
             // bubble it is absorbed silently.
             // bubble vertical padding (10*2) + row chrome + attachment block + 1pt safety.
-            let total = textH + 20 + rowChrome + attachH + 1
+            let total = textH + 20 + rowChrome + attachH + 1 + stickerH
             cache[key] = total
             #if DEBUG
             // [BottomGapDiag][user-bubble-estimate] Cheap trace of what this
@@ -4451,11 +4464,16 @@ extension CollectionViewMessageListV3 {
                 !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             }
             let perSegment: CGFloat = bubbled ? 16 : 8
-            let segmentExtra = parts.count > 1
+            let baseExtra = parts.count > 1
                 ? CGFloat(parts.count - 1) * (perSegment + 8)
                 : 0
+            // [sticker-size 12-03] AI 回复里带贴纸时，文字下面还有一张
+            // 130pt 的图（VStack spacing 8）。不加，cell 会先按文字高度
+            // 裁掉，等重测才撑开。
+            let hasSticker = StickerParser.parseFirst(in: content).1 != nil
+            let stickerExtra: CGFloat = hasSticker ? StickerThumbnailView.maxSide + 8 : 0
 
-            return (width, vertical, segmentExtra)
+            return (width, vertical, baseExtra + stickerExtra)
         }
 
         static func estimateItemHeight(_ item: MessageListItem, messages: [ChatMessage], width: CGFloat) -> CGFloat {

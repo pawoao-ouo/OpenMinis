@@ -100,6 +100,7 @@ extension AppearanceColorRole {
         case .chip:              return .elementTint       // 4
         case .border:            return .subtleBorder       // 6
         case .accent:            return .solid              // 9
+        case .thinking:          return .solid              // 9，跟强调色同一步
         case .userBubble:        return .elementActive      // 5（气泡是个"选中"质感的块）
         case .assistantBubble:   return .subtleBackground   // 2
         case .secondaryText:     return .lowContrastText    // 11

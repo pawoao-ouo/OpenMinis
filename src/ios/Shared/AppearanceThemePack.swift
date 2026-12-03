@@ -2546,7 +2546,9 @@ enum MinisThemeShape {
     static var thinkingAccent: Color {
         let hex = pack.thinkingAccentHex
         guard !hex.isEmpty else {
-            return AppearanceStudio.shared.color(.accent, scope: .chat)
+            // [thinking-color 12-03] 走自己的全局角色；没单独调过时
+            // hex() 里会回落到 accent，老主题表现不变。
+            return AppearanceStudio.shared.color(.thinking, scope: .chat)
         }
         return Color(hex: hex)
     }
