@@ -2903,9 +2903,12 @@ extension CollectionViewMessageListV3 {
             guard let cv = viewController?.collectionView,
                   let layout = viewController?.messageListLayout else { return }
 
-            // Adaptive throttle: 100ms when auto-scrolling (user watching),
+            // Adaptive throttle: 160ms when auto-scrolling (user watching),
             // 3s when user has scrolled away (reading earlier content).
-            let interval: TimeInterval = scrollMode == .autoScrolling ? 0.1 : 3.0
+            // [T-stream-glide-pacing 12-03] 流式 glide 是 0.14s，刷新周期却
+            // 只有 0.1s：下一次增长在上一次滑动没结束时到达，两条动画叠在
+            // 一起，看着就是一顿一顿。0.16s 让每次滑完再接下一段。
+            let interval: TimeInterval = scrollMode == .autoScrolling ? 0.16 : 3.0
             let now = Date()
             if now.timeIntervalSince(lastStreamingLayoutTime) < interval {
                 // Schedule a trailing fire so the final update isn't lost.
