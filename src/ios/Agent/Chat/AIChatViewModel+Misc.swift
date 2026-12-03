@@ -80,7 +80,11 @@ extension AIChatViewModel {
         if overrideText == nil {
             attachments.removeAll { $0.loadState != .ready }
         }
-        let text = (overrideText ?? inputText).trimmingCharacters(in: .whitespacesAndNewlines)
+        var text = (overrideText ?? inputText).trimmingCharacters(in: .whitespacesAndNewlines)
+        // [sticker-inline 12-03] 输入栏挂着的贴纸跟正文一起排队。
+        if overrideText == nil {
+            text = consumePendingSticker(text)
+        }
         guard !text.isEmpty || !attachments.isEmpty, isProcessing else {
             // [S23] Mirror image of send()'s fallback: an enqueue attempt while
             // NOT generating must not silently vanish — send it instead. The

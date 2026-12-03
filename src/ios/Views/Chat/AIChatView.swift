@@ -105,6 +105,11 @@ enum ChatColors {
     static var sendButtonDisabled: Color { studio.color(.secondaryText, scope: ThemeColorLayer.chat).opacity(0.4) }
     static var inputBorder: Color { studio.color(.border, scope: ThemeColorLayer.chat) }
     static var primaryText: Color { studio.color(.primaryText, scope: ThemeColorLayer.chat) }
+    /// 主键实心圆上的图标色。不能用 background：有壁纸时它是 .clear，
+    /// 黑圆上的箭头/暂停/波形直接隐形——她截图里「黑乎乎一个圆」就是这个。
+    /// 系统背景色跟 primaryText 的明暗正好相反（浅色主题黑圆白图标，
+    /// 深色主题白圆黑图标）。
+    static var onPrimaryText: Color { Color(uiColor: .systemBackground) }
     /// [bubble-grouping] My-bubble text only. Unset, it follows
     /// primaryText; set on the bubble page, it no longer moves global text.
     /// [bubble-foundation] A pack's own text colour wins when the
@@ -3257,18 +3262,18 @@ struct AIChatView: View {
                 Circle().fill(ChatColors.primaryText)
                 // 语音：HTML 的五根柱子（系统 waveform 形状差很多）。
                 VoiceWaveGlyph()
-                    .stroke(ChatColors.background,
+                    .stroke(ChatColors.onPrimaryText,
                             style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
                     .frame(width: 17, height: 17)
                     .opacity(showVoice ? 1 : 0)
                 // 发送 / 暂停：跟展开态同一个系统符号，跨态不自相矛盾。
                 Image(systemName: "arrow.up")
                     .font(ChatFont.font(17, weight: .semibold))
-                    .foregroundStyle(ChatColors.background)
+                    .foregroundStyle(ChatColors.onPrimaryText)
                     .opacity(showSend ? 1 : 0)
                 Image(systemName: "pause.fill")
                     .font(ChatFont.font(15, weight: .semibold))
-                    .foregroundStyle(ChatColors.background)
+                    .foregroundStyle(ChatColors.onPrimaryText)
                     .opacity(showPause ? 1 : 0)
             }
             .frame(width: 35, height: 35)
@@ -3643,7 +3648,7 @@ struct AIChatView: View {
                 }
                 Image(systemName: "arrow.up")
                     .font(ChatFont.font(17, weight: .semibold))
-                    .foregroundStyle(CSSThemeVariables.bg(scope: ThemeColorLayer.chat))
+                    .foregroundStyle(ChatColors.onPrimaryText)
                     .opacity(showArrow && sendIcon == nil ? 1 : 0)
                 // 暂停态:同上,金双竖线图 / 原来的暂停符号。
                 if let pauseIcon {
@@ -3656,7 +3661,7 @@ struct AIChatView: View {
                 }
                 Image(systemName: "pause.fill")
                     .font(ChatFont.font(15, weight: .semibold))
-                    .foregroundStyle(CSSThemeVariables.bg(scope: ThemeColorLayer.chat))
+                    .foregroundStyle(ChatColors.onPrimaryText)
                     .opacity(showPause && pauseIcon == nil ? 1 : 0)
                 Image(systemName: "xmark")
                     .font(ChatFont.font(15, weight: .semibold))
@@ -3670,7 +3675,7 @@ struct AIChatView: View {
                 // 波形用 HTML 的五根柱子（VoiceWaveGlyph），不用系统 waveform：
                 // 系统那个形状差很多，跟收起态对不上。
                 VoiceWaveGlyph()
-                    .stroke(ChatColors.background,
+                    .stroke(ChatColors.onPrimaryText,
                             style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
                     .frame(width: 17, height: 17)
                     .opacity(showVoice ? 1 : 0)
@@ -4010,6 +4015,12 @@ struct AIChatView: View {
                         .frame(height: min(attachmentGridHeight, 160))
                         .onPreferenceChange(AttachmentGridHeightKey.self) { attachmentGridHeight = $0 }
                         .padding(.top, 4)
+                    }
+
+                    // [sticker-inline 12-03] 贴纸像图片一样先挂在输入栏，
+                    // 可以继续打字，发送时一起出去。
+                    if vm.pendingSticker != nil {
+                        pendingStickerRow
                     }
 
                     // 编辑已有消息模式提示与右上退出按钮 (不挤占单行输入条宽度)
@@ -4466,6 +4477,29 @@ struct AIChatView: View {
                 }
             }
         )
+    }
+
+    /// [sticker-inline 12-03] 挂起贴纸的预览条。点贴纸能放大，右边那颗叉
+    /// 摘掉，跟图片 chip 同一套操作习惯。
+    @ViewBuilder
+    private var pendingStickerRow: some View {
+        HStack(spacing: 8) {
+            if let sticker = vm.pendingSticker {
+                StickerThumbnailView(sticker: sticker)
+                    .frame(width: 56, height: 56)
+                Button {
+                    vm.pendingSticker = nil
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 18))
+                        .foregroundStyle(Color.secondary)
+                }
+                .buttonStyle(.plain)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 16)
+        .padding(.top, 6)
     }
 
     /// [input-bar-typing-dots] Current thinking-level display name for the [+]
@@ -5104,7 +5138,8 @@ struct AIChatView: View {
     private var hasDraftContent: Bool {
         let hasText = !vm.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let hasReadyAttachment = vm.attachments.contains { $0.loadState == .ready }
-        return hasText || hasReadyAttachment
+        // [sticker-inline 12-03] 挂着的贴纸也算内容：回车/上滑能发纯贴纸。
+        return hasText || hasReadyAttachment || vm.pendingSticker != nil
     }
 
     /// [T-composer-edit-clear] 语音/发送形态只看文字空不空，不看附件。

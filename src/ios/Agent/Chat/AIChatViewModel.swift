@@ -508,6 +508,11 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// since the composer was last cleared" and flip the remembered
     /// input-mode preference back to "text".
     var voiceUsedInComposition = false
+    /// [sticker-inline 12-03] 贴在输入栏里、还没发出去的贴纸。
+    /// 以前 sendSticker 一按就立刻发，她没法「一边贴表情包一边说话」。
+    /// 现在跟图片一样先挂在输入栏，发送/排队时拼进正文一起走。
+    @Published var pendingSticker: StickerItem?
+
     @Published var inputText = "" {
         didSet {
             if inputText.isEmpty && !oldValue.isEmpty {
@@ -2697,16 +2702,22 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// 再当一条新消息发——不然 send() 会把贴纸当成改好的旧消息去截断历史。
     /// 生成中点贴纸就排队，不等当前轮跑完。
     func sendSticker(_ sticker: StickerItem) {
-        let tag = "[贴:\(sticker.id) \(sticker.shortDesc)]"
-        StickerStore.shared.recordUse(id: sticker.id)
+        // [sticker-inline 12-03] 不再一按就发：先挂在输入栏，跟图片一样，
+        // 她可以继续打字，发送时一起出去。真正发送时才记使用次数。
         if editingMessageIndex != nil {
             editingMessageIndex = nil
         }
-        if isProcessing {
-            enqueuePrompt(overrideText: tag)
-        } else {
-            send(overrideText: tag)
-        }
+        pendingSticker = sticker
+    }
+
+    /// 把输入栏里挂着的贴纸拼进正文；返回拼好的文本并清空挂起状态。
+    /// send() 和 enqueuePrompt() 共用，保证两条路都能带贴纸。
+    func consumePendingSticker(_ text: String) -> String {
+        guard let sticker = pendingSticker else { return text }
+        pendingSticker = nil
+        StickerStore.shared.recordUse(id: sticker.id)
+        let tag = "[贴:\(sticker.id) \(sticker.shortDesc)]"
+        return text.isEmpty ? tag : tag + "\n" + text
     }
 
     /// - Parameter overrideText: when non-nil, this text is sent INSTEAD of the
@@ -2746,6 +2757,10 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         // [T-programmatic-prompt-draft] `overrideText` (a programmatic prompt)
         // wins over the composer; the composer's draft is not the transport.
         var text = (overrideText ?? inputText).trimmingCharacters(in: .whitespacesAndNewlines)
+        // [sticker-inline 12-03] 输入栏挂着的贴纸跟正文一起发。
+        if overrideText == nil {
+            text = consumePendingSticker(text)
+        }
 
         // [Feedback 10-12] 提取此前积累的静默系统反馈指令
         // [T-feedback-drain-order] Only DRAIN once the send is actually going
