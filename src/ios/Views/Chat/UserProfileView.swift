@@ -400,7 +400,7 @@ struct UserProfileView: View {
     /// 给"内容"那行当副标题。
     private func fieldSummary() -> String {
         let file = SoulStore.load(for: profileId)
-        guard let text = file?.body?.trimmingCharacters(in: .whitespacesAndNewlines),
+        guard let text = file?.body.trimmingCharacters(in: .whitespacesAndNewlines),
               !text.isEmpty else { return AppLocalized("未填写") }
         // [user-profile-freeform 12-03] 不再按「## 小节」数数——自由写法
         // 没有小节标题，按旧逻辑会一直显示「未填写」。
