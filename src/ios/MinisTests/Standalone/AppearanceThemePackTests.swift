@@ -307,8 +307,8 @@ check("role groups flatten to every case",
       studio.contains("static var allRoles: [AppearanceColorRole] { allCases.flatMap(\\.roles) }"))
 check("text group carries the shell text",
       studio.contains("case .text: return [.primaryText, .secondaryText, .tertiaryText, .shellText]"))
-check("chat group carries both bubble texts",
-      studio.contains("case .chat: return [.userBubble, .assistantBubble, .bubbleText, .assistantBubbleText]"))
+check("chat group carries both bubble texts and thinking",
+      studio.contains("case .chat: return [.userBubble, .assistantBubble, .bubbleText, .assistantBubbleText, .thinking]"))
 check("controls group carries disabled",
       studio.contains("case .controls: return [.iconTile, .chip, .field, .border, .disabled]"))
 // The dress-up UI is intentionally empty during redesign; backend roles are checked above.
