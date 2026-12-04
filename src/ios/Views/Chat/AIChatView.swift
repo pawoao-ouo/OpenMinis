@@ -3951,17 +3951,16 @@ struct AIChatView: View {
                 field.fixedSize(horizontal: false, vertical: true)
             }
         }
-        // [input-bar-liquid-glass] Soft breathing particles in the
-        // placeholder's slot while the AI types and the field is empty —
-        // three gradient beads + trail (BreathBeads), replicating the HTML
-        // design. An overlay, not a layout sibling: it never moves the text
+        // [thinking-shimmer 12-04] 等待态改成一行带微光的「思考中…」
+        // （ThinkingShimmerLabel）。调研见 AssistantBlockView 里那段注释。
+        // An overlay, not a layout sibling: it never moves the text
         // or the keys, and it never eats taps (allowsHitTesting false — the
         // tap-to-focus catcher underneath keeps working). Flush at the
         // field's top-leading corner — exactly where the placeholder sits
         // (textContainerInset and lineFragmentPadding are both zero).
         .overlay(alignment: .topLeading) {
             if showsInputBarTypingDots {
-                BreathBeads()
+                ThinkingShimmerLabel()
                     .allowsHitTesting(false)
                     // [input-bar-liquid-glass] Fade in/out like the HTML
                     // (.ai-breath-visual: opacity 0.34s, transform 0.38s):
@@ -4090,7 +4089,6 @@ struct AIChatView: View {
                     attached: showStickerPanel,
                     pulseOpacity: fallbackPulseOpacity,
                     pulseShape: fallbackPulseShape,
-                    showsBreathing: showsInputBarTypingDots,
                     collapsed: isComposerCollapsed
                 ))
                 // 模型回落脉冲的触发器留在这里：它改的是 AIChatView 自己的
@@ -5537,14 +5535,10 @@ private struct ComposerChrome: ViewModifier {
     var attached: Bool
     /// 模型回落脉冲环的透明度。0 时整圈不可见。
     var pulseOpacity: Double
-    /// 脉冲环和呼吸光晕共用的形状（收起态胶囊 / 展开态圆角矩形）。
+    /// 脉冲环的形状（收起态胶囊 / 展开态圆角矩形）。
     var pulseShape: AnyShape
-    /// AI 等待回复期间显示呼吸光晕。
-    var showsBreathing: Bool
     /// [liquid-cat 11-23] 收起态：圆角 28（展开态 20），照 HTML 实测。
     var collapsed: Bool = false
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func body(content: Content) -> some View {
         content
@@ -5555,65 +5549,10 @@ private struct ComposerChrome: ViewModifier {
                     .stroke(ChatColors.destructive.opacity(0.35 * pulseOpacity), lineWidth: 2)
                     .allowsHitTesting(false)
             }
-            // 呼吸光晕：AI 等待时贴在胶囊外缘的一层流光。
-            .overlay {
-                if showsBreathing {
-                    BreathingGlowOverlay(shape: pulseShape)
-                        // 淡出要跟 HTML 的 0.5s 一致，否则谓词一翻转
-                        // 光晕就"啪"地消失。Reduce Motion 下不做过渡。
-                        .transition(reduceMotion ? .identity : .opacity)
-                }
-            }
-            .animation(reduceMotion ? nil : .easeInOut(duration: 0.5), value: showsBreathing)
             .padding(.horizontal, attached ? 0 : 12)
             // [liquid-cat 11-23] 收起态底部 10、展开态 8——照 HTML 实测的
             // padding: 12px 12px 10px（收起）vs 展开态的底 8。
             .padding(.bottom, attached ? 0 : (collapsed ? 10 : 8))
-    }
-}
-
-private struct BreathingGlowOverlay: View {
-    let shape: AnyShape
-    @State private var glowOpacity = false
-    @State private var appeared = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        ZStack {
-            // Static ring at rest values — no width/alpha animation.
-            shape
-                .stroke(MinisThemeShape.thinkingAccent.opacity(0.16), lineWidth: 0.6)
-            // Static sheen band: same diagonal gradient as the HTML
-            // ::after, full width, clipped to the capsule. No sweep.
-            LinearGradient(
-                gradient: Gradient(stops: [
-                    .init(color: .clear, location: 0.15),
-                    .init(color: MinisThemeShape.thinkingAccent.opacity(0.08), location: 0.42),
-                    .init(color: Color.white.opacity(0.42), location: 0.5),
-                    .init(color: MinisThemeShape.thinkingAccent.opacity(0.07), location: 0.58),
-                    .init(color: .clear, location: 0.85),
-                ]),
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-            .clipShape(shape)
-        }
-        .opacity(appeared ? (glowOpacity ? 1.0 : 0.55) : 0)
-        .onAppear {
-            if reduceMotion {
-                // Static at full opacity, no animation at all (HTML:
-                // animation: none + transition: none under
-                // prefers-reduced-motion).
-                appeared = true
-                glowOpacity = true
-            } else {
-                withAnimation(.easeInOut(duration: 0.5)) { appeared = true }
-                // Per leg 1.4s → full 0.55→1→0.55 cycle is 2.8s, matching
-                // the HTML's sheenBreathe.
-                withAnimation(.easeInOut(duration: 1.4).repeatForever(autoreverses: true)) { glowOpacity = true }
-            }
-        }
-        .allowsHitTesting(false)
     }
 }
 

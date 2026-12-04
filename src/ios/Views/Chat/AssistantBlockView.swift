@@ -1754,25 +1754,25 @@ struct ThinkingBlockView: View {
                 Image("ThinkingIcon")
                     .resizable()
                     .frame(width: 14, height: 14)
-                    .foregroundStyle(MinisThemeShape.thinkingAccent)
+                    .foregroundStyle(CSSThemeVariables.textMain(scope: ThemeColorLayer.chat))
                 Text(AppLocalized("Deep Thinking"))
                     .font(MinisThemeShape.fontFamily.font(size: MinisThemeShape.thinkingTitleSize, weight: .semibold))
-                    .foregroundStyle(MinisThemeShape.thinkingAccent)
+                    .foregroundStyle(CSSThemeVariables.textMain(scope: ThemeColorLayer.chat))
                 if isStreaming {
                     ProgressView()
                         .controlSize(.mini)
-                        .tint(MinisThemeShape.thinkingAccent)
+                        .tint(CSSThemeVariables.textDim(scope: ThemeColorLayer.chat))
                 }
                 if block.content.count > 0 || block.thinkingContentBuffer.count > 0 {
                     let charCount = max(block.content.count, block.thinkingContentBuffer.count)
                     Text(charCount > 1000 ? "\(charCount / 1000)K" : "\(charCount)")
                         .font(ChatFont.font(11, weight: .medium, design: .monospaced))
-                        .foregroundStyle(MinisThemeShape.thinkingAccent.opacity(0.6))
+                        .foregroundStyle(CSSThemeVariables.textTertiary(scope: ThemeColorLayer.chat))
                 }
                 Spacer()
                 Image(systemName: isExpanded.wrappedValue ? "chevron.up" : "chevron.down")
                     .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(MinisThemeShape.thinkingAccent.opacity(0.5))
+                    .foregroundStyle(CSSThemeVariables.textTertiary(scope: ThemeColorLayer.chat))
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 10)
@@ -2061,83 +2061,48 @@ struct TypingDots: View {
     }
 }
 
-/// [input-bar-liquid-glass] Soft breathing particles for the input bar's
-/// AI-waiting state, replicating the HTML design (iOS_26_Liquid_Glass):
-/// three gradient beads pulsing in sequence (stagger 0.24s/0.48s,
-/// scale 0.72→1.18, rise 1.5pt, fade 0.34→0.96; middle bead biggest at
-/// 7.5pt) + a thin gradient trail that stretches and fades
-/// (scaleX 0.6→1.15, opacity 0.25→0.72, 1.9s cycle).
+/// 输入栏 AI 空态：一行「思考中…」，一条柔光从左到右扫过去。
 ///
-/// Soft and organic, not neon: low alphas, slow 1.9s cycle, tint from
-/// MinisThemeShape.thinkingAccent (theme accent role), never a hardcoded
-/// rose. This is NOT TypingDots — the footer indicator keeps its plain
-/// text-glyph dots; the input bar shows these particles instead.
-///
-/// Durations below are per leg: with autoreverses the full rest→peak→rest
-/// cycle is 2 × 0.95s = 1.9s, matching the HTML's beadBreathe/trailBreathe
-/// cycle. Do not "fix" 0.95 back to 1.9 — that would stretch the cycle to
-/// 3.8s (each repeat-forever leg lasts `duration`).
-struct BreathBeads: View {
-    @State private var phase = false
-    /// Reduce Motion: no looping animation — the beads show statically at
-    /// full values (HTML: animation: none under prefers-reduced-motion).
-    /// Same @Environment key the rest of the app uses (PressableStyle).
+/// [thinking-shimmer 12-04] 替掉原来的三颗渐变珠 + 尾巴。调研（aicssanimations
+/// 2026-11-01 汇总）里 Claude / ChatGPT / Gemini 的等待态都是一行带微光的文字，
+/// 没有把呼吸珠塞进输入栏的；珠子用的又是 accent 派生色，主题一粉整排发粉。
+/// 这里底色走 CSS 变量 textTertiary、高光走 surface，不碰 accent。
+/// 1.6s 线性扫一次（Vercel AI Elements 的默认节奏），Reduce Motion 静止。
+struct ThinkingShimmerLabel: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// Bead diameters from the HTML (.breath-bead): 6.5 / 7.5 / 5.5.
-    private let beadSizes: [CGFloat] = [6.5, 7.5, 5.5]
+    @State private var sweeping = false
+
+    private var label: some View {
+        Text(AppLocalized("Thinking…"))
+            .font(ChatFont.font(15))
+    }
 
     var body: some View {
-        HStack(spacing: 7) {
-            ForEach(0..<3, id: \.self) { i in
-                Circle()
-                    .fill(
-                        RadialGradient(
-                            gradient: Gradient(colors: [
-                                Color.white.opacity(0.85),
-                                MinisThemeShape.thinkingAccent,
-                            ]),
-                            center: UnitPoint(x: 0.35, y: 0.35),
-                            startRadius: 0,
-                            endRadius: beadSizes[i] / 2
-                        )
+        label
+            .foregroundStyle(CSSThemeVariables.textTertiary(scope: ThemeColorLayer.chat))
+            .overlay {
+                GeometryReader { geo in
+                    LinearGradient(
+                        stops: [
+                            .init(color: .clear, location: 0),
+                            .init(color: CSSThemeVariables.surface(scope: ThemeColorLayer.chat).opacity(0.95), location: 0.5),
+                            .init(color: .clear, location: 1),
+                        ],
+                        startPoint: .leading,
+                        endPoint: .trailing
                     )
-                    .frame(width: beadSizes[i], height: beadSizes[i])
-                    .scaleEffect(phase ? 1.18 : 0.72)
-                    .offset(y: phase ? -1.5 : 0)
-                    .opacity(phase ? 0.96 : 0.34)
-                    .shadow(
-                        color: MinisThemeShape.thinkingAccent.opacity(phase ? 0.58 : 0.18),
-                        radius: 6
-                    )
-                    .animation(
-                        reduceMotion ? nil : .easeInOut(duration: 0.95)
-                            .repeatForever(autoreverses: true)
-                            .delay(Double(i) * 0.24),
-                        value: phase
-                    )
+                    .frame(width: max(24, geo.size.width * 0.7))
+                    .offset(x: sweeping ? geo.size.width : -geo.size.width * 0.7)
+                }
+                .mask(label)
+                .allowsHitTesting(false)
             }
-            // Thin gradient trail after the beads (HTML .breath-trail:
-            // 26×2, accent 0.45 → transparent, scaleX 0.6→1.15,
-            // opacity 0.25→0.72, same 1.9s cycle, stretches from the beads).
-            LinearGradient(
-                gradient: Gradient(colors: [
-                    MinisThemeShape.thinkingAccent.opacity(0.45),
-                    MinisThemeShape.thinkingAccent.opacity(0),
-                ]),
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-            .frame(width: 26, height: 2)
-            .clipShape(Capsule())
-            .scaleEffect(x: phase ? 1.15 : 0.6, anchor: .leading)
-            .opacity(phase ? 0.72 : 0.25)
-            .animation(
-                reduceMotion ? nil : .easeInOut(duration: 0.95).repeatForever(autoreverses: true),
-                value: phase
-            )
-            .padding(.leading, 2)
-        }
-        .onAppear { phase = true }
+            .onAppear {
+                guard !reduceMotion else { return }
+                withAnimation(.linear(duration: 1.6).repeatForever(autoreverses: false)) {
+                    sweeping = true
+                }
+            }
     }
 }
 
