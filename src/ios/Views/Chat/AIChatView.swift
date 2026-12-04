@@ -254,6 +254,11 @@ struct AIChatView: View {
     /// [T-composer-split] 语音/发送键和停止键的点按计数，只给 sensoryFeedback 当触发器用。
     @State private var voiceSendTapCount = 0
     @State private var stopTapCount = 0
+    /// [send-transition 12-04] 发送/入队那一帧：键盘在落、输入框在清、主键要换字形。
+    /// 三件事挤在同一个 transaction 里，圆会跟输入栏走散。这段窗口里主键的字形冻住、
+    /// 输入栏也不许收起，等键盘落定再换态——一次只让一个东西动。
+    @State private var sendTransitionActive = false
+    @State private var sendTransitionTask: Task<Void, Never>?
     @State private var inputBarHeight: CGFloat = 0
     /// [input-bar-fallback-pulse] Opacity for the fallback ring around the
     /// input-bar capsule (animated 3× pulse on model fallback — same color,
@@ -2122,6 +2127,10 @@ struct AIChatView: View {
     /// 任何一条不满足就保持展开——宁可多占一行，也不能把她的字藏起来。
     private func collapseComposerIfResting() {
         guard !composerCollapsed else { return }
+        // [send-transition 12-04] 发送后的键盘回落期间不许收：这一刻收起会换掉整棵
+        // 输入栏（展开两行 → 收起一行），主键是两个不同的 Button，没有共享身份，
+        // 看起来就是圆从栏里掉出去。等键盘落定再说。
+        guard !sendTransitionActive else { return }
         // [voice-tap-collapse 11-23] 生成中不收：收起态主键是语音键，
         // 一收起来暂停键就没地方按了。这是第 5 个反馈的根因之一。
         // 放在这个函数里而不是 composerRows 里 —— 这里不参与类型推导，
@@ -2133,6 +2142,20 @@ struct AIChatView: View {
         guard !voiceInputActive, speechManager.state != .recording else { return }
         guard !showStickerPanel, !inputFocused else { return }
         withAnimation(Self.composerMorph) { composerCollapsed = true }
+    }
+
+    /// [send-transition 12-04] 起一段「发送过渡」：这段时间里主键字形不动、输入栏不收。
+    /// 时长用键盘自己的动画时长（keyboardAnimDuration），不再自造节拍。
+    private func beginSendTransition() {
+        sendTransitionTask?.cancel()
+        sendTransitionActive = true
+        let delay = keyboardAnimDuration + 0.02
+        sendTransitionTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+            guard !Task.isCancelled else { return }
+            // 落定之后才换字形：这时候只有这一件事在动，交叉淡入是干净的。
+            withAnimation(Self.composerMorph) { sendTransitionActive = false }
+        }
     }
 
     private func enterVoiceMode() {
@@ -3241,8 +3264,10 @@ struct AIChatView: View {
         // 没字就是语音键），附件能不能发由 canSend/canEnqueue 另算。
         // [sticker-send 12-03] 贴纸也算内容：纯贴纸时主键是发送箭头。
         let hasContent = hasDraftText || vm.pendingSticker != nil
-        let showPause = generating && !canEnqueue
-        let showSend = (hasContent && !generating) || (generating && canEnqueue)
+        // [send-transition 12-04] 跟展开态同一条：过渡窗口里冻成发送。
+        let holdingSend = sendTransitionActive
+        let showPause = !holdingSend && generating && !canEnqueue
+        let showSend = holdingSend || (hasContent && !generating) || (generating && canEnqueue)
         let showVoice = !showPause && !showSend
 
         return Button {
@@ -3577,16 +3602,19 @@ struct AIChatView: View {
         // [sticker-send 12-03] 挂了贴纸也算「有东西可发」，主键变发送箭头，
         // 不再显示成语音。纯贴纸也能直接发。
         let hasBody = hasText || vm.pendingSticker != nil
-        let showArrow = (hasBody && !generating) || (generating && canEnqueue)
-        let showPause = generating && !canEnqueue
-        let showClose = editing && !hasText && !generating
+        // [send-transition 12-04] 过渡窗口里字体冻在"发送"上：这一帧键盘在落、
+        // 文字刚被清空，正常算法会把键切成语音/暂停，正好跟栏的位移撞在一起。
+        let holdingSend = sendTransitionActive
+        let showArrow = holdingSend || (hasBody && !generating) || (generating && canEnqueue)
+        let showPause = !holdingSend && generating && !canEnqueue
+        let showClose = !holdingSend && editing && !hasText && !generating
         // [one-key 11-24 醒醒] 原来的 showIdle（空输入时那颗 45% 灰箭头，
         // 而且 disabled 点不动）换成语音态：空输入时这颗键就是语音入口，
         // 点一下进语音，有字自动变发送。她要的「一颗键」就是这条。
         //
         // 编辑中且没字时仍然是关闭（showClose），不进语音——那时她正在改
         // 一条已发消息，点进语音会把编辑态丢掉。
-        let showVoice = !editing && !hasBody && !generating
+        let showVoice = !holdingSend && !editing && !hasBody && !generating
 
         // 卡片选的四张图。没选就是 nil,四颗键全走系统符号(默认干净界面)。
         let sendIcon = appearanceStudio.currentThemePack().composerSendImage
@@ -3639,6 +3667,10 @@ struct AIChatView: View {
                 // 是不透明黑底圆,会把它盖住;万一资源丢了,实圆底还能兜住形状。
                 Circle().fill(CSSThemeVariables.textMain(scope: ThemeColorLayer.chat))
                     .opacity(showArrow || showPause || showVoice ? 1 : 0)
+                // [send-transition 12-04] 动画只包字形这一层：圆底不参与。
+                // 之前 .animation 挂在整颗键上，value 一变，连键的位移也归这条
+                // 0.38 弹簧管；键盘 0.25 落、键 0.38 飘，两条曲线不同步就分家。
+                Group {
                 // 发送态:卡片选了就显示金箭头图,没选就显示原来的箭头符号。
                 // [T-key-no-detach] 图片支只在点卡片时才挂/摘(抽屉弹着,键盘
                 // 不在动画),打字/生成时的态切换仍只切透明度,不增删视图。
@@ -3683,17 +3715,14 @@ struct AIChatView: View {
                             style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
                     .frame(width: 17, height: 17)
                     .opacity(showVoice ? 1 : 0)
+                }
+                // [input-bar-liquid-glass] Wave ⇄ send morph timing from the
+                // HTML (0.38s spring): glyphs stay mounted (see
+                // [T-key-no-detach]), only opacity crossfades.
+                .animation(.spring(response: 0.38, dampingFraction: 0.8), value: "\(editing)-\(generating)-\(hasText)-\(canEnqueue)-\(showVoice)-\(holdingSend)")
             }
             .frame(width: 35, height: 35)
             .contentShape(Circle())
-            // [input-bar-liquid-glass] Wave ⇄ send morph timing from the
-            // HTML (0.38s spring): glyphs stay mounted (see
-            // [T-key-no-detach]), only opacity crossfades — the spring makes
-            // the swap read as a morph instead of a blink. One combined key
-            // covers all four states (arrow / pause / close / idle).
-            // [one-key 11-24] 动画触发值加上 showVoice：空输入 → 语音、
-            // 一打字 → 发送，这次交叉淡入也要走 spring，不然是硬切。
-            .animation(.spring(response: 0.38, dampingFraction: 0.8), value: "\(editing)-\(generating)-\(hasText)-\(canEnqueue)-\(showVoice)")
         }
         .buttonStyle(MorphPressStyle())
         .sensoryFeedback(.impact, trigger: voiceSendTapCount)
@@ -5181,6 +5210,9 @@ struct AIChatView: View {
 
 
     private func performEnqueue() {
+        // [send-transition 12-04] 排队也是发：同一帧里键盘要落、字要清，
+        // 主键先冻住，等落定再换暂停/语音。
+        beginSendTransition()
         // 托盘开着就一起收：入队之后键盘要降，抽屉挂在上面只会挡住刚出现的那条。
         if showStickerPanel {
             closeComposerTray(focusKeyboard: false)
@@ -5241,6 +5273,9 @@ struct AIChatView: View {
             closeComposerTray(focusKeyboard: false)
         }
         if !isVoiceOrigin, vm.tryExecuteInputAsSlashCommand() { return }
+
+        // [send-transition 12-04] 从这里开始到键盘落定，主键字形冻住、栏不收。
+        beginSendTransition()
 
         minisLogger.info("🔑DRAFT performSend vm=\(vm.vmInstanceId) vm.sessionId=\(vm.sessionId ?? "nil") draftId=\(draftId ?? "nil") inputText='\(String(vm.inputText.prefix(50)))' isProcessing=\(vm.isProcessing)")
         // Keep SwiftUI focus when a hardware keyboard is connected — dropping
