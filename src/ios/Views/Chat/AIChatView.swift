@@ -259,6 +259,14 @@ struct AIChatView: View {
     /// 输入栏也不许收起，等键盘落定再换态——一次只让一个东西动。
     @State private var sendTransitionActive = false
     @State private var sendTransitionTask: Task<Void, Never>?
+    /// [send-collapse-guard 12-05] 发送之后不许再自动收起，直到她下一次把
+    /// 焦点放回输入框。贴纸那条路文字是空的，收起判断会在发送后放行，
+    /// 一收就换掉整棵栏（两颗不同的 Button），键就跑到栏外面。
+    @State private var collapseBlockedAfterSend = false
+    /// [sticker-row-preclear 12-05] 点发送那一刻先把贴纸条收掉（不带动画），
+    /// 让行高变化发生在任何过渡动画开始之前。以前它是在 vm.send() 里被
+    /// 清掉的，正好落在按键回弹和抽屉收起中间，行高一变键就跟着挪。
+    @State private var hidePendingStickerRow = false
     @State private var inputBarHeight: CGFloat = 0
     /// [input-bar-fallback-pulse] Opacity for the fallback ring around the
     /// input-bar capsule (animated 3× pulse on model fallback — same color,
@@ -976,6 +984,8 @@ struct AIChatView: View {
             // [liquid-collapsed 11-23] 聚焦就展开；失焦后如果什么都没有，
             // 就收回一行（照 HTML：点聊天区空白 -> isCollapsed = true）。
             if focused {
+                // 她主动点回来，发送那一下的免收令解除。
+                collapseBlockedAfterSend = false
                 expandComposer()
             } else {
                 collapseComposerIfResting()
@@ -2131,6 +2141,7 @@ struct AIChatView: View {
         // 输入栏（展开两行 → 收起一行），主键是两个不同的 Button，没有共享身份，
         // 看起来就是圆从栏里掉出去。等键盘落定再说。
         guard !sendTransitionActive else { return }
+        guard !collapseBlockedAfterSend else { return }
         // [voice-tap-collapse 11-23] 生成中不收：收起态主键是语音键，
         // 一收起来暂停键就没地方按了。这是第 5 个反馈的根因之一。
         // 放在这个函数里而不是 composerRows 里 —— 这里不参与类型推导，
@@ -2153,6 +2164,7 @@ struct AIChatView: View {
         sendTransitionTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled else { return }
+            hidePendingStickerRow = false
             // 落定之后才换字形：这时候只有这一件事在动，交叉淡入是干净的。
             withAnimation(Self.composerMorph) { sendTransitionActive = false }
         }
@@ -3316,7 +3328,7 @@ struct AIChatView: View {
             .frame(width: 35, height: 35)
             .contentShape(Circle())
         }
-        .buttonStyle(PrimaryPressStyle())
+        .buttonStyle(InstantPressStyle())
         .accessibilityLabel(Text(showPause ? AppLocalized("停止")
                               : (showSend ? AppLocalized("发送") : AppLocalized("语音输入"))))
     }
@@ -3735,7 +3747,7 @@ struct AIChatView: View {
             .frame(width: 35, height: 35)
             .contentShape(Circle())
         }
-        .buttonStyle(MorphPressStyle())
+        .buttonStyle(InstantPressStyle())
         .sensoryFeedback(.impact, trigger: voiceSendTapCount)
         .sensoryFeedback(.impact, trigger: stopTapCount)
         // [one-key 11-24 醒醒] 原来这里是 `.disabled(!generating && !editing && !hasText)`，
@@ -4062,7 +4074,7 @@ struct AIChatView: View {
 
                     // [sticker-inline 12-03] 贴纸像图片一样先挂在输入栏，
                     // 可以继续打字，发送时一起出去。
-                    if vm.pendingSticker != nil {
+                    if vm.pendingSticker != nil, !hidePendingStickerRow {
                         pendingStickerRow
                     }
 
@@ -5219,8 +5231,15 @@ struct AIChatView: View {
 
 
     private func performEnqueue() {
+        // [sticker-row-preclear 12-05] 跟 performSend 同款：先把贴纸条收掉。
+        if vm.pendingSticker != nil {
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { hidePendingStickerRow = true }
+        }
         // [send-transition 12-04] 排队也是发：同一帧里键盘要落、字要清，
         // 主键先冻住，等落定再换暂停/语音。
+        collapseBlockedAfterSend = true
         beginSendTransition()
         // 托盘开着就一起收：入队之后键盘要降，抽屉挂在上面只会挡住刚出现的那条。
         if showStickerPanel {
@@ -5277,7 +5296,15 @@ struct AIChatView: View {
         // commands in text mode are unaffected (the panel replaces the
         // composer, so there is no mixed state to arbitrate).
         let isVoiceOrigin = voiceInputActive && vm.inputText == voiceVM.transcript
+        // [sticker-row-preclear 12-05] 先把贴纸条收掉，让这一下布局变化
+        // 落在所有过渡动画开始之前。
+        if vm.pendingSticker != nil {
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) { hidePendingStickerRow = true }
+        }
         // [send-transition 12-04] 先冻住主键，再动任何布局。
+        collapseBlockedAfterSend = true
         beginSendTransition()
         // 托盘开着时先收，再走原来的发/入队判定。收的时候不带动画：
         // 发送只允许落定这一下，见 closeComposerTray 的注释。
@@ -5336,6 +5363,17 @@ struct AIChatView: View {
 }
 
 /// 形态键的按压反馈：缩一下就好，不要系统按钮那一层灰底。
+/// [send-press-instant 12-05] 发送键专用的按压反馈：只缩放，不加任何
+/// 隐式动画。`.animation(value:)` 挂在整颗键上时，发送那一帧的布局变化
+/// （贴纸行消失、抽屉收起）会被它一起接管，键的位移走 spring，栏走别的
+/// 曲线，看起来就是圆掉出输入栏。缩放在手指底下，瞬间就够。
+private struct InstantPressStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .scaleEffect(configuration.isPressed ? 0.9 : 1)
+    }
+}
+
 private struct MorphPressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
