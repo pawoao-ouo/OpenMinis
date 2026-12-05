@@ -4020,7 +4020,12 @@ extension CollectionViewMessageListV3 {
                     // forceRelax bypasses the monotonic guard.
                     applySubViewportCompensation(caller: "snapshot-shrink", forceRelax: true)
                 } else if scrollMode == .autoScrolling && maxOff > 0 {
-                    cv.contentOffset.y = maxOff
+                    // [send-bubble-jump 12-06 醒醒] 新气泡进场时这里原来是硬写
+                    // contentOffset：内容一出现就已经在终点，但屏幕上那一帧
+                    // 看着就是「跳一下」。改成和流式出字同一条 0.14 秒滑动，
+                    // 气泡顺势滑上来；差值大于 160 或用户正在拖动时它自己会
+                    // 退回一帧到位（见 glideOffset 的守卫）。
+                    glideOffset(to: maxOff, in: cv)
                     // Deferred pin-to-bottom: UIHostingConfiguration self-sizing may
                     // complete asynchronously after layoutIfNeeded(), updating contentSize
                     // via KVO. But if another applySnapshot starts before that KVO fires,

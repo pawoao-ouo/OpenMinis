@@ -254,9 +254,6 @@ struct AIChatView: View {
     @State private var keyboardAnim: Animation = .easeOut(duration: 0.25)
     /// 同一次的时长数字版:动画用 Animation,延迟要用秒。
     @State private var keyboardAnimDuration: Double = 0.25
-    /// [T-composer-split] 语音/发送键和停止键的点按计数，只给 sensoryFeedback 当触发器用。
-    @State private var voiceSendTapCount = 0
-    @State private var stopTapCount = 0
     /// [send-instant 12-05] 发送/入队那一帧不再冻结主键字形。895 打回：空输入框上
     /// 挂着 0.5 秒黑色箭头，中断时键又慢界面半拍。现在键只认 vm.isProcessing，
     /// 和上游、AICat 同一条：发送那次赋值同帧切态，不等动画。
@@ -3544,12 +3541,10 @@ struct AIChatView: View {
                 if canEnqueue {
                     performEnqueue()
                 } else {
-                    stopTapCount &+= 1
                     vm.cancel()
                 }
                 return
             }
-            voiceSendTapCount &+= 1
             if editing {
                 if hasText { performSaveEdit() } else { vm.cancelEdit() }
             } else if hasBody && canEnqueue {
@@ -3591,8 +3586,6 @@ struct AIChatView: View {
             .contentShape(Circle())
         }
         .buttonStyle(InstantPressStyle())
-        .sensoryFeedback(.impact, trigger: voiceSendTapCount)
-        .sensoryFeedback(.impact, trigger: stopTapCount)
         // [voice-removed 12-05] 空输入整颗键点不动（跟上游的灰箭头一致）。
         .disabled(!generating && !editing && !hasBody)
         .accessibilityLabel(Text(generating
