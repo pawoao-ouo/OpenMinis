@@ -307,11 +307,11 @@ struct TurnDetailSheet: View {
                 .resizable()
                 .renderingMode(.template)
                 .frame(width: 14, height: 14)
-                .foregroundStyle(MinisThemeShape.thinkingAccent)
+                .foregroundStyle(CSSThemeVariables.textMain(scope: ThemeColorLayer.chat))
 
             Text(AppLocalized("Deep Thinking"))
                 .font(MinisThemeShape.fontFamily.font(size: FontSettings.shared.scaledMessage(13.5), weight: .semibold))
-                .foregroundStyle(MinisThemeShape.thinkingAccent)
+                .foregroundStyle(CSSThemeVariables.textMain(scope: ThemeColorLayer.chat))
 
             Spacer()
 
@@ -319,12 +319,12 @@ struct TurnDetailSheet: View {
             if count > 0 {
                 Text(count > 1000 ? "\(count / 1000)K" : "\(count)")
                     .font(ChatFont.font(11.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(MinisThemeShape.thinkingAccent.opacity(0.7))
+                    .foregroundStyle(CSSThemeVariables.textTertiary(scope: ThemeColorLayer.chat))
             }
 
             Image(systemName: "chevron.right")
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(MinisThemeShape.thinkingAccent.opacity(0.5))
+                .foregroundStyle(CSSThemeVariables.textTertiary(scope: ThemeColorLayer.chat))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)
@@ -335,12 +335,12 @@ struct TurnDetailSheet: View {
         HStack(spacing: 8) {
             toolIcon(for: block.kind)
                 .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(MinisThemeShape.thinkingAccent)
+                .foregroundStyle(CSSThemeVariables.textDim(scope: ThemeColorLayer.chat))
                 .frame(width: 18, alignment: .center)
 
             Text(timelineTitle(for: block))
                 .font(MinisThemeShape.fontFamily.font(size: FontSettings.shared.scaledMessage(13.5), weight: .medium))
-                .foregroundStyle(MinisThemeShape.thinkingAccent)
+                .foregroundStyle(CSSThemeVariables.textMain(scope: ThemeColorLayer.chat))
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -348,12 +348,12 @@ struct TurnDetailSheet: View {
             if let dur = block.toolDuration {
                 Text(MinisStepTimestampFormatter.duration(seconds: dur, stillRunning: false))
                     .font(ChatFont.font(11.5, weight: .regular, design: .monospaced))
-                    .foregroundStyle(MinisThemeShape.thinkingAccent.opacity(0.7))
+                    .foregroundStyle(CSSThemeVariables.textTertiary(scope: ThemeColorLayer.chat))
             }
 
             Image(systemName: "chevron.right")
                 .font(.system(size: 11, weight: .regular))
-                .foregroundStyle(MinisThemeShape.thinkingAccent.opacity(0.5))
+                .foregroundStyle(CSSThemeVariables.textTertiary(scope: ThemeColorLayer.chat))
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 10)

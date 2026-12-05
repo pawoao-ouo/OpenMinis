@@ -3061,10 +3061,21 @@ struct AIChatView: View {
         withAnimation(keyboardAnim) { showStickerPanel = true }
     }
 
-    private func closeComposerTray(focusKeyboard: Bool) {
+    private func closeComposerTray(focusKeyboard: Bool, animated: Bool = true) {
         reseedInputBarHeight()
-        withAnimation(keyboardAnim) {
-            showStickerPanel = false
+        if animated {
+            withAnimation(keyboardAnim) {
+                showStickerPanel = false
+            }
+        } else {
+            // [sticker-send-same-as-text 12-05] 发送/排队那一帧不收动画：
+            // 抽屉 .move + 输入栏 attached 内边距 + 字形切换三套曲线同拍，
+            // 键就会离开栏。发送时先把布局一把落定，后面跟正常发消息同路。
+            var t = Transaction()
+            t.disablesAnimations = true
+            withTransaction(t) {
+                showStickerPanel = false
+            }
         }
         guard focusKeyboard else { return }
         // [T-tray-focus-voice] 语音面板开着的时候，文字输入框根本没挂载：
@@ -5213,7 +5224,7 @@ struct AIChatView: View {
         beginSendTransition()
         // 托盘开着就一起收：入队之后键盘要降，抽屉挂在上面只会挡住刚出现的那条。
         if showStickerPanel {
-            closeComposerTray(focusKeyboard: false)
+            closeComposerTray(focusKeyboard: false, animated: false)
         }
         // Dismiss the software keyboard on enqueue. With a hardware keyboard,
         // keep focus so the user can continue typing the next candidate.
@@ -5266,14 +5277,14 @@ struct AIChatView: View {
         // commands in text mode are unaffected (the panel replaces the
         // composer, so there is no mixed state to arbitrate).
         let isVoiceOrigin = voiceInputActive && vm.inputText == voiceVM.transcript
-        // 托盘开着时先收，再走原来的发/入队判定。
+        // [send-transition 12-04] 先冻住主键，再动任何布局。
+        beginSendTransition()
+        // 托盘开着时先收，再走原来的发/入队判定。收的时候不带动画：
+        // 发送只允许落定这一下，见 closeComposerTray 的注释。
         if showStickerPanel {
-            closeComposerTray(focusKeyboard: false)
+            closeComposerTray(focusKeyboard: false, animated: false)
         }
         if !isVoiceOrigin, vm.tryExecuteInputAsSlashCommand() { return }
-
-        // [send-transition 12-04] 从这里开始到键盘落定，主键字形冻住、栏不收。
-        beginSendTransition()
 
         minisLogger.info("🔑DRAFT performSend vm=\(vm.vmInstanceId) vm.sessionId=\(vm.sessionId ?? "nil") draftId=\(draftId ?? "nil") inputText='\(String(vm.inputText.prefix(50)))' isProcessing=\(vm.isProcessing)")
         // Keep SwiftUI focus when a hardware keyboard is connected — dropping
