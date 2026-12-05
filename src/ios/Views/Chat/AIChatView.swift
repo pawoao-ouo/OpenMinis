@@ -254,11 +254,10 @@ struct AIChatView: View {
     /// [T-composer-split] 语音/发送键和停止键的点按计数，只给 sensoryFeedback 当触发器用。
     @State private var voiceSendTapCount = 0
     @State private var stopTapCount = 0
-    /// [send-transition 12-04] 发送/入队那一帧：键盘在落、输入框在清、主键要换字形。
-    /// 三件事挤在同一个 transaction 里，圆会跟输入栏走散。这段窗口里主键的字形冻住、
-    /// 输入栏也不许收起，等键盘落定再换态——一次只让一个东西动。
-    @State private var sendTransitionActive = false
-    @State private var sendTransitionTask: Task<Void, Never>?
+    /// [send-instant 12-05] 发送/入队那一帧不再冻结主键字形。895 打回：空输入框上
+    /// 挂着 0.5 秒黑色箭头，中断时键又慢界面半拍。现在键只认 vm.isProcessing，
+    /// 和上游、AICat 同一条：发送那次赋值同帧切态，不等动画。
+    @State private var sendHousekeepingTask: Task<Void, Never>?
     /// [send-collapse-guard 12-05] 发送之后不许再自动收起，直到她下一次把
     /// 焦点放回输入框。贴纸那条路文字是空的，收起判断会在发送后放行，
     /// 一收就换掉整棵栏（两颗不同的 Button），键就跑到栏外面。
@@ -2137,10 +2136,6 @@ struct AIChatView: View {
     /// 任何一条不满足就保持展开——宁可多占一行，也不能把她的字藏起来。
     private func collapseComposerIfResting() {
         guard !composerCollapsed else { return }
-        // [send-transition 12-04] 发送后的键盘回落期间不许收：这一刻收起会换掉整棵
-        // 输入栏（展开两行 → 收起一行），主键是两个不同的 Button，没有共享身份，
-        // 看起来就是圆从栏里掉出去。等键盘落定再说。
-        guard !sendTransitionActive else { return }
         guard !collapseBlockedAfterSend else { return }
         // [voice-tap-collapse 11-23] 生成中不收：收起态主键是语音键，
         // 一收起来暂停键就没地方按了。这是第 5 个反馈的根因之一。
@@ -2155,18 +2150,16 @@ struct AIChatView: View {
         withAnimation(Self.composerMorph) { composerCollapsed = true }
     }
 
-    /// [send-transition 12-04] 起一段「发送过渡」：这段时间里主键字形不动、输入栏不收。
-    /// 时长用键盘自己的动画时长（keyboardAnimDuration），不再自造节拍。
-    private func beginSendTransition() {
-        sendTransitionTask?.cancel()
-        sendTransitionActive = true
+    /// [send-instant 12-05] 发送后只做收尾：把贴纸预览行的临时隐藏放回来。
+    /// 不再冻结主键、也不再拦着输入栏收起——收起由 collapseBlockedAfterSend
+    /// 管到她下一次把焦点放回输入框。
+    private func finishSendHousekeeping() {
+        sendHousekeepingTask?.cancel()
         let delay = keyboardAnimDuration + 0.02
-        sendTransitionTask = Task { @MainActor in
+        sendHousekeepingTask = Task { @MainActor in
             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled else { return }
             hidePendingStickerRow = false
-            // 落定之后才换字形：这时候只有这一件事在动，交叉淡入是干净的。
-            withAnimation(Self.composerMorph) { sendTransitionActive = false }
         }
     }
 
@@ -3285,10 +3278,9 @@ struct AIChatView: View {
         // 没字就是语音键），附件能不能发由 canSend/canEnqueue 另算。
         // [sticker-send 12-03] 贴纸也算内容：纯贴纸时主键是发送箭头。
         let hasContent = hasDraftText || vm.pendingSticker != nil
-        // [send-transition 12-04] 跟展开态同一条：过渡窗口里冻成发送。
-        let holdingSend = sendTransitionActive
-        let showPause = !holdingSend && generating && !canEnqueue
-        let showSend = holdingSend || (hasContent && !generating) || (generating && canEnqueue)
+        // [send-instant 12-05] 跟展开态同一条：只认 isProcessing，发送同帧切暂停。
+        let showPause = generating && !canEnqueue
+        let showSend = (hasContent && !generating) || (generating && canEnqueue)
         // [voice-removed 12-05] 空输入是一颗灰箭头，不是语音键。
         let showIdle = !showPause && !showSend
 
@@ -3622,12 +3614,9 @@ struct AIChatView: View {
         // [sticker-send 12-03] 挂了贴纸也算「有东西可发」，主键变发送箭头，
         // 不再显示成语音。纯贴纸也能直接发。
         let hasBody = hasText || vm.pendingSticker != nil
-        // [send-transition 12-04] 过渡窗口里字体冻在"发送"上：这一帧键盘在落、
-        // 文字刚被清空，正常算法会把键切成语音/暂停，正好跟栏的位移撞在一起。
-        let holdingSend = sendTransitionActive
-        let showArrow = holdingSend || (hasBody && !generating) || (generating && canEnqueue)
-        let showPause = !holdingSend && generating && !canEnqueue
-        let showClose = !holdingSend && editing && !hasText && !generating
+        let showArrow = (hasBody && !generating) || (generating && canEnqueue)
+        let showPause = generating && !canEnqueue
+        let showClose = editing && !hasText && !generating
         // [one-key 11-24 醒醒] 原来的 showIdle（空输入时那颗 45% 灰箭头，
         // 而且 disabled 点不动）换成语音态：空输入时这颗键就是语音入口，
         // 点一下进语音，有字自动变发送。她要的「一颗键」就是这条。
@@ -3636,7 +3625,7 @@ struct AIChatView: View {
         // 一条已发消息，点进语音会把编辑态丢掉。
         // [voice-removed 12-05] 主键只留发送/暂停，跟上游对齐：空输入是一颗
         // 45% 灰箭头，看得见点不动。语音不再从这颗键进（加号抽屉里还有）。
-        let showIdle = !holdingSend && !editing && !hasBody && !generating
+        let showIdle = !editing && !hasBody && !generating
 
         // 卡片选的四张图。没选就是 nil,四颗键全走系统符号(默认干净界面)。
         let sendIcon = appearanceStudio.currentThemePack().composerSendImage
@@ -3727,10 +3716,10 @@ struct AIChatView: View {
                     .foregroundStyle(ChatColors.secondaryText.opacity(0.45))
                     .opacity(showIdle ? 1 : 0)
                 }
-                // [input-bar-liquid-glass] Wave ⇄ send morph timing from the
-                // HTML (0.38s spring): glyphs stay mounted (see
-                // [T-key-no-detach]), only opacity crossfades.
-                .animation(.spring(response: 0.38, dampingFraction: 0.8), value: "\(editing)-\(generating)-\(hasText)-\(canEnqueue)-\(showIdle)-\(holdingSend)")
+                // [send-instant 12-05] 字形切换只给 0.12 秒的淡出，不再用 0.38 弹簧：
+                // 状态同帧就变，视觉上只做一层薄过渡。原来那条弹簧让暂停键在
+                // 中断后还要再走 0.3 秒才“到”，看着就是慢半拍。
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: "\(editing)-\(generating)-\(hasText)-\(canEnqueue)-\(showIdle)")
             }
             .frame(width: 35, height: 35)
             .contentShape(Circle())
@@ -3971,18 +3960,11 @@ struct AIChatView: View {
             if showsInputBarTypingDots {
                 ThinkingShimmerLabel()
                     .allowsHitTesting(false)
-                    // [input-bar-liquid-glass] Fade in/out like the HTML
-                    // (.ai-breath-visual: opacity 0.34s, transform 0.38s):
-                    // without a transition the beads vanish in one frame
-                    // when the predicate flips false. Scale 0.92 matches
-                    // the HTML's resting transform. Reduce Motion: no
-                    // transition at all (HTML: transition: none).
-                    .transition(reduceMotion ? .identity : .opacity.combined(with: .scale(scale: 0.92)))
+                    // [thinking-shimmer 12-05] 不再做 0.34 秒淡出：占位符是硬切的，
+                    // 淡出那 0.34 秒里它已经回来，两行字叠在一起（醒醒录屏 9.2s）。
+                    // 两个标签同一个槽位，就一起硬切。
             }
         }
-        // Reduce Motion: no mount/unmount animation either (HTML:
-        // transition: none) — the beads appear/disappear instantly.
-        .animation(reduceMotion ? nil : .easeInOut(duration: 0.34), value: showsInputBarTypingDots)
         // [T-composer-upstream 11-10] 内边距照上游:左右 16、上 topPadding、
         // 下 10。单行胶囊时代那套 4/4 是给外层 6pt 让位用的,两行骨架下
         // 那颗外层 padding 已经没了,再留 4 文字会贴着栏边。
@@ -5223,10 +5205,9 @@ struct AIChatView: View {
             t.disablesAnimations = true
             withTransaction(t) { hidePendingStickerRow = true }
         }
-        // [send-transition 12-04] 排队也是发：同一帧里键盘要落、字要清，
-        // 主键先冻住，等落定再换暂停/语音。
+        // [send-instant 12-05] 排队也是发：键只认 isProcessing，不再冻结字形。
         collapseBlockedAfterSend = true
-        beginSendTransition()
+        finishSendHousekeeping()
         // 托盘开着就一起收：入队之后键盘要降，抽屉挂在上面只会挡住刚出现的那条。
         if showStickerPanel {
             closeComposerTray(focusKeyboard: false, animated: false)
@@ -5289,9 +5270,9 @@ struct AIChatView: View {
             t.disablesAnimations = true
             withTransaction(t) { hidePendingStickerRow = true }
         }
-        // [send-transition 12-04] 先冻住主键，再动任何布局。
+        // [send-instant 12-05] 先记下发送后不许自动收起，再动布局。
         collapseBlockedAfterSend = true
-        beginSendTransition()
+        finishSendHousekeeping()
         // 托盘开着时先收，再走原来的发/入队判定。收的时候不带动画：
         // 发送只允许落定这一下，见 closeComposerTray 的注释。
         if showStickerPanel {
