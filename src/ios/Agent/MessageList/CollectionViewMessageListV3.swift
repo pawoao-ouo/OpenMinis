@@ -6538,10 +6538,12 @@ struct RetryMarkerButton: View {
         Button(action: action) {
             Image(systemName: "arrow.triangle.2.circlepath")
                 .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(Color.black.opacity(0.75))
+                // [css-vars 12-06 醒醒] 不用上游那块亮黄：跟整页主题走。
+                // accent 当记号色，同色 15% 铺底，深浅主题都读得清。
+                .foregroundStyle(ChatColors.sendButton)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 2)
-                .background(Color.yellow)
+                .background(ChatColors.sendButton.opacity(0.15))
                 .clipShape(Capsule())
         }
         .buttonStyle(.plain)

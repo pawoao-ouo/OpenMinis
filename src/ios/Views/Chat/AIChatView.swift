@@ -236,7 +236,10 @@ struct AIChatView: View {
     /// 所以外观和渲染都必须读这一个，不许再直接读 composerCollapsed。
     /// 它是 Bool，不进泛型类型名，不碰 599 那条符号长度红线。
     private var isComposerCollapsed: Bool {
-        composerCollapsed && !voiceInputActive
+        // [fixed-key 12-06 醒醒] 不再有「收起态」。上游的输入栏始终是两行骨架，
+        // 发送/暂停键钉在底行右端，只有图标换、位置不动。我们原来一收一展会
+        // 换整行、换另一颗键，看着就是键在跳。收起码先留着不用。
+        false
     }
     @State private var inputFocused: Bool = false
     @State private var inputHasSelection: Bool = false
@@ -2135,19 +2138,9 @@ struct AIChatView: View {
     /// 没字、没附件、没在编辑、没开语音、没在录音、托盘也关着。
     /// 任何一条不满足就保持展开——宁可多占一行，也不能把她的字藏起来。
     private func collapseComposerIfResting() {
-        guard !composerCollapsed else { return }
-        guard !collapseBlockedAfterSend else { return }
-        // [voice-tap-collapse 11-23] 生成中不收：收起态主键是语音键，
-        // 一收起来暂停键就没地方按了。这是第 5 个反馈的根因之一。
-        // 放在这个函数里而不是 composerRows 里 —— 这里不参与类型推导，
-        // 加条件不会让 AIChatView 的泛型类型名变长（599 闪退那条红线）。
-        guard !vm.isProcessing else { return }
-        guard !hasComposerText else { return }
-        guard vm.attachments.isEmpty, vm.loadingVideoCount == 0 else { return }
-        guard vm.editingMessageIndex == nil else { return }
-        guard !voiceInputActive, speechManager.state != .recording else { return }
-        guard !showStickerPanel, !inputFocused else { return }
-        withAnimation(Self.composerMorph) { composerCollapsed = true }
+        // [fixed-key 12-06 醒醒] 不再收成单行：键要固定在上游那条底排里，
+        // 一收一展就是两次跳。留着空实现，调用方不用改。
+
     }
 
     /// [send-instant 12-05] 发送后只做收尾：把贴纸预览行的临时隐藏放回来。
@@ -3199,11 +3192,7 @@ struct AIChatView: View {
         // collapseComposerIfResting 的 guard 从源头拦住，不在这里兜底。
         // 两条路都拦会让 composerCollapsed 停在 true 而实际渲染两行，
         // 收起态的圆角/内边距就全错位了 —— 状态和显示必须一致。
-        if isComposerCollapsed,
-           vm.attachments.isEmpty, vm.loadingVideoCount == 0,
-           vm.editingMessageIndex == nil {
-            return AnyView(collapsedComposerRow)
-        }
+        // [fixed-key 12-06] 永远走上游那套两行骨架：输入框独占上排，键在下排。
         let rows = VStack(spacing: 5) {
             inputFieldOrWaveform
             // [voice-inline 11-23] 语音态整条换掉下排键行，上排不动。
@@ -3227,104 +3216,8 @@ struct AIChatView: View {
     ///   - 主键空输入时是语音波形，点了进语音面板
     ///
     /// 占位文案用她的人设名，不用 HTML 那句「或长按说话」——她定的。
-    private var collapsedComposerRow: some View {
-        HStack(spacing: 7) {
-            plusKey
-            Button {
-                // 点占位区 = 展开并聚焦，跟点整条胶囊一样。
-                expandComposer()
-                inputFocused = true
-            } label: {
-                HStack {
-                    Text(collapsedPlaceholderText)
-                        .font(ChatFont.font(15))
-                        .foregroundStyle(ChatColors.tertiaryText)
-                        .lineLimit(1)
-                    Spacer(minLength: 0)
-                }
-                .frame(height: 36)
-                .padding(.horizontal, 4)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            stickerKey
-            collapsedPrimaryKey
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 7)
-    }
-
-    /// 收起态的占位文案。用她的人设名，跟展开态的占位保持一致。
-    private var collapsedPlaceholderText: String {
-        let name = soulName.trimmingCharacters(in: .whitespacesAndNewlines)
-        return name.isEmpty ? AppLocalized("发消息…") : AppLocalized("发消息给 \(name)…")
-    }
-
-    /// 收起态主键。照 HTML `#btnVoiceCollapsed` 起步，但**必须跟展开态同一套
-    /// 状态机**，否则两条路各说各话。
-    ///
-    /// [voice-removed 12-05] 跟展开态一样，只留发送/暂停，空输入是灰箭头。
-    /// 语音入口全在加号抽屉里，不再占这颗键。
-    ///
-    /// 现在四态跟 `sendPauseKey` 严格对齐（同一组变量名，改动一处两边同步）：
-    ///   生成中 + 没内容 → 暂停（stop）
-    ///   生成中 + 有内容 → 发送（enqueue，插队）
-    ///   空             → 语音（enterVoiceMode，HTML 原始职责）
-    ///   有内容         → 发送
-    ///
-    /// 图标：暂停/发送用系统符号（跟展开态同源），语音才用 HTML 的五根柱子波形。
-    private var collapsedPrimaryKey: some View {
-        let generating = vm.isProcessing
-        // 口径跟展开态 sendPauseKey 严格一致：**只看文字**（hasDraftText）。
-        // 这里起初写的是 hasDraftContent（文字+附件），后来发现两边打架：
-        // 只挂一张图不打字时，展开态显示"语音"、收起态显示"发送"，
-        // 同一颗键两个答案。以展开态为准（[T-composer-edit-clear] 她定的：
-        // 没字就是语音键），附件能不能发由 canSend/canEnqueue 另算。
-        // [sticker-send 12-03] 贴纸也算内容：纯贴纸时主键是发送箭头。
-        let hasContent = hasDraftText || vm.pendingSticker != nil
-        // [send-instant 12-05] 跟展开态同一条：只认 isProcessing，发送同帧切暂停。
-        let showPause = generating && !canEnqueue
-        let showSend = (hasContent && !generating) || (generating && canEnqueue)
-        // [voice-removed 12-05] 空输入是一颗灰箭头，不是语音键。
-        let showIdle = !showPause && !showSend
-
-        return Button {
-            if generating {
-                // 跟 sendPauseKey 同一套：加载中先提示，不杀轮；有内容插队，
-                // 没内容才是停。
-                if vm.hasLoadingAttachments { notifyNoUsableModel(); return }
-                if canEnqueue { performEnqueue() } else { vm.cancel() }
-                return
-            }
-            if hasContent {
-                if canSend { performSend() } else { notifyNoUsableModel() }
-            }
-        } label: {
-            ZStack {
-                Circle().fill(ChatColors.primaryText)
-                    .opacity(showSend || showPause ? 1 : 0)
-                // 发送 / 暂停：跟展开态同一个系统符号，跨态不自相矛盾。
-                Image(systemName: "arrow.up")
-                    .font(ChatFont.font(17, weight: .semibold))
-                    .foregroundStyle(ChatColors.onPrimaryText)
-                    .opacity(showSend ? 1 : 0)
-                Image(systemName: "pause.fill")
-                    .font(ChatFont.font(15, weight: .semibold))
-                    .foregroundStyle(ChatColors.onPrimaryText)
-                    .opacity(showPause ? 1 : 0)
-                // [voice-removed 12-05] 空输入：灰箭头，点不动。
-                Image(systemName: "arrow.up")
-                    .font(ChatFont.font(17, weight: .semibold))
-                    .foregroundStyle(ChatColors.secondaryText.opacity(0.45))
-                    .opacity(showIdle ? 1 : 0)
-            }
-            .frame(width: 35, height: 35)
-            .contentShape(Circle())
-        }
-        .buttonStyle(InstantPressStyle())
-        .disabled(!generating && !hasContent)
-        .accessibilityLabel(Text(showPause ? AppLocalized("停止") : AppLocalized("发送")))
-    }
+    // [fixed-key 12-06 醒醒] 收起态整行连同它那颗副键一起删了：输入栏永远两行，
+    // 主键只有一颗，钉在底排右端。上游没有第二个位置。
 
     /// 输入框里有没有非空白文字。收起/展开、主键图标都看它。
     private var hasComposerText: Bool {
@@ -3536,9 +3429,7 @@ struct AIChatView: View {
                 // 原来用 composerRoundKey(active:) 会在托盘打开时把图标染成
                 // accent，"表情键为什么会变色"那个问题就是它。
                 //
-                // 两处尺寸照 HTML：收起态 22、展开态 23。
-                // 这个 stickerKey 同时给两种态用（见 collapsedComposerRow 与
-                // inputBottomRow），用 composerCollapsed 决定用哪个号。
+                // [fixed-key 12-06] 只剩展开态了，固定 23。
                 CatStickerKey(action: toggleStickerTray,
                               glyphSize: isComposerCollapsed ? 22 : 23)
             }
@@ -3669,63 +3560,34 @@ struct AIChatView: View {
                 notifyNoUsableModel()
             }
         } label: {
-            ZStack {
-                // 只有发送/暂停/语音态才有实圆底;编辑态没有。
-                // [one-key 11-24] 语音态也铺实心圆底（跟收起态一致），
-                // 所以这里并进同一个条件，不再单独叠一层 Circle —— 两层底
-                // 虽然肉眼看不出来，但 ZStack 顺序一变就会盖住箭头。
-                // 实圆底仍挂着(不增删视图,见 [T-key-no-detach]):金色图本身
-                // 是不透明黑底圆,会把它盖住;万一资源丢了,实圆底还能兜住形状。
-                Circle().fill(CSSThemeVariables.textMain(scope: ThemeColorLayer.chat))
-                    .opacity(showArrow || showPause ? 1 : 0)
-                // [send-transition 12-04] 动画只包字形这一层：圆底不参与。
-                // 之前 .animation 挂在整颗键上，value 一变，连键的位移也归这条
-                // 0.38 弹簧管；键盘 0.25 落、键 0.38 飘，两条曲线不同步就分家。
-                Group {
-                // 发送态:卡片选了就显示金箭头图,没选就显示原来的箭头符号。
-                // [T-key-no-detach] 图片支只在点卡片时才挂/摘(抽屉弹着,键盘
-                // 不在动画),打字/生成时的态切换仍只切透明度,不增删视图。
-                if let sendIcon {
-                    Image(sendIcon)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 35, height: 35)
-                        .clipShape(Circle())
-                        .opacity(showArrow ? 1 : 0)
-                }
-                Image(systemName: "arrow.up")
-                    .font(ChatFont.font(17, weight: .semibold))
-                    .foregroundStyle(ChatColors.onPrimaryText)
-                    .opacity(showArrow && sendIcon == nil ? 1 : 0)
-                // 暂停态:同上,金双竖线图 / 原来的暂停符号。
-                if let pauseIcon {
+            // [upstream-key 12-06 醒醒] 跟上游同一套：一颗图标就是整颗键，
+            // 不铺自定义圆底、不叠多层交叉淡化。发送/排队是 arrow.up.circle.fill，
+            // 暂停是红色的 stop.circle.fill，空输入是灰箭头；尺寸钉死 34，
+            // 换态只换这一张图，位置和大小都不动。
+            Group {
+                if showPause, let pauseIcon {
                     Image(pauseIcon)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(width: 35, height: 35)
-                        .clipShape(Circle())
-                        .opacity(showPause ? 1 : 0)
+                        .resizable().scaledToFill()
+                        .frame(width: 34, height: 34).clipShape(Circle())
+                } else if showArrow, let sendIcon {
+                    Image(sendIcon)
+                        .resizable().scaledToFill()
+                        .frame(width: 34, height: 34).clipShape(Circle())
+                } else if showPause {
+                    Image(systemName: "stop.circle.fill")
+                        .font(.system(size: 34))
+                        .foregroundStyle(ChatColors.destructive)
+                } else if showClose {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 34))
+                        .foregroundStyle(ChatColors.secondaryText)
+                } else {
+                    Image(systemName: "arrow.up.circle.fill")
+                        .font(.system(size: 34))
+                        .foregroundStyle(showIdle ? ChatColors.sendButtonDisabled : ChatColors.sendButton)
                 }
-                Image(systemName: "pause.fill")
-                    .font(ChatFont.font(15, weight: .semibold))
-                    .foregroundStyle(ChatColors.onPrimaryText)
-                    .opacity(showPause && pauseIcon == nil ? 1 : 0)
-                Image(systemName: "xmark")
-                    .font(ChatFont.font(15, weight: .semibold))
-                    .foregroundStyle(CSSThemeVariables.textMain(scope: ThemeColorLayer.chat))
-                    .opacity(showClose ? 1 : 0)
-                // [voice-removed 12-05] 空输入：45% 灰箭头，跟上游一样。
-                Image(systemName: "arrow.up")
-                    .font(ChatFont.font(17, weight: .semibold))
-                    .foregroundStyle(ChatColors.secondaryText.opacity(0.45))
-                    .opacity(showIdle ? 1 : 0)
-                }
-                // [send-instant 12-05] 字形切换只给 0.12 秒的淡出，不再用 0.38 弹簧：
-                // 状态同帧就变，视觉上只做一层薄过渡。原来那条弹簧让暂停键在
-                // 中断后还要再走 0.3 秒才“到”，看着就是慢半拍。
-                .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: "\(editing)-\(generating)-\(hasText)-\(canEnqueue)-\(showIdle)")
             }
-            .frame(width: 35, height: 35)
+            .frame(width: 34, height: 34)
             .contentShape(Circle())
         }
         .buttonStyle(InstantPressStyle())
