@@ -4392,6 +4392,20 @@ actor ChatStore {
         return sqlite3_changes(db) > 0
     }
 
+    /// [T-ios-stale-error-banner] 把一个会话里所有落盘的 error_info 一次清掉。
+    /// 单行清法只够应付「最后一条」，更早的 carrier 行会带着旧错误留在库里，
+    /// 下次加载又把红条变回来。这里只动 assistant 行，和 updateMessageErrorInfo 同口径。
+    @discardableResult
+    func clearAllErrorInfo(sessionId: String) -> Bool {
+        let sql = "UPDATE messages SET error_info = NULL WHERE session_id = ? AND role = 'assistant' AND error_info IS NOT NULL"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+        sqlite3_bind_text(stmt, 1, (sessionId as NSString).utf8String, -1, nil)
+        guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
+        return true
+    }
+
     /// Look up the parent sessionId for a message id, or nil if not found.
     /// Read-only — used by debug RPCs that re-mark individual messages dirty.
     func messageSessionId(id: String) -> String? {

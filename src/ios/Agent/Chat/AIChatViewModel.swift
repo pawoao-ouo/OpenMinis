@@ -6124,9 +6124,12 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         guard clearedCount > 0 || removedCarriers > 0 else { return }
         logger.info("[StaleError] \(reason): cleared \(clearedCount) row error(s), removed \(removedCarriers) empty carrier row(s)")
         // 落盘那份也要清，不然下次加载会把刚扫掉的红条又变回来。
-        // ChatMessage 没有 DB id（只有 AgentMessage 有），走和写入同一条
-        // agentHistory 记账路径；传 nil 就是 persistErrorInfo 平时清的目标行。
-        Task { await self.persistErrorInfo(nil) }
+        // [T-ios-stale-error-banner] 一次清整个会话，不是只清最后一条：更早的
+        // carrier 行也要清，否则重载后它们带着旧 error_info 复活。
+        // 还没 sessionId 的草稿只存在内存里，没有库可清。
+        if let sid = sessionId {
+            Task { await ChatStore.shared.clearAllErrorInfo(sessionId: sid) }
+        }
     }
 
     /// [T-double-stop-empty-bubble] 被取代的那一轮不要动新一轮的行。
@@ -6494,6 +6497,16 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         defer { activeChatProvider = nil }
 
         let loopSetupStart = CFAbsoluteTimeGetCurrent()
+
+        // [T-retry-log-sheet] 新的一轮开一份空记录；resume 接着上一轮那份。
+        // 运行结束（完成、失败、被停）就丢，黄标跟着一起消失。
+        let retryKey = retryLogKey
+        if existingMsgIdx == nil { RetryLogStore.shared.beginRun(key: retryKey) }
+        defer {
+            RetryLogStore.shared.endRun(key: retryKey)
+            // 草稿跑着跑着拿到 sessionId 时会记到新键下，那份也要一起丢。
+            if retryLogKey != retryKey { RetryLogStore.shared.endRun(key: retryLogKey) }
+        }
 
         // [T-ios-stale-error-banner] 每一轮都在这里汇合：send、retry、resume、
         // 排队消息、报错后自动换模型重进。这里扫掉被本轮取代的旧错误，才盖得住
@@ -7152,6 +7165,17 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                         let noticeText = trailLines.joined(separator: "\n") + "\n" + AppLocalized("Switched to \(newEntry.model.displayName) (\(instanceLabel))")
                         let infoBlock = AssistantBlock(kind: .info, content: noticeText)
                         messages[msgIdx].blocks.insert(infoBlock, at: 0)
+                        // [T-retry-log-sheet] 换模型已经开流成功；前面挂着的那些
+                        // 等这条新回复跑完再一起结。
+                        if let first = fallbackReasons.first {
+                            RetryLogStore.shared.record(RetryLogEvent(
+                                kind: .modelSwitch,
+                                reason: fallbackReasons.map(\.reason).joined(separator: "; "),
+                                model: "\(first.model) (\(first.instance))",
+                                switchedTo: "\(newEntry.model.displayName) (\(instanceLabel))",
+                                outcome: .succeeded
+                            ), key: retryLogKey)
+                        }
                         fallbackReasons.removeAll()
                     } else {
                         logger.error("🔀AGENT_LOOP applyFallbackSwitch: assistant message id=\(runMsgId) no longer in messages (count=\(self.messages.count)) — skipping fallback notice")
@@ -7230,6 +7254,11 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                         throw LLMError.transientError(message: "Server returned an empty response (overloaded or upstream error)")
                     }
                     didInjectEmptyToolReminderThisRun = true
+                    RetryLogStore.shared.record(RetryLogEvent(
+                        kind: .emptyResponse,
+                        reason: AppLocalized("Empty response"),
+                        model: retryLogModelLabel(entryId: activeEntryId)
+                    ), key: retryLogKey)
                     logger.error("🔁STREAM empty after \(tailIsToolResult ? "tool result" : "agent callback") — injecting <system-reminder> and retrying one round")
                     // [T-msgidx-oob] Re-resync before subscripting: the stream
                     // we just consumed is a suspension point, so `messages` may
@@ -7249,15 +7278,38 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                         logger.warning("🔁STREAM empty-reminder: msgIdx resynced → \(resynced) (count=\(messages.count))")
                         msgIdx = resynced
                     }
-                    let reminderStream = try await streamWithAutoRetry(
-                        provider: provider,
-                        messages: applyPersonaContextLimit(applyRequestImageBudget(tailIsToolResult ? historyWithEmptyToolResultReminder() : historyWithEmptyCallbackReminder())),
-                        systemPrompt: userSystemPrompt,
-                        tools: tools,
-                        maxTokens: dynamicMaxTokens(provider: provider, model: activeModel, lastContextTokens: turnUsage.latestContextTokens),
-                        chatMessage: messages[msgIdx],
-                        onStreamProvider: stashStreamProvider
-                    )
+                    let reminderMessages = applyPersonaContextLimit(applyRequestImageBudget(
+                        tailIsToolResult ? historyWithEmptyToolResultReminder() : historyWithEmptyCallbackReminder()))
+                    // [T-provider-live-check] 这次请求是之前那条 stream 的续命；如果
+                    // 供应商在这段时间里被删/停用，提醒发回同一家只会再死一次。
+                    // 走组回退，换到下一家还能用的模型。
+                    let reminderStream: AsyncThrowingStream<AgentStreamEvent, Error>
+                    if providerProblem(forEntryId: activeEntryId) != nil {
+                        logger.error("🔁STREAM empty-reminder: provider unavailable — routing through group fallback")
+                        reminderStream = try await streamWithGroupFallback(
+                            provider: provider,
+                            messages: reminderMessages,
+                            baseSystemPrompt: baseSystemPrompt,
+                            systemPrompt: userSystemPrompt,
+                            tools: tools,
+                            model: activeModel,
+                            lastContextTokens: turnUsage.latestContextTokens,
+                            chatMessage: messages[msgIdx],
+                            activeGroupId: &activeGroupId,
+                            activeEntryId: &activeEntryId,
+                            onStreamProvider: stashStreamProvider
+                        )
+                    } else {
+                        reminderStream = try await streamWithAutoRetry(
+                            provider: provider,
+                            messages: reminderMessages,
+                            systemPrompt: userSystemPrompt,
+                            tools: tools,
+                            maxTokens: dynamicMaxTokens(provider: provider, model: activeModel, lastContextTokens: turnUsage.latestContextTokens),
+                            chatMessage: messages[msgIdx],
+                            onStreamProvider: stashStreamProvider
+                        )
+                    }
                     let reminderResult = try await processStreamEvents(
                         stream: reminderStream,
                         msgIdx: msgIdx,
@@ -7305,7 +7357,15 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     guard msgIdx < messages.count else { return }
                     Self.clearUncommittedStreamTail(messages[msgIdx], committedBlockCount: committedBlockCount)
                     messages[msgIdx].streamInterruptCount += 1
+                    // [T-retry-log-sheet] 又在等模型了：把等待行（和行里的黄标）带回来，
+                    // 和重跑时同一处理。
+                    messages[msgIdx].isAwaitingModelResponse = true
                 }
+                RetryLogStore.shared.record(RetryLogEvent(
+                    kind: .streamInterrupted,
+                    reason: Self.retryLogReason(streamError),
+                    model: retryLogModelLabel(entryId: activeEntryId)
+                ), key: retryLogKey)
                 // If group uses "always" fallback strategy, skip auto-retry and go straight
                 // to group fallback for mid-stream errors too.
                 let midStreamFbStrategy = activeGroupId
@@ -7392,7 +7452,13 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                             // blocks, clear only the failed in-flight tail.
                             Self.clearUncommittedStreamTail(messages[msgIdx], committedBlockCount: committedBlockCount)
                             messages[msgIdx].streamInterruptCount += 1
+                            messages[msgIdx].isAwaitingModelResponse = true
                         }
+                        RetryLogStore.shared.record(RetryLogEvent(
+                            kind: .streamInterrupted,
+                            reason: Self.retryLogReason(retryError),
+                            model: retryLogModelLabel(entryId: activeEntryId)
+                        ), key: retryLogKey)
                         // Re-resync after MainActor.run before the messages[msgIdx]
                         // read below — see outer catch for rationale.
                         guard let resynced2 = messages.firstIndex(where: { $0.id == runMsgId }) else {
@@ -7425,6 +7491,9 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             }
 
             let streamEnd = Date()
+            // [T-retry-log-sheet] 有回复了：这次运行里还挂着的重试（断流重发、
+            // 空回复补问）都算救回来了。
+            RetryLogStore.shared.resolvePending(key: retryLogKey, outcome: .succeeded)
             let assistantText = streamResult.assistantText
             let toolEntries = streamResult.toolEntries
             let stopReason = streamResult.stopReason

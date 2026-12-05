@@ -85,6 +85,13 @@ extension AIChatViewModel {
                     // [API-10] Same plain-language triage as the final error.
                     chatMessage?.error = Self.friendlyErrorMessage(desc)
                 }
+                // [T-retry-log-sheet] 每等一次记一条，梯子长度用这次实际用的。
+                RetryLogStore.shared.record(RetryLogEvent(
+                    kind: .autoRetry,
+                    attempt: attempt, maxAttempts: ladder.count, delaySeconds: delay,
+                    reason: lastError.map(Self.retryLogReason) ?? "",
+                    model: retryLogModelLabel(entryId: resolveCurrentEntry()?.id)
+                ), key: retryLogKey)
                 for remaining in stride(from: delay, through: 1, by: -1) {
                     self.autoRetryCountdown = remaining
                     try await Task.sleep(nanoseconds: 1_000_000_000)
@@ -117,6 +124,18 @@ extension AIChatViewModel {
                 // model may have changed during the countdown rebuild above,
                 // and `currentProvider` is then a different object from the
                 // one the caller stashed.
+                // [T-provider-live-check] 这条梯子只在一家身上重发，没地方可去；
+                // 供应商已经被删/停用就直接给原因，外面有组的话会接着换下一家。
+                if let hit = providerProblem(forEntryId: resolveCurrentEntry()?.id) {
+                    let msg: String
+                    switch hit.problem {
+                    case .removed:
+                        msg = AppLocalized("The provider \(hit.label) was removed, so this model can no longer be used. Choose another model to continue.")
+                    case .disabled:
+                        msg = AppLocalized("The provider \(hit.label) is disabled, so this model cannot be used. Enable it in Settings or choose another model to continue.")
+                    }
+                    throw LLMError.providerError(message: msg)
+                }
                 onStreamProvider?(currentProvider)
                 let stream = try await currentProvider.streamAgentMessage(
                     messages: messages,
@@ -125,6 +144,9 @@ extension AIChatViewModel {
                     maxTokens: maxTokens,
                     thinkingLevel: thinkLvl
                 )
+                if attempt > 0 {
+                    RetryLogStore.shared.resolvePending(key: retryLogKey, outcome: .succeeded, kind: .autoRetry)
+                }
                 self.autoRetryAttempt = 0
                 self.autoRetryBudget = 0
                 return stream
@@ -136,11 +158,15 @@ extension AIChatViewModel {
             } catch {
                 self.autoRetryAttempt = 0
                 self.autoRetryBudget = 0
+                if attempt > 0 {
+                    RetryLogStore.shared.resolvePending(key: retryLogKey, outcome: .failed, kind: .autoRetry)
+                }
                 throw error
             }
         }
         self.autoRetryAttempt = 0
         self.autoRetryBudget = 0
+        RetryLogStore.shared.resolvePending(key: retryLogKey, outcome: .failed, kind: .autoRetry)
         throw lastError!
     }
 
@@ -765,4 +791,131 @@ extension AIChatViewModel {
         }
     }
 
+}
+
+// MARK: - Retry log (one run) [T-retry-log-sheet]
+
+/// 一次运行里跟重试有关的一条事件。黄标挂在「×× 正在思考…」前面，点开是明细。
+/// 只在内存里：运行还在时显示，运行结束就丢；不落盘、不挂到消息上。
+/// 消息原来的 streamInterruptCount 计数不变，只是不再用它画「↻ N」。
+struct RetryLogEvent: Identifiable, Equatable {
+    enum Kind: Equatable {
+        /// 请求没开起来，倒数后重发。
+        case autoRetry
+        /// 回复中途断了，整轮重发。
+        case streamInterrupted
+        /// 组里换了一个模型。
+        case modelSwitch
+        /// 工具结果之后空回复，补一次提醒重问。
+        case emptyResponse
+    }
+    enum Outcome: Equatable {
+        case pending, succeeded, failed
+        /// 运行先结束了（被停/别处失败），这条没等到结果。
+        case unfinished
+    }
+
+    let id = UUID()
+    let time = Date()
+    let kind: Kind
+    var attempt: Int? = nil
+    var maxAttempts: Int? = nil
+    var delaySeconds: Int? = nil
+    var reason: String
+    var model: String
+    var switchedTo: String? = nil
+    var outcome: Outcome = .pending
+}
+
+/// 每个会话当前这次运行的重试记录，键是 `AIChatViewModel.retryLogKey`。
+/// 新一轮开始时清键，运行结束丢键（只留一行日志）。
+@MainActor
+final class RetryLogStore: ObservableObject {
+    static let shared = RetryLogStore()
+    @Published private(set) var events: [String: [RetryLogEvent]] = [:]
+
+    func events(for key: String) -> [RetryLogEvent] { events[key] ?? [] }
+
+    /// 正在重试：开始了、还没成功、没失败到底、也没被停。黄标只看这个。
+    func isRetrying(key: String) -> Bool {
+        events[key]?.contains { $0.outcome == .pending } ?? false
+    }
+
+    func beginRun(key: String) {
+        if events[key] != nil { events[key] = nil }
+    }
+
+    func record(_ event: RetryLogEvent, key: String) {
+        events[key, default: []].append(event)
+        logger.info("[RetryLog] key=\(key.prefix(8)) +\(String(describing: event.kind)) attempt=\(event.attempt.map(String.init) ?? "-")/\(event.maxAttempts.map(String.init) ?? "-") model=\(event.model) total=\(self.events[key]?.count ?? 0)")
+    }
+
+    /// 结掉还挂着的事件——全部，或只结某一类。自动重试梯子只结自己那种，
+    /// 之前那次断流可能还要靠后面的换模型救回来。
+    func resolvePending(key: String, outcome: RetryLogEvent.Outcome, kind: RetryLogEvent.Kind? = nil) {
+        func matches(_ e: RetryLogEvent) -> Bool { e.outcome == .pending && (kind == nil || e.kind == kind) }
+        guard var list = events[key], list.contains(where: matches) else { return }
+        for i in list.indices where matches(list[i]) { list[i].outcome = outcome }
+        events[key] = list
+    }
+
+    /// 运行结束（完成、失败、被停）：结掉并丢掉这次记录。
+    func endRun(key: String) {
+        guard let list = events[key] else { return }
+        let pending = list.filter { $0.outcome == .pending }.count
+        let summary = list.map { "\($0.kind)/\($0.outcome == .pending ? "unfinished" : String(describing: $0.outcome))" }
+            .joined(separator: ",")
+        logger.info("[RetryLog] key=\(key.prefix(8)) run ended: \(list.count) event(s), \(pending) unfinished [\(summary)]")
+        events[key] = nil
+    }
+}
+
+extension AIChatViewModel {
+    /// 这次运行的重试记录挂哪个会话；草稿还没 session 就用这个 VM 自己当键。
+    var retryLogKey: String { sessionId ?? "vm-\(vmInstanceId)" }
+
+    /// "模型 (实例)"，和换模型 trail 行同一种写法。
+    func retryLogModelLabel(entryId: String?) -> String {
+        guard let eid = entryId, let entry = ProviderConfigStore.shared.entry(for: eid) else {
+            return AppLocalized("Unknown model")
+        }
+        let inst = ProviderConfigStore.shared.instance(for: entry.providerInstanceId)?.label ?? entry.model.provider
+        return "\(entry.model.displayName) (\(inst))"
+    }
+
+    nonisolated static func retryLogReason(_ error: Error) -> String {
+        (error as? LocalizedError)?.errorDescription ?? String(describing: error)
+    }
+
+    /// [T-provider-live-check] 这条 entry 背后的供应商现在还能不能用。
+    /// 拿不到 entry 时按「已被删掉」算；一切正常返回 nil，不拦请求。
+    /// 每次只查两次 store（内存里的数组扫一遍），不发网络。
+    func providerProblem(forEntryId entryId: String?) -> (problem: ProviderAvailabilityRules.Problem, label: String)? {
+        guard let entryId else { return nil }
+        let store = ProviderConfigStore.shared
+        guard let entry = store.entry(for: entryId) else {
+            return (.removed, AppLocalized("This model's provider"))
+        }
+        let inst = store.instance(for: entry.providerInstanceId)
+        guard let p = ProviderAvailabilityRules.problem(
+            instanceExists: inst != nil,
+            instanceEnabled: inst?.isEnabled ?? false
+        ) else { return nil }
+        return (p, inst?.label ?? entry.model.provider)
+    }
+}
+
+/// [T-provider-live-check] 供应商在请求发出前就已经被删掉或停用时的判定。
+/// 只认这两种；模型条目被隐藏只是列表显示，不影响使用。
+enum ProviderAvailabilityRules {
+    enum Problem: Equatable {
+        case removed
+        case disabled
+    }
+
+    static func problem(instanceExists: Bool, instanceEnabled: Bool) -> Problem? {
+        if !instanceExists { return .removed }
+        if !instanceEnabled { return .disabled }
+        return nil
+    }
 }
