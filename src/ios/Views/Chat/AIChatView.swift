@@ -3266,10 +3266,8 @@ struct AIChatView: View {
     /// 收起态主键。照 HTML `#btnVoiceCollapsed` 起步，但**必须跟展开态同一套
     /// 状态机**，否则两条路各说各话。
     ///
-    /// [collapsed-pause 11-24 醒醒] 原来这颗键无条件 `enterVoiceMode`。
-    /// 当初写的时候收起态只可能出现在"空输入"下，所以"只开语音"说得通；
-    /// 但现在 AI 回复时她**发一句话**，输入框清空 → 收起态 → 键还是语音。
-    /// 结果：生成中按下去既不暂停也不发送，只剩开语音，暂停键等于消失了。
+    /// [voice-removed 12-05] 跟展开态一样，只留发送/暂停，空输入是灰箭头。
+    /// 语音入口全在加号抽屉里，不再占这颗键。
     ///
     /// 现在四态跟 `sendPauseKey` 严格对齐（同一组变量名，改动一处两边同步）：
     ///   生成中 + 没内容 → 暂停（stop）
@@ -3291,7 +3289,8 @@ struct AIChatView: View {
         let holdingSend = sendTransitionActive
         let showPause = !holdingSend && generating && !canEnqueue
         let showSend = holdingSend || (hasContent && !generating) || (generating && canEnqueue)
-        let showVoice = !showPause && !showSend
+        // [voice-removed 12-05] 空输入是一颗灰箭头，不是语音键。
+        let showIdle = !showPause && !showSend
 
         return Button {
             if generating {
@@ -3303,18 +3302,11 @@ struct AIChatView: View {
             }
             if hasContent {
                 if canSend { performSend() } else { notifyNoUsableModel() }
-                return
             }
-            enterVoiceMode()
         } label: {
             ZStack {
                 Circle().fill(ChatColors.primaryText)
-                // 语音：HTML 的五根柱子（系统 waveform 形状差很多）。
-                VoiceWaveGlyph()
-                    .stroke(ChatColors.onPrimaryText,
-                            style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
-                    .frame(width: 17, height: 17)
-                    .opacity(showVoice ? 1 : 0)
+                    .opacity(showSend || showPause ? 1 : 0)
                 // 发送 / 暂停：跟展开态同一个系统符号，跨态不自相矛盾。
                 Image(systemName: "arrow.up")
                     .font(ChatFont.font(17, weight: .semibold))
@@ -3324,13 +3316,18 @@ struct AIChatView: View {
                     .font(ChatFont.font(15, weight: .semibold))
                     .foregroundStyle(ChatColors.onPrimaryText)
                     .opacity(showPause ? 1 : 0)
+                // [voice-removed 12-05] 空输入：灰箭头，点不动。
+                Image(systemName: "arrow.up")
+                    .font(ChatFont.font(17, weight: .semibold))
+                    .foregroundStyle(ChatColors.secondaryText.opacity(0.45))
+                    .opacity(showIdle ? 1 : 0)
             }
             .frame(width: 35, height: 35)
             .contentShape(Circle())
         }
         .buttonStyle(InstantPressStyle())
-        .accessibilityLabel(Text(showPause ? AppLocalized("停止")
-                              : (showSend ? AppLocalized("发送") : AppLocalized("语音输入"))))
+        .disabled(!generating && !hasContent)
+        .accessibilityLabel(Text(showPause ? AppLocalized("停止") : AppLocalized("发送")))
     }
 
     /// 输入框里有没有非空白文字。收起/展开、主键图标都看它。
@@ -3637,7 +3634,9 @@ struct AIChatView: View {
         //
         // 编辑中且没字时仍然是关闭（showClose），不进语音——那时她正在改
         // 一条已发消息，点进语音会把编辑态丢掉。
-        let showVoice = !holdingSend && !editing && !hasBody && !generating
+        // [voice-removed 12-05] 主键只留发送/暂停，跟上游对齐：空输入是一颗
+        // 45% 灰箭头，看得见点不动。语音不再从这颗键进（加号抽屉里还有）。
+        let showIdle = !holdingSend && !editing && !hasBody && !generating
 
         // 卡片选的四张图。没选就是 nil,四颗键全走系统符号(默认干净界面)。
         let sendIcon = appearanceStudio.currentThemePack().composerSendImage
@@ -3675,10 +3674,6 @@ struct AIChatView: View {
                 performSend()
             } else if hasBody {
                 notifyNoUsableModel()
-            } else if showVoice {
-                // [one-key 11-24] 空输入 → 这颗键就是语音入口。
-                // 跟收起态 collapsedPrimaryKey 的空态走同一个函数，不另造路径。
-                enterVoiceMode()
             }
         } label: {
             ZStack {
@@ -3689,7 +3684,7 @@ struct AIChatView: View {
                 // 实圆底仍挂着(不增删视图,见 [T-key-no-detach]):金色图本身
                 // 是不透明黑底圆,会把它盖住;万一资源丢了,实圆底还能兜住形状。
                 Circle().fill(CSSThemeVariables.textMain(scope: ThemeColorLayer.chat))
-                    .opacity(showArrow || showPause || showVoice ? 1 : 0)
+                    .opacity(showArrow || showPause ? 1 : 0)
                 // [send-transition 12-04] 动画只包字形这一层：圆底不参与。
                 // 之前 .animation 挂在整颗键上，value 一变，连键的位移也归这条
                 // 0.38 弹簧管；键盘 0.25 落、键 0.38 飘，两条曲线不同步就分家。
@@ -3726,23 +3721,16 @@ struct AIChatView: View {
                     .font(ChatFont.font(15, weight: .semibold))
                     .foregroundStyle(CSSThemeVariables.textMain(scope: ThemeColorLayer.chat))
                     .opacity(showClose ? 1 : 0)
-                // [one-key 11-24 醒醒] 空输入态：不再是那颗 45% 灰箭头，
-                // 换成语音波形，跟收起态 collapsedPrimaryKey 同一套语言。
-                // 她要的「没输入文字时是语音状态，输入文字自动变发送」就是这条。
-                // 圆底由上面那颗 Circle 负责（条件里已经带上 showVoice）。
-                //
-                // 波形用 HTML 的五根柱子（VoiceWaveGlyph），不用系统 waveform：
-                // 系统那个形状差很多，跟收起态对不上。
-                VoiceWaveGlyph()
-                    .stroke(ChatColors.onPrimaryText,
-                            style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
-                    .frame(width: 17, height: 17)
-                    .opacity(showVoice ? 1 : 0)
+                // [voice-removed 12-05] 空输入：45% 灰箭头，跟上游一样。
+                Image(systemName: "arrow.up")
+                    .font(ChatFont.font(17, weight: .semibold))
+                    .foregroundStyle(ChatColors.secondaryText.opacity(0.45))
+                    .opacity(showIdle ? 1 : 0)
                 }
                 // [input-bar-liquid-glass] Wave ⇄ send morph timing from the
                 // HTML (0.38s spring): glyphs stay mounted (see
                 // [T-key-no-detach]), only opacity crossfades.
-                .animation(.spring(response: 0.38, dampingFraction: 0.8), value: "\(editing)-\(generating)-\(hasText)-\(canEnqueue)-\(showVoice)-\(holdingSend)")
+                .animation(.spring(response: 0.38, dampingFraction: 0.8), value: "\(editing)-\(generating)-\(hasText)-\(canEnqueue)-\(showIdle)-\(holdingSend)")
             }
             .frame(width: 35, height: 35)
             .contentShape(Circle())
@@ -3750,14 +3738,12 @@ struct AIChatView: View {
         .buttonStyle(InstantPressStyle())
         .sensoryFeedback(.impact, trigger: voiceSendTapCount)
         .sensoryFeedback(.impact, trigger: stopTapCount)
-        // [one-key 11-24 醒醒] 原来这里是 `.disabled(!generating && !editing && !hasText)`，
-        // 空输入时整颗键是死的 —— 现在空输入它就是语音入口，必须点得动。
-        // 唯一还要禁用的情形：编辑模式且没字，那颗是"退出编辑"，不能空点。
-        .disabled(editing && !hasText)
+        // [voice-removed 12-05] 空输入整颗键点不动（跟上游的灰箭头一致）。
+        .disabled(!generating && !editing && !hasBody)
         .accessibilityLabel(Text(generating
             ? (canEnqueue ? AppLocalized("发送") : AppLocalized("停止生成"))
             : (editing ? (hasText ? AppLocalized("提交编辑") : AppLocalized("退出编辑"))
-                       : (hasText ? AppLocalized("发送") : AppLocalized("语音输入")))))
+                       : AppLocalized("发送"))))
     }
 
     /// [Edit Header] 编辑模式提示栏（贴在输入框右上方，AnyView-erased 不增加泛型深度，不挤占单行输入条宽度）
