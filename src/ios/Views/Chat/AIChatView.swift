@@ -2467,14 +2467,18 @@ struct AIChatView: View {
     // MARK: - Error Banner
 
     private func errorBanner(_ error: String) -> some View {
-        HStack(spacing: 6) {
+        // [T-error-detail-visible issue #368] 和气泡同一条：8 行、顶部对齐。
+        // 群组失败把上游原因放在最后一行的位置，2 行永远看不到它。
+        HStack(alignment: .top, spacing: 6) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .font(.caption)
                 .foregroundStyle(ChatColors.destructive)
             Text(error)
                 .font(.caption)
                 .foregroundStyle(ChatColors.destructive)
-                .lineLimit(2)
+                .lineLimit(8)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
             Spacer()
             Button { vm.errorMessage = nil } label: {
                 Image(systemName: "xmark")

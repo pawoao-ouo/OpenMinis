@@ -662,11 +662,16 @@ private struct BridgedAssistantFooterV3: View {
 
     @ViewBuilder
     private func inlineError(_ error: String) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            HStack(spacing: 6) {
+        // [T-error-detail-visible issue #368] 同上：8 行 + 顶部对齐，别让
+        // 「哪几台试过」的 trail 把真正的失败原因挤出屏幕。
+        HStack(alignment: .top, spacing: 8) {
+            HStack(alignment: .top, spacing: 6) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.caption).foregroundStyle(ChatColors.destructive)
-                Text(error).font(.caption).foregroundStyle(ChatColors.destructive).lineLimit(2)
+                Text(error).font(.caption).foregroundStyle(ChatColors.destructive)
+                    .lineLimit(8)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             }
             .contentShape(Rectangle())
             .contextMenu {

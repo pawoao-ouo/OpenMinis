@@ -2626,6 +2626,12 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// Set by cancel() so the task's error handler knows this was a user stop.
     /// Internal-access so concurrent tool extensions can read it. [T-concurrent-tools]
     var userDidCancel = false
+    /// [T-stop-queued-cancel-error] 这一轮到底是不是「被停掉的」。
+    /// 比 userDidCancel 多认一个 Task.isCancelled：Stop 交接给排队新一轮后，
+    /// 旧任务的取消会晚到，userDidCancel 已经被新一轮清掉；只认 userDidCancel
+    /// 时旧任务会把「被取代的取消」当普通错误，往新一轮还活着的行上贴红字。
+    /// 上游同款判定，六个错误出口统一走它。
+    var turnWasStopped: Bool { userDidCancel || Task.isCancelled }
     /// Reentrancy guard for `drainQueuedPrompts()`. The superseded original
     /// send/retry/resume Task reaches its own post-loop `drainQueuedPrompts()`
     /// call, and a fresh drain can start from retry/resume at the same time.
@@ -2734,6 +2740,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     ///   then call `send()` normally (`inputText` + `send()`), which still
     ///   consumes them as before.
     func send(overrideText: String? = nil) {
+        settlePendingStop(before: "send")  // [T-stop-cleanup-before-new-turn]
         // [T-stop-sibling-subagent] The user's own new message re-opens
         // delivery: sub agents muted by their Stop may report again. A
         // programmatic turn (a callback, a scheduled fire) must NOT reopen it —
@@ -3439,15 +3446,15 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 try await self.runAgentLoop()
             } catch is CancellationError {
                 logger.info("Agent loop cancelled")
-                self.handleUserCancelledCleanup()
+                self.finishStoppedTurn()
             } catch {
                 let rawDesc = String(describing: error)
                 logger.error("Agent loop error: \(rawDesc)")
                 if let llmErr = error as? LLMError {
                     logger.error("Agent loop LLMError detail: \(llmErr.errorDescription ?? "nil")")
                 }
-                if self.userDidCancel {
-                    self.handleUserCancelledCleanup()
+                if self.turnWasStopped {
+                    self.finishStoppedTurn()
                 } else {
                     let displayDesc = Self.friendlyErrorMessage((error as? LocalizedError)?.errorDescription ?? rawDesc)
                     // [T-ios-retry-tool-blocks-invisible / T-stream-empty-banner-trace]
@@ -3531,6 +3538,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// Retry the next agent loop iteration (continue from where the error occurred,
     /// keeping all previously completed tool blocks and conversation history).
     func retry() {
+        settlePendingStop(before: "retry")  // [T-stop-cleanup-before-new-turn]
         guard !isProcessing else { return }
         // [askuser-bubble] The retried row is the last REAL message, not a UI-only
         // Q&A bubble sitting after it. (Assign first, then guard: a trailing closure
@@ -3707,15 +3715,15 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 try await self.runAgentLoop(resumingAt: existingMsgIdx, committedBlocks: existingBlockCount)
             } catch is CancellationError {
                 logger.info("Agent loop cancelled (retry)")
-                self.handleUserCancelledCleanup()
+                self.finishStoppedTurn()
             } catch {
                 let rawDesc = String(describing: error)
                 logger.error("Agent loop error (retry): \(rawDesc)")
                 if let llmErr = error as? LLMError {
                     logger.error("Agent loop LLMError detail: \(llmErr.errorDescription ?? "nil")")
                 }
-                if self.userDidCancel {
-                    self.handleUserCancelledCleanup()
+                if self.turnWasStopped {
+                    self.finishStoppedTurn()
                 } else {
                     let displayDesc = Self.friendlyErrorMessage((error as? LocalizedError)?.errorDescription ?? rawDesc)
                     // [T-ios-retry-tool-blocks-invisible / T-stream-empty-banner-trace]
@@ -3757,6 +3765,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// Resume an interrupted agent loop. Injects a "Continue" user message
     /// into agentHistory so the model knows to pick up where it left off.
     func resume() {
+        settlePendingStop(before: "resume")  // [T-stop-cleanup-before-new-turn]
         guard !isProcessing, canResume else { return }
         // [T-ios-orphan-user-tail GH#262/#263] A tail of "user turn with no
         // reply at all" has no assistant row to resume INTO — the reply never
@@ -3864,15 +3873,15 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 try await self.runAgentLoop(resumingAt: existingMsgIdx, committedBlocks: existingBlockCount)
             } catch is CancellationError {
                 logger.info("Agent loop cancelled (resume)")
-                self.handleUserCancelledCleanup()
+                self.finishStoppedTurn()
             } catch {
                 let rawDesc = String(describing: error)
                 logger.error("Agent loop error (resume): \(rawDesc)")
                 if let llmErr = error as? LLMError {
                     logger.error("Agent loop LLMError detail: \(llmErr.errorDescription ?? "nil")")
                 }
-                if self.userDidCancel {
-                    self.handleUserCancelledCleanup()
+                if self.turnWasStopped {
+                    self.finishStoppedTurn()
                 } else {
                     let displayDesc = Self.friendlyErrorMessage((error as? LocalizedError)?.errorDescription ?? rawDesc)
                     // [T-ios-retry-tool-blocks-invisible / T-stream-empty-banner-trace]
@@ -3932,6 +3941,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// The result is that Resume on this session means "answer my last
     /// message", which is what the user is actually asking for.
     private func resumeUnansweredUserTurn() {
+        settlePendingStop(before: "resumeUnansweredUserTurn")  // [T-stop-cleanup-before-new-turn]
         guard let lastUser = messages.last, lastUser.role == .user else { return }
         logger.info("[OrphanTail] resume on unanswered user turn — requesting a fresh reply session=\(self.sessionId ?? "nil") history=\(self.agentHistory.count)")
 
@@ -3987,12 +3997,12 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 try await self.runAgentLoop()
             } catch is CancellationError {
                 logger.info("Agent loop cancelled (orphan-tail resume)")
-                self.handleUserCancelledCleanup()
+                self.finishStoppedTurn()
             } catch {
                 let rawDesc = String(describing: error)
                 logger.error("Agent loop error (orphan-tail resume): \(rawDesc)")
-                if self.userDidCancel {
-                    self.handleUserCancelledCleanup()
+                if self.turnWasStopped {
+                    self.finishStoppedTurn()
                 } else {
                     let displayDesc = Self.friendlyErrorMessage((error as? LocalizedError)?.errorDescription ?? rawDesc)
                     // runAgentLoop appended the assistant row, so this attaches
@@ -4059,6 +4069,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     }
 
     func retryFromMessage(_ messageId: UUID, replacementAttachments: [InputAttachment]? = nil) {
+        settlePendingStop(before: "retryFromMessage")  // [T-stop-cleanup-before-new-turn]
         guard !isProcessing else { return }
         // [T-ios-retry-keyboard] Re-running from an existing user message is a
         // retry, not a new send.
@@ -4264,6 +4275,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// (`keepUpTo - 1`), so the surviving history ends on the PREVIOUS
     /// assistant turn — still a valid, self-consistent context.
     func deleteFromMessage(_ messageId: UUID) {
+        settlePendingStop(before: "deleteFromMessage")  // [T-stop-cleanup-before-new-turn]
         guard !isProcessing else { return }
         // Same truncation guard as retry: a deferred iCloud-sync reload landing
         // mid-truncation would rebuild `messages` from a stale DB snapshot and
@@ -4814,15 +4826,15 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 try await self.runAgentLoop(resumingAt: effectiveResumeAt, committedBlocks: effectiveResumeBlocks)
             } catch is CancellationError {
                 logger.info("Agent loop cancelled (\(label))")
-                self.handleUserCancelledCleanup()
+                self.finishStoppedTurn()
             } catch {
                 let rawDesc = String(describing: error)
                 logger.error("Agent loop error (\(label)): \(rawDesc)")
                 if let llmErr = error as? LLMError {
                     logger.error("Agent loop LLMError detail: \(llmErr.errorDescription ?? "nil")")
                 }
-                if self.userDidCancel {
-                    self.handleUserCancelledCleanup()
+                if self.turnWasStopped {
+                    self.finishStoppedTurn()
                 } else {
                     let displayDesc = Self.friendlyErrorMessage((error as? LocalizedError)?.errorDescription ?? rawDesc)
                     // [T-ios-retry-tool-blocks-invisible / T-stream-empty-banner-trace]
@@ -4876,6 +4888,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// truncating at the preceding user message — delegate to
     /// retryFromMessage(precedingUser) and skip the sub-message rewrite.
     func retryFromToolBlock(blockId: UUID) {
+        settlePendingStop(before: "retryFromToolBlock")  // [T-stop-cleanup-before-new-turn]
         guard !isProcessing else { return }
 
         // Locate the assistant UI message + the target block's index within it.
@@ -5494,15 +5507,15 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 try await self.runAgentLoop()
             } catch is CancellationError {
                 logger.info("Agent loop (queued-drain) cancelled")
-                self.handleUserCancelledCleanup()
+                self.finishStoppedTurn()
                 // Don't consume remaining queue items — cancel() already took
                 // the queue back (messages removed, last text returned).
                 break
             } catch {
                 let rawDesc = String(describing: error)
                 logger.error("Agent loop (queued-drain) error: \(rawDesc)")
-                if self.userDidCancel {
-                    self.handleUserCancelledCleanup()
+                if self.turnWasStopped {
+                    self.finishStoppedTurn()
                 } else {
                     let displayDesc = Self.friendlyErrorMessage((error as? LocalizedError)?.errorDescription ?? rawDesc)
                     // [T-stream-empty-banner-trace] Diagnostic: log the
@@ -6058,6 +6071,29 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             }
         }
         return true
+    }
+
+    /// [T-stop-cleanup-before-new-turn] 新一轮开始前，把上一轮还没落地的 Stop 先清掉。
+    /// Stop 的清理本来靠被停那轮自己的收尾；但点停之后马上再发/重试/继续时，
+    /// 新一轮会把 userDidCancel 清掉，旧任务晚到的取消就被当成「被取代」跳过，
+    /// 空占位或半截文字留在记录里。在这里先消费掉那个标志，目标还是旧那一行。
+    func settlePendingStop(before site: String) {
+        guard userDidCancel else { return }
+        logger.info("⏹️ settlePendingStop(\(site)): previous Stop not cleaned up yet — cleaning before the new turn")
+        handleUserCancelledCleanup()
+    }
+
+    /// [T-double-stop-empty-bubble] 被取代的那一轮不要动新一轮的行。
+    /// 用户没按 Stop、但 Task 已经被取消 = 这一轮是被新一轮顶掉的：
+    /// Stop 的交接（或新一轮自己的开头）已经把清理跑过了，这里再跑一次就会把
+    /// 新一轮正用的空占位行删掉。误判时用 userDidCancel 还会把后面那次 Stop
+    /// 的标志消费在错误的行上。上游同款处理。
+    private func finishStoppedTurn() {
+        if !userDidCancel && Task.isCancelled {
+            logger.info("⏹️ finishStoppedTurn: superseded turn ended after Stop — cleanup already done, live rows left alone")
+            return
+        }
+        handleUserCancelledCleanup()
     }
 
     private func handleUserCancelledCleanup() {
@@ -7078,9 +7114,14 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             // HTTP 200) and the endTurn-with-zero-output path (OpenAI gpt-5.5
             // on long contexts: `finish_reason=stop` with no text/tool/reasoning).
             func isEmptyResponse(_ r: StreamResult) -> Bool {
-                let hasReasoning = !(r.reasoningContent ?? "").isEmpty
+                // [T-ios-reasoning-only-empty-turn] 只有 reasoning、没有正文也没有
+                // 工具调用，而且已经停下 = 模型欠一个回答就收工了，用户看到的是
+                // 「跑完没回复也没报错」。以前这里放行 reasoning（!hasReasoning），
+                // 这种病理尾巴就绕过了空回复分类器：不提醒、不重试、不换模型，
+                // 整轮当成功结束。上游已改成一律算空。
+                // （真·交错思考后面会跟工具调用，toolEntries 那时已非空，不会误判。）
                 return r.assistantText.isEmpty && r.toolEntries.isEmpty
-                    && !hasReasoning && !r.isStreamInterrupted
+                    && !r.isStreamInterrupted
                     && r.stopReason != .maxTokens
                     // A refusal (Anthropic safety classifier decline) is deterministic:
                     // the content is empty but retrying the identical request just gets
@@ -7118,12 +7159,17 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     // SINGLE round. The per-run flag ensures this fires at most
                     // once, so it can never loop; if the reminder round is also
                     // empty we report an error (below) instead of a silent stall.
-                    guard !didInjectEmptyToolReminderThisRun, lastEffectiveMessageIsToolResult() else {
+                    // [T-ios-callback-tail-empty-turn] 两种「模型欠一个回复」的尾巴：
+                    // 工具结果，或一条裸的 <agent_callback> 完成回调。两者各用各的
+                    // 提醒措辞，都只重试一轮。
+                    let tailIsToolResult = lastEffectiveMessageIsToolResult()
+                    let tailIsBareCallback = !tailIsToolResult && lastEffectiveMessageIsBareAgentCallback()
+                    guard !didInjectEmptyToolReminderThisRun, tailIsToolResult || tailIsBareCallback else {
                         logger.error("🔁STREAM empty response (no content, no stop reason) — treating as transient error")
                         throw LLMError.transientError(message: "Server returned an empty response (overloaded or upstream error)")
                     }
                     didInjectEmptyToolReminderThisRun = true
-                    logger.error("🔁STREAM empty after tool result — injecting <system-reminder> and retrying one round")
+                    logger.error("🔁STREAM empty after \(tailIsToolResult ? "tool result" : "agent callback") — injecting <system-reminder> and retrying one round")
                     // [T-msgidx-oob] Re-resync before subscripting: the stream
                     // we just consumed is a suspension point, so `messages` may
                     // have been mutated meanwhile (restore rebuild,
@@ -7144,7 +7190,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     }
                     let reminderStream = try await streamWithAutoRetry(
                         provider: provider,
-                        messages: applyPersonaContextLimit(applyRequestImageBudget(historyWithEmptyToolResultReminder())),
+                        messages: applyPersonaContextLimit(applyRequestImageBudget(tailIsToolResult ? historyWithEmptyToolResultReminder() : historyWithEmptyCallbackReminder())),
                         systemPrompt: userSystemPrompt,
                         tools: tools,
                         maxTokens: dynamicMaxTokens(provider: provider, model: activeModel, lastContextTokens: turnUsage.latestContextTokens),
@@ -7161,7 +7207,9 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                         // transient blip. Surface it clearly instead of silently
                         // looping so the user knows why the chat stopped.
                         logger.error("🔁STREAM still empty after <system-reminder> retry — reporting error")
-                        throw LLMError.providerError(message: "The model returned no response after a tool result, even after a reminder. It may be overloaded — please retry or switch models.")
+                        throw LLMError.providerError(message: tailIsToolResult
+                            ? "The model returned no response after a tool result, even after a reminder. It may be overloaded — please retry or switch models."
+                            : "The model returned no response after a sub agent callback, even after a reminder. It may be overloaded — please retry or switch models.")
                     }
                     // Recovered — proceed with the reminder round's content.
                     streamResult = reminderResult

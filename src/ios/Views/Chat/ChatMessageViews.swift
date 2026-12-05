@@ -1072,15 +1072,22 @@ struct ChatMessageRow: View {
 
     @ViewBuilder
     private func inlineError(_ error: String) -> some View {
-        HStack(alignment: .center, spacing: 8) {
-            HStack(spacing: 6) {
+        // [T-error-detail-visible issue #368] 8 行，不是 2 行。群组失败的错误
+        // 是「每台模型一行 + 真正的上游原因最后」，2 行永远被 trail 占满，
+        // 真原因必被剪掉——用户只看得到「哪几台试过」，看不到「为什么失败」。
+        // 这种行挂在自测量的列表 cell 里，固定 8 行在首帧就能量准，不做点开
+        // 展开（原地长高会让 cell 高度缓存失步）。
+        HStack(alignment: .top, spacing: 8) {
+            HStack(alignment: .top, spacing: 6) {
                 Image(systemName: "exclamationmark.triangle.fill")
                     .font(.caption)
                     .foregroundStyle(ChatColors.destructive)
                 Text(error)
                     .font(.caption)
                     .foregroundStyle(ChatColors.destructive)
-                    .lineLimit(2)
+                    .lineLimit(8)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .textSelection(.enabled)
             }
             .contentShape(Rectangle())
             .contextMenu {

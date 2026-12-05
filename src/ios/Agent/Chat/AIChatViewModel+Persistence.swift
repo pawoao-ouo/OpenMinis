@@ -1762,6 +1762,50 @@ extension AIChatViewModel {
         return history
     }
 
+    /// [T-ios-callback-tail-empty-turn] 另一种「模型欠一个回复」的尾巴：
+    /// 子代理完成回调单独一条 user 消息，后面没有任何指令。它没有 toolResult
+    /// part，所以上面的工具结果谓词永远匹配不到；模型回一轮空就静默收工。
+    /// 回调后面跟着真实用户文字不算——那是普通空回复。
+    func lastEffectiveMessageIsBareAgentCallback() -> Bool {
+        guard let last = effectiveAgentHistoryUncounted().last, last.role == .user else { return false }
+        var sawCallback = false
+        for part in last.parts {
+            switch part {
+            case .text(let t):
+                let trimmed = t.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.isEmpty { continue }
+                guard AgentCallback.isCallbackText(trimmed) else { return false }
+                sawCallback = true
+            default:
+                return false
+            }
+        }
+        return sawCallback
+    }
+
+    /// [T-ios-callback-tail-empty-turn] 和工具结果那条提醒同形：只加在这一次
+    /// 重试请求上，不落盘。措辞单独写——这里没有工具结果，说的是子代理交回
+    /// 了结果、父级还欠一句回应。
+    func historyWithEmptyCallbackReminder() -> [AgentMessage] {
+        var history = effectiveAgentHistory()
+        guard let lastIdx = history.indices.last else { return history }
+        let reminder = "\n\n<system-reminder>The previous response was empty. The message above is a sub agent's completion report, delivered by the system — the user has not typed anything new. The turn still owes a reply: tell the user what the sub agent found and what it means for the task, or call the next tool / delegate the next step. An empty answer here counts as a failure, not a valid end to the turn.</system-reminder>"
+        var parts = history[lastIdx].parts
+        guard let partIdx = parts.indices.last(where: {
+            if case .text = parts[$0] { return true }; return false
+        }), case let .text(existing) = parts[partIdx] else { return history }
+        parts[partIdx] = .text(existing + reminder)
+        history[lastIdx] = AgentMessage(
+            role: history[lastIdx].role,
+            parts: parts,
+            isInterrupted: history[lastIdx].isInterrupted,
+            reasoningContent: history[lastIdx].reasoningContent,
+            reasoningEcho: history[lastIdx].reasoningEcho,
+            dbMessageId: history[lastIdx].dbMessageId
+        )
+        return history
+    }
+
     func effectiveAgentHistory() -> [AgentMessage] {
         let result = Self.dropOrphanedToolParts(effectiveAgentHistoryUncounted(), logger: logger)
         // One-line breadcrumb on every inference call so a "summary-only"
