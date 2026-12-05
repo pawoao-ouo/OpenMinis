@@ -2171,14 +2171,23 @@ extension AIChatViewModel {
         // turn's own persist, the most recent row belongs to the PREVIOUS
         // turn, and hanging the error there put a ghost banner on a good
         // answer (and retry() then couldn't clear it cleanly either).
-        let lastAssistantIdx = agentHistory.lastIndex(where: { $0.role == .assistant })
-        let currentTurnAssistantId: String? = {
-            guard let idx = lastAssistantIdx,
-                  idx >= currentTurnStartHistoryIndex,
+        //
+        // [T-ios-stale-error-banner] Clears are the exception: they target the
+        // last PERSISTED assistant row no matter which turn it belongs to.
+        // clearSupersededErrors sweeps a mid-transcript carrier from an earlier
+        // failure; refusing to clear it (because this turn has no row yet)
+        // would resurrect the banner on the next reload.
+        let lastPersistedAssistantIdx = agentHistory.lastIndex(where: {
+            $0.role == .assistant && $0.dbMessageId != nil
+        })
+        let targetId: String? = {
+            guard let idx = lastPersistedAssistantIdx,
                   let id = agentHistory[idx].dbMessageId else { return nil }
+            if error == nil { return id }
+            guard idx >= currentTurnStartHistoryIndex else { return nil }
             return id
         }()
-        if let dbId = currentTurnAssistantId {
+        if let dbId = targetId {
             let ok = await ChatStore.shared.updateMessageErrorInfo(messageId: dbId, errorInfo: error)
             if ok {
                 logger.info("[ErrorPersist] wrote error_info to msg=\(dbId.prefix(8)) cleared=\(error == nil)")

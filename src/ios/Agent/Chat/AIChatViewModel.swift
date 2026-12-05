@@ -3666,9 +3666,12 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         // re-installs a fresh snapshot via recordRequest.
         clearKeepAliveSnapshot()
 
-        let existingMsgIdx = lastIdx
+        // [T-ios-stale-error-banner] 只把顶部横幅清空不够：挂在行上的错误卡和
+        // 它们落盘的 error_info 会留在记录里，接着跑的成功输出在下面堆。清扫必须
+        // 在取下标之前，扫掉的空 carrier 会让 messages 缩短。
+        clearSupersededErrors(reason: "retry", keeping: lastMsg)
+        let existingMsgIdx = messages.firstIndex(where: { $0 === lastMsg }) ?? (messages.count - 1)
         let existingBlockCount = lastMsg.blocks.count
-        errorMessage = nil
         isProcessing = true
         isNearBottom = true
         forceScrollToBottom.send()
@@ -3831,9 +3834,11 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             }
         }
 
-        let existingMsgIdx = lastIdx
+        // [T-ios-stale-error-banner] 同 retry：清整段记录里的旧错误，不只是顶部
+        // 横幅；清扫放在取下标前，carrier 被扫掉会移位。
+        clearSupersededErrors(reason: "resume", keeping: lastMsg)
+        let existingMsgIdx = messages.firstIndex(where: { $0 === lastMsg }) ?? (messages.count - 1)
         let existingBlockCount = lastMsg.blocks.count
-        errorMessage = nil
         isProcessing = true
 
         ensureKernelBooted()
@@ -6083,6 +6088,47 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         handleUserCancelledCleanup()
     }
 
+    /// [T-ios-stale-error-banner] 新一轮开始时，把被它取代的旧错误清掉——内存和 DB 都清。
+    ///
+    /// 错误挂在具体那一行上（`ChatMessage.error`，footer 无条件画），位置钉死在
+    /// 记录里。重试、继续、自动换模型、排队消息接着跑之后，那一行还在原处，
+    /// 成功的思考和工具块在它下面越堆越多，红条就一直横在记录中间，看着像这次的
+    /// 错。旧实现只在 retry 里清尾巴那一行，别的恢复路径都不清，carrier 行还会
+    /// 越积越多。
+    ///
+    /// 扫全表而不是只看最后一行：一次会话可能攒下好几条 carrier，全都已经过时。
+    /// 只删「本来就是空壳」的 carrier（没块、没正文、没 usage），有内容的行只去
+    /// 掉错误、保留内容。`keep` 是重试/继续马上要往里写的那一行，绝不动它。
+    func clearSupersededErrors(reason: String, keeping keep: ChatMessage? = nil) {
+        // 先记身份再清：只有「真的挂过错误」的行才是删除候选。普通的空 assistant
+        // 行（streaming 占位、排队占位）删了会把正在用的行从记录里拔掉。
+        var erroredRows: [ObjectIdentifier: Bool] = [:]
+        for msg in messages where msg.error != nil {
+            erroredRows[ObjectIdentifier(msg)] = true
+            msg.error = nil
+            msg.streamInterruptCount = 0
+        }
+        let clearedCount = erroredRows.count
+        var removedCarriers = 0
+        messages.removeAll { msg in
+            guard erroredRows[ObjectIdentifier(msg)] == true else { return false }
+            guard msg !== keep else { return false }
+            let isEmptyCarrier = msg.role == .assistant
+                && msg.blocks.isEmpty
+                && msg.content.isEmpty
+                && msg.usage == nil
+            if isEmptyCarrier { removedCarriers += 1 }
+            return isEmptyCarrier
+        }
+        errorMessage = nil
+        guard clearedCount > 0 || removedCarriers > 0 else { return }
+        logger.info("[StaleError] \(reason): cleared \(clearedCount) row error(s), removed \(removedCarriers) empty carrier row(s)")
+        // 落盘那份也要清，不然下次加载会把刚扫掉的红条又变回来。
+        // ChatMessage 没有 DB id（只有 AgentMessage 有），走和写入同一条
+        // agentHistory 记账路径；传 nil 就是 persistErrorInfo 平时清的目标行。
+        Task { await self.persistErrorInfo(nil) }
+    }
+
     /// [T-double-stop-empty-bubble] 被取代的那一轮不要动新一轮的行。
     /// 用户没按 Stop、但 Task 已经被取消 = 这一轮是被新一轮顶掉的：
     /// Stop 的交接（或新一轮自己的开头）已经把清理跑过了，这里再跑一次就会把
@@ -6449,6 +6495,21 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
 
         let loopSetupStart = CFAbsoluteTimeGetCurrent()
 
+        // [T-ios-stale-error-banner] 每一轮都在这里汇合：send、retry、resume、
+        // 排队消息、报错后自动换模型重进。这里扫掉被本轮取代的旧错误，才盖得住
+        // 入口清扫覆盖不到的那条路（限流报错 → 换模型成功 → 循环继续，红条却
+        // 冻在记录中间）。放在循环最上面是安全的：本轮自己的错误由下面的收尾挂。
+        // 用对象身份重新定位要写的那一行：清扫删掉空 carrier 会让下标移位，
+        // 拿旧下标继续写会写进别的行。
+        var resumeIdx = existingMsgIdx
+        if let idx = existingMsgIdx, messages.indices.contains(idx) {
+            let keep = messages[idx]
+            clearSupersededErrors(reason: "agent-loop-start", keeping: keep)
+            resumeIdx = messages.firstIndex(where: { $0 === keep })
+        } else {
+            clearSupersededErrors(reason: "agent-loop-start")
+        }
+
         // [T-ios-empty-after-toolresult-reminder] Fresh turn → allow one reminder retry.
         didInjectEmptyToolReminderThisRun = false
         // [P-09] 新的一轮，翻抽屉配额重置。
@@ -6549,12 +6610,12 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
 
         // When resuming after error, reuse the existing assistant message; otherwise create new
         var msgIdx: Int
-        if let existingMsgIdx {
-            msgIdx = existingMsgIdx
-            let okBounds = existingMsgIdx >= 0 && existingMsgIdx < messages.count
-            let role = okBounds ? (messages[existingMsgIdx].role == .assistant ? "assistant" : "user") : "OOB"
-            let blocks = okBounds ? messages[existingMsgIdx].blocks.count : -1
-            AppLogger(category: "RetryDiag").info("[RetryDiag] runAgentLoop RESUME existingMsgIdx=\(existingMsgIdx) role=\(role) blocks=\(blocks) committedBlocks=\(committedBlocks ?? -1) messagesCount=\(self.messages.count)")
+        if let resumeIdx {
+            msgIdx = resumeIdx
+            let okBounds = resumeIdx >= 0 && resumeIdx < messages.count
+            let role = okBounds ? (messages[resumeIdx].role == .assistant ? "assistant" : "user") : "OOB"
+            let blocks = okBounds ? messages[resumeIdx].blocks.count : -1
+            AppLogger(category: "RetryDiag").info("[RetryDiag] runAgentLoop RESUME existingMsgIdx=\(resumeIdx) role=\(role) blocks=\(blocks) committedBlocks=\(committedBlocks ?? -1) messagesCount=\(self.messages.count)")
         } else {
             messages.append(ChatMessage(role: .assistant, content: "", blocks: []))
             msgIdx = messages.count - 1
