@@ -112,15 +112,32 @@ struct MessageActionOverlay: View {
             card
                 .frame(maxWidth: 520)
                 .padding(.horizontal, 12)
-                .padding(.bottom, max(bottomSafe, 12) + 8)
+                .padding(.bottom, 8)
                 .offset(y: shown ? dragY : 480)
                 .animation(.spring(response: 0.34, dampingFraction: 0.88), value: shown)
+
+            if showFeedback {
+                ZStack {
+                    Color.black.opacity(0.24)
+                        .ignoresSafeArea()
+                        .contentShape(Rectangle())
+                        .onTapGesture { showFeedback = false }
+                    MessageFeedbackDialog(
+                        onSend: { xml in
+                            request.onFeedback?(xml)
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) { showFeedback = false }
+                        },
+                        onClose: { withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) { showFeedback = false } }
+                    )
+                    .padding(.horizontal, 34)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                .transition(.opacity)
+                .zIndex(5)
+            }
         }
         .onAppear {
             withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) { shown = true }
-        }
-        .sheet(isPresented: $showFeedback) {
-            ChatFeedbackSheet { text in request.onFeedback?(text) }
         }
         .confirmationDialog("删除这条消息？", isPresented: $confirmSingle, titleVisibility: .visible) {
             Button("删除", role: .destructive) { request.onDeleteSingle?() }
@@ -162,7 +179,7 @@ struct MessageActionOverlay: View {
             }
             .padding(.horizontal, 6)
             .padding(.top, 8)
-            .padding(.bottom, 14)
+            .padding(.bottom, 12 + bottomSafe)
         }
         .background(
             RoundedRectangle(cornerRadius: 30, style: .continuous)
@@ -426,5 +443,197 @@ struct VoiceCatMascot: View {
         .animation(.easeInOut(duration: 4.8).repeatForever(autoreverses: true), value: breathing)
         .onAppear { breathing = true }
         .accessibilityHidden(true)
+    }
+}
+
+// MARK: - 反馈小弹窗（居中、紧凑）
+
+/// [T-message-action-card 12-07 醒醒] 反馈不再用整张 sheet：居中一张小卡，
+/// 高度贴合内容，底部不留空白。视觉语言跟操作卡同一套（30 圆角、同色卡面、
+/// 同字号），两处看起来是一家的。
+struct MessageFeedbackDialog: View {
+    let onSend: (String) -> Void
+    let onClose: () -> Void
+
+    @State private var text = ""
+    @State private var thumbUp = false
+    @State private var thumbDown = false
+    @State private var selectedTag: String?
+    @State private var templates: [String] = {
+        let saved = UserDefaults.standard.stringArray(forKey: "openminis_feedback_templates") ?? []
+        return saved.isEmpty ? ["说人话", "短一点", "不许道歉"] : saved
+    }()
+
+    private let scope = ThemeColorLayer.sheet
+    private let tags = ["太长", "太客服腔", "没感觉", "戳一下", "闭嘴"]
+
+    private var canSend: Bool {
+        thumbUp || thumbDown || selectedTag != nil
+            || !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 13) {
+            HStack {
+                Text("反馈这条回复")
+                    .font(ChatFont.font(15, weight: .semibold))
+                    .foregroundStyle(CSSThemeVariables.textMain(scope: scope))
+                Spacer()
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(CSSThemeVariables.textMain(scope: scope))
+                        .frame(width: 26, height: 26)
+                        .background(MinisTheme.color(.iconTile, scope: scope))
+                        .clipShape(Circle())
+                }
+                .buttonStyle(.plain)
+            }
+
+            HStack(spacing: 10) {
+                thumbButton("hand.thumbsup.fill", title: "赞", on: thumbUp) {
+                    thumbUp.toggle(); thumbDown = false
+                }
+                thumbButton("hand.thumbsdown.fill", title: "踩", on: thumbDown) {
+                    thumbDown.toggle(); thumbUp = false
+                }
+            }
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    ForEach(tags, id: \.self) { tag in
+                        chip(tag, selected: selectedTag == tag) {
+                            selectedTag = (selectedTag == tag) ? nil : tag
+                        }
+                    }
+                }
+            }
+
+            TextField("还想补一句…", text: $text, axis: .vertical)
+                .font(ChatFont.font(13))
+                .foregroundStyle(CSSThemeVariables.textMain(scope: scope))
+                .lineLimit(2...4)
+                .padding(.horizontal, 13)
+                .padding(.vertical, 11)
+                .background(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(MinisTheme.color(.field, scope: scope))
+                )
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 7) {
+                    ForEach(templates, id: \.self) { tpl in
+                        chip(tpl, selected: false) { text = tpl }
+                    }
+                    Button {
+                        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !trimmed.isEmpty, !templates.contains(trimmed) else { return }
+                        templates.append(trimmed)
+                        UserDefaults.standard.set(templates, forKey: "openminis_feedback_templates")
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "plus")
+                            Text("存为模板")
+                        }
+                        .font(ChatFont.font(11.5))
+                        .foregroundStyle(CSSThemeVariables.textDim(scope: scope))
+                        .padding(.horizontal, 11)
+                        .frame(height: 30)
+                        .overlay(
+                            Capsule().stroke(CSSThemeVariables.divider(scope: scope),
+                                             style: StrokeStyle(lineWidth: 1, dash: [3, 3]))
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Button(action: send) {
+                Text("发送指令")
+                    .font(ChatFont.font(13.5, weight: .semibold))
+                    .foregroundStyle(CSSThemeVariables.bg(scope: scope))
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 44)
+                    .background(CSSThemeVariables.textMain(scope: scope))
+                    .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                    .opacity(canSend ? 1 : 0.4)
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSend)
+        }
+        .padding(18)
+        .frame(maxWidth: 360)
+        .background(
+            RoundedRectangle(cornerRadius: 30, style: .continuous)
+                .fill(CSSThemeVariables.card(scope: scope))
+                .shadow(color: .black.opacity(0.22), radius: 30, x: 0, y: 6)
+        )
+    }
+
+    private func thumbButton(_ symbol: String, title: String, on: Bool,
+                             action: @escaping () -> Void) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.7)) { action() }
+        } label: {
+            HStack(spacing: 7) {
+                Image(systemName: symbol)
+                    .font(.system(size: 15, weight: .semibold))
+                Text(title).font(ChatFont.font(13, weight: .medium))
+            }
+            .foregroundStyle(on ? CSSThemeVariables.accent(scope: scope)
+                             : CSSThemeVariables.textMain(scope: scope))
+            .frame(maxWidth: .infinity)
+            .frame(height: 46)
+            .background(
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(on ? CSSThemeVariables.accentSoft(scope: scope)
+                          : MinisTheme.color(.iconTile, scope: scope))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func chip(_ title: String, selected: Bool,
+                      action: @escaping () -> Void) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            withAnimation(.spring(response: 0.24, dampingFraction: 0.75)) { action() }
+        } label: {
+            Text(title)
+                .font(ChatFont.font(11.5, weight: selected ? .semibold : .regular))
+                .foregroundStyle(selected ? CSSThemeVariables.accent(scope: scope)
+                                 : CSSThemeVariables.textDim(scope: scope))
+                .padding(.horizontal, 11)
+                .frame(height: 30)
+                .background(
+                    Capsule().fill(selected ? CSSThemeVariables.accentSoft(scope: scope)
+                                    : MinisTheme.color(.iconTile, scope: scope))
+                )
+                .overlay(
+                    Capsule().stroke(selected ? CSSThemeVariables.accent(scope: scope).opacity(0.35)
+                                      : Color.clear, lineWidth: 0.8)
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func send() {
+        var parts: [String] = []
+        if thumbUp {
+            parts.append("<system_runtime_feedback tag=\"quality_positive\">\n  <notice>User marked this response as helpful.</notice>\n</system_runtime_feedback>")
+        }
+        if thumbDown {
+            parts.append("<system_runtime_feedback tag=\"quality_negative\">\n  <notice>User marked this response as unhelpful.</notice>\n</system_runtime_feedback>")
+        }
+        if let selectedTag {
+            parts.append("<system_runtime_feedback tag=\"quick_tag\">\n  <directive>User tapped the feedback chip \"\(selectedTag)\" for the previous reply; adjust the next reply accordingly.</directive>\n</system_runtime_feedback>")
+        }
+        let comment = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !comment.isEmpty {
+            parts.append("<system_runtime_feedback tag=\"custom_directive\">\n  <user_comment>\(comment)</user_comment>\n</system_runtime_feedback>")
+        }
+        onSend(parts.joined(separator: "\n"))
     }
 }
