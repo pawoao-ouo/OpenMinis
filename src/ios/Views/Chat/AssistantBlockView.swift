@@ -42,32 +42,26 @@ struct AssistantBlockView: View {
     @Binding var highlightedBlockId: UUID?
     @Binding var detailBlock: AssistantBlock?
     private var isHighlighted: Bool { highlightedBlockId == block.id }
-    /// [T-message-action-card 12-06 醒醒] 长按气泡弹出的操作卡。
-    /// 以前这一排图标常驻在气泡下面，现在收进卡片：功能一个不少，平时不占地方。
-    @State private var showActionCard = false
-    @State private var actionCardText = ""
+    /// [T-message-action-card 12-07 醒醒] 长按气泡 → 聊天页顶上弹出的操作卡。
+    /// cell 里只发通知，卡片本体住在 AIChatView 的 overlay 里（要整屏压暗、
+    /// 猫站在卡片沿上，cell 自己画不出这个层级）。
     private func presentActionCard(_ text: String) {
         guard message.role == .assistant else { return }
         // 正在生成的那条别弹：流式快照会重配 cell，卡片会被一起收掉。
         // 跟旧操作条一样，只对已经完成的回复开放。
         guard onRegenerate != nil || onDeleteMessage != nil else { return }
-        actionCardText = text
-        showActionCard = true
+        var info: [String: Any] = [
+            "messageId": message.id,
+            "text": text,
+            "createdAt": message.createdAt,
+        ]
+        if let url = voiceBubbleFileURL { info["voiceFileURL"] = url }
+        info["personaName"] = SoulStore.displayName(for: SoulStore.displayPersonaId(sessionPersonaId))
+        NotificationCenter.default.post(name: .minisShowMessageActions, object: nil, userInfo: info)
     }
 
     var body: some View {
         blockContent
-            .sheet(isPresented: $showActionCard) {
-                MessageActionCard(
-                    speakText: actionCardText,
-                    voiceFileURL: voiceBubbleFileURL,
-                    onSpeak: onSpeakText,
-                    controller: speechController,
-                    onRegenerate: onRegenerate,
-                    onDelete: onDeleteMessage,
-                    onFeedback: onFeedback
-                )
-            }
     }
 
     @ViewBuilder

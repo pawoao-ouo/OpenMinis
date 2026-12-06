@@ -424,6 +424,10 @@ struct AIChatView: View {
     /// confirmation because the safe data-consistent operation removes the
     /// whole turn (its preceding user prompt + every following message).
     @State private var pendingAssistantDeleteId: UUID?
+
+    /// [T-message-action-card 12-07 醒醒] 长按气泡后由 cell 发通知过来，
+    /// 卡片在本页顶层弹（整屏压暗 + 猫站在卡片沿上）。
+    @State private var actionCardPayload: MessageActionPayload?
     /// [T-new-chat-menu-entry] Confirmation gate for "New Chat" from the "…"
     /// menu while the current session is still streaming: stopping the task is
     /// destructive enough to warrant an explicit confirm.
@@ -794,6 +798,32 @@ struct AIChatView: View {
                     }
                     .animation(.easeOut(duration: 0.28), value: vm.isLoadingSession)
                     .allowsHitTesting(false)
+                }
+                .overlay {
+                    if let payload = actionCardPayload {
+                        MessageActionOverlay(
+                            payload: payload,
+                            vm: vm,
+                            onDelete: { id in pendingAssistantDeleteId = id },
+                            onClose: { actionCardPayload = nil }
+                        )
+                        .transition(.opacity)
+                    }
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .minisShowMessageActions)) { note in
+                    guard let info = note.userInfo,
+                          let mid = info["messageId"] as? UUID,
+                          let text = info["text"] as? String else { return }
+                    // 键盘还开着就先收：卡片贴底，不能被键盘挡在后面。
+                    UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
+                                                    to: nil, from: nil, for: nil)
+                    actionCardPayload = MessageActionPayload(
+                        messageId: mid,
+                        text: text,
+                        createdAt: info["createdAt"] as? Date ?? Date(),
+                        voiceFileURL: info["voiceFileURL"] as? URL,
+                        personaName: info["personaName"] as? String ?? ""
+                    )
                 }
                 .onChange(of: vm.isLoadingSession) { newValue in
                     // [SpinnerTrace] Every transition of the
