@@ -191,7 +191,13 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
                     // 底会冲过头，落地后还得再回来。等它落地再钉一次。
                     coord.pinAfterKeyboardSettles(animated: false)
                 } else {
-                    coord.scrollToBottomNow(animated: false, smooth: coord.glideSmallStep(in: cv))
+                    // [send-bounce 12-06 醒醒] 变矮这条路下面已经有一条
+                    // glideContentDown（0.25 秒、最多 600pt）。这里再走 smooth
+                    // 就是给同一个 bounds.origin 叠第二条 additive 动画：两条
+                    // 各从旧位置播到新位置，合起来先从旧位置多冲出一整个 Δ，
+                    // 再用两倍路程滑回来——她说的「弹一下再回去」。收缩只留
+                    // glideContentDown 一条；变高没有第二条，照旧走 smooth。
+                    coord.scrollToBottomNow(animated: false, smooth: wasSmaller && coord.glideSmallStep(in: cv))
                 }
                 // [T-send-composer-shrink-absorb] A shrink no appended row
                 // absorbed (composer collapsed with nothing new below it):
@@ -3030,7 +3036,11 @@ extension CollectionViewMessageListV3 {
                     return
                 }
                 guard !self.isAnimatingScrollToBottom else { return }
-                self.scrollToBottomNow(animated: true)
+                // [send-bounce 12-06 醒醒] 已经贴底就别再起一段动画：发送那次
+                // 焦点收起也会走到这里，原来无论差多少都 setContentOffset
+                // (animated:)，白白多一段 0.3 秒后才开始的滑动，正好和
+                // 380ms 后输入栏高度提交撞在一起。差 1pt 以内就什么都不做。
+                self.scrollToBottomIfNotThere(animated: true)
             }
         }
 
@@ -5222,8 +5232,21 @@ extension CollectionViewMessageListV3 {
             guard maxOff > 0 else { return }
             let target = CGPoint(x: 0, y: maxOff)
             if animated {
+                // [scroll-guard 12-06 醒醒] 这个开关和两个 generation 以前
+                // 只被读、从来没被写过，四条「动画进行中先别改坐标」的守卫
+                // 全是死代码——动画还在走，别的 pin 就直接把 offset 写掉，
+                // 看起来又是一下弹。现在真的置上，并配一个兜底：动画被打断
+                // 时 didEnd 可能不来，0.6 秒后自己放行。
+                scrollToBottomGeneration &+= 1
+                animatedScrollGeneration = scrollToBottomGeneration
+                isAnimatingScrollToBottom = true
+                let startedGeneration = scrollToBottomGeneration
                 cv.setContentOffset(target, animated: true)
                 DispatchQueue.main.async { [weak self] in self?.syncScrollFlags() }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                    guard let self, self.scrollToBottomGeneration == startedGeneration else { return }
+                    self.isAnimatingScrollToBottom = false
+                }
             } else {
                 if smooth {
                     glideOffset(to: maxOff, in: cv)
