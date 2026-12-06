@@ -801,29 +801,17 @@ struct AIChatView: View {
                 }
                 .overlay {
                     if let payload = actionCardPayload {
-                        MessageActionOverlay(
-                            payload: payload,
-                            vm: vm,
-                            onDelete: { id in pendingAssistantDeleteId = id },
-                            onClose: { actionCardPayload = nil }
-                        )
-                        .transition(.opacity)
+                        MessageActionOverlay(request: payload,
+                                             onClose: { actionCardPayload = nil })
+                            .transition(.opacity)
                     }
                 }
                 .onReceive(NotificationCenter.default.publisher(for: .minisShowMessageActions)) { note in
-                    guard let info = note.userInfo,
-                          let mid = info["messageId"] as? UUID,
-                          let text = info["text"] as? String else { return }
+                    guard let req = note.object as? MessageActionPayload else { return }
                     // 键盘还开着就先收：卡片贴底，不能被键盘挡在后面。
                     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
                                                     to: nil, from: nil, for: nil)
-                    actionCardPayload = MessageActionPayload(
-                        messageId: mid,
-                        text: text,
-                        createdAt: info["createdAt"] as? Date ?? Date(),
-                        voiceFileURL: info["voiceFileURL"] as? URL,
-                        personaName: info["personaName"] as? String ?? ""
-                    )
+                    actionCardPayload = req
                 }
                 .onChange(of: vm.isLoadingSession) { newValue in
                     // [SpinnerTrace] Every transition of the

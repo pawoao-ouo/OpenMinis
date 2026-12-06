@@ -2,35 +2,66 @@ import SwiftUI
 import UIKit
 import Combine
 
-// MARK: - 消息操作卡（长按 AI 气泡）
+// MARK: - 消息操作卡（长按气泡）
 //
-// [T-message-action-card 12-07 醒醒] 第二版：长按气泡，整屏压暗、卡片从底部
-// 弹上来，语音卡那只小猫站在卡片沿上。五个动作一排放：播放 / 重新回答 /
-// 复制 / 反馈 / 删除。
+// [T-message-action-card 12-07 醒醒] 长按任意气泡（AI / 我的）→ 底部弹同一张
+// 卡片：引用行 + 一排/两排实心图标。语音卡那只小猫站在卡片沿上。
 //
-// 颜色全部走 TS 主题变量（sheet = chat 作用域），猫固定黑（跟语音卡同一只，
-// 只留两只白眼睛）。不新增一套色板。
+// 12-07 二改（她看完真机视频）：
+//   • 去掉全屏压暗——屏幕不再发灰/闪。
+//   • 卡片 0.34s 收住，猫和按钮几乎同时出来，不再拖 0.7 秒。
+//   • 补底部安全区，按钮不再贴着 Home 条。
+//   • 按钮加轻震 + 回弹；播放/复制/重答/删除各配小动作。
+//
+// 颜色全走主题变量（sheet = chat 作用域），猫固定黑，只留两只白眼睛。
 
 extension Notification.Name {
-    /// 气泡长按 → 请求打开操作卡。userInfo: messageId / text / createdAt /
-    /// voiceFileURL / personaName。
+    /// 气泡长按 → 请求打开操作卡。object 是 MessageActionPayload。
     static let minisShowMessageActions = Notification.Name("minis.showMessageActions")
 }
 
-struct MessageActionPayload {
+/// 一次长按请求。assistant 用播放/重答/反馈/删除，user 用编辑/重发/删除/
+/// 更多（从这里删、压缩、撤回、截图）。闭包由气泡那一侧原样带过来。
+final class MessageActionPayload: NSObject {
+    enum Role { case assistant, user }
+
+    let role: Role
     let messageId: UUID
     let text: String
     let createdAt: Date
-    let voiceFileURL: URL?
     let personaName: String
+    let voiceFileURL: URL?
+    let isQueued: Bool
+
+    var onSpeak: ((String) -> Void)?
+    var onTogglePause: (() -> Void)?
+    var onRegenerate: (() -> Void)?
+    var onDeleteAssistant: (() -> Void)?
+    var onFeedback: ((String) -> Void)?
+    var onEdit: (() -> Void)?
+    var onRetry: (() -> Void)?
+    var onDeleteSingle: (() -> Void)?
+    var onDeleteFrom: (() -> Void)?
+    var onCompact: (() -> Void)?
+    var onWithdraw: (() -> Void)?
+    var onCopyScreenshot: (() -> Void)?
+
+    init(role: Role, messageId: UUID, text: String, createdAt: Date,
+         personaName: String, voiceFileURL: URL? = nil, isQueued: Bool = false) {
+        self.role = role
+        self.messageId = messageId
+        self.text = text
+        self.createdAt = createdAt
+        self.personaName = personaName
+        self.voiceFileURL = voiceFileURL
+        self.isQueued = isQueued
+    }
 }
 
 // MARK: - 遮罩 + 卡片
 
 struct MessageActionOverlay: View {
-    let payload: MessageActionPayload
-    let vm: AIChatViewModel
-    var onDelete: (UUID) -> Void
+    let request: MessageActionPayload
     var onClose: () -> Void
 
     @State private var shown = false
@@ -40,6 +71,8 @@ struct MessageActionOverlay: View {
     @State private var spinning = false
     @State private var showFeedback = false
     @State private var catLanded = false
+    @State private var confirmSingle = false
+    @State private var confirmFrom = false
 
     @ObservedObject private var output = VoiceOutputState.shared
     @ObservedObject private var player = GlobalAudioPlayer.shared
@@ -47,10 +80,10 @@ struct MessageActionOverlay: View {
     private let scope = ThemeColorLayer.sheet
     private let catInk = Color(red: 0x1D / 255, green: 0x1B / 255, blue: 0x19 / 255)
 
-    private var filePlaying: Bool { player.isPlaying && player.activeFileURL == payload.voiceFileURL }
-    private var filePaused: Bool { !player.isPlaying && player.isLoaded && player.activeFileURL == payload.voiceFileURL }
-    private var ttsPlaying: Bool { payload.voiceFileURL == nil && output.isReadingAloud && !output.isPausedOrHeld }
-    private var ttsPaused: Bool { payload.voiceFileURL == nil && output.isPausedOrHeld }
+    private var filePlaying: Bool { player.isPlaying && player.activeFileURL == request.voiceFileURL }
+    private var filePaused: Bool { !player.isPlaying && player.isLoaded && player.activeFileURL == request.voiceFileURL }
+    private var ttsPlaying: Bool { request.voiceFileURL == nil && output.isReadingAloud && !output.isPausedOrHeld }
+    private var ttsPaused: Bool { request.voiceFileURL == nil && output.isPausedOrHeld }
 
     private var playTitle: String {
         if filePlaying || ttsPlaying { return "暂停" }
@@ -63,30 +96,46 @@ struct MessageActionOverlay: View {
         return "speaker.wave.2.fill"
     }
 
+    private var bottomSafe: CGFloat {
+        (UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            .flatMap(\.windows).first(where: \.isKeyWindow)?.safeAreaInsets.bottom) ?? 0
+    }
+
     var body: some View {
         ZStack(alignment: .bottom) {
-            Color.black
-                .opacity(shown ? 0.34 : 0)
+            // 只留一个透明的点击收卡层，不再压暗屏幕。
+            Color.black.opacity(0.001)
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
                 .onTapGesture { close() }
-                .animation(.easeOut(duration: 0.26), value: shown)
 
             card
+                .frame(maxWidth: 520)
                 .padding(.horizontal, 12)
-                .safeAreaPadding(.bottom, 10)
-                .offset(y: shown ? dragY : 520)
-                .animation(.spring(response: 0.52, dampingFraction: 0.86), value: shown)
+                .padding(.bottom, max(bottomSafe, 12) + 8)
+                .offset(y: shown ? dragY : 480)
+                .animation(.spring(response: 0.34, dampingFraction: 0.88), value: shown)
         }
         .onAppear {
-            withAnimation(.spring(response: 0.52, dampingFraction: 0.86)) { shown = true }
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) { shown = true }
         }
         .sheet(isPresented: $showFeedback) {
-            ChatFeedbackSheet { text in vm.addFeedbackDirective(text) }
+            ChatFeedbackSheet { text in request.onFeedback?(text) }
+        }
+        .confirmationDialog("删除这条消息？", isPresented: $confirmSingle, titleVisibility: .visible) {
+            Button("删除", role: .destructive) { request.onDeleteSingle?() }
+            Button("取消", role: .cancel) {}
+        }
+        .confirmationDialog("从这里往下全删？", isPresented: $confirmFrom, titleVisibility: .visible) {
+            Button("全部删除", role: .destructive) { request.onDeleteFrom?() }
+            Button("取消", role: .cancel) {}
         }
     }
 
     // MARK: 卡片本体
+
+    private var tiles: [TileSpec] { makeTiles() }
+    private var columns: Int { request.role == .user ? 4 : min(max(tiles.count, 1), 5) }
 
     private var card: some View {
         VStack(spacing: 0) {
@@ -105,29 +154,20 @@ struct MessageActionOverlay: View {
                 .frame(height: 0.5)
                 .padding(.horizontal, 18)
 
-            HStack(spacing: 2) {
-                tile(index: 0, title: playTitle, symbol: playSymbol, accent: true) { togglePlay() }
-                tile(index: 1, title: "重新回答", symbol: "arrow.clockwise") {
-                    spinning = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { close() }
-                    vm.regenerateAssistantMessage(payload.messageId)
-                }
-                tile(index: 2, title: copyDone ? "已复制" : "复制",
-                     symbol: copyDone ? "checkmark" : "doc.on.doc.fill") { copyText() }
-                tile(index: 3, title: "反馈", symbol: "text.bubble.fill") { showFeedback = true }
-                tile(index: 4, title: "删除", symbol: "trash.fill", danger: true) {
-                    close()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { onDelete(payload.messageId) }
+            LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 2), count: columns),
+                      spacing: 4) {
+                ForEach(Array(tiles.enumerated()), id: \.offset) { index, tile in
+                    tileButton(tile, index: index)
                 }
             }
             .padding(.horizontal, 6)
-            .padding(.top, 6)
+            .padding(.top, 8)
             .padding(.bottom, 14)
         }
         .background(
             RoundedRectangle(cornerRadius: 30, style: .continuous)
                 .fill(CSSThemeVariables.card(scope: scope))
-                .shadow(color: .black.opacity(0.18), radius: 28, x: 0, y: -10)
+                .shadow(color: .black.opacity(0.22), radius: 30, x: 0, y: -12)
         )
         .overlay(alignment: .topLeading) {
             VoiceCatMascot(ink: catInk)
@@ -135,7 +175,7 @@ struct MessageActionOverlay: View {
                 .offset(x: 46, y: -58)
                 .opacity(catLanded ? 1 : 0)
                 .scaleEffect(catLanded ? 1 : 0.86, anchor: .bottom)
-                .animation(.spring(response: 0.55, dampingFraction: 0.6).delay(0.12), value: catLanded)
+                .animation(.spring(response: 0.45, dampingFraction: 0.6).delay(0.04), value: catLanded)
                 .allowsHitTesting(false)
         }
         .gesture(dragGesture)
@@ -148,10 +188,10 @@ struct MessageActionOverlay: View {
                 Circle()
                     .fill(CSSThemeVariables.accent(scope: scope))
                     .frame(width: 5, height: 5)
-                Text(payload.personaName)
+                Text(request.personaName)
                     .font(ChatFont.font(10.5, weight: .semibold))
                     .foregroundStyle(CSSThemeVariables.textDim(scope: scope))
-                Text(payload.createdAt, format: .dateTime.hour().minute())
+                Text(request.createdAt, format: .dateTime.hour().minute())
                     .font(ChatFont.font(10.5))
                     .foregroundStyle(CSSThemeVariables.textDim(scope: scope).opacity(0.8))
             }
@@ -165,38 +205,115 @@ struct MessageActionOverlay: View {
     }
 
     private var quote: String {
-        let trimmed = payload.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmed = request.text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return "" }
         return trimmed.count > 42 ? String(trimmed.prefix(42)) + "…" : trimmed
     }
 
     // MARK: 动作格
 
-    private func tile(index: Int, title: String, symbol: String,
-                      accent: Bool = false, danger: Bool = false,
-                      action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+    private struct TileSpec: Identifiable {
+        let id = UUID()
+        let title: String
+        let symbol: String
+        var accent = false
+        var danger = false
+        var spin = false
+        let action: () -> Void
+    }
+
+    private func makeTiles() -> [TileSpec] {
+        var list: [TileSpec] = []
+        if request.role == .assistant {
+            list.append(TileSpec(title: playTitle, symbol: playSymbol, accent: true) { togglePlay() })
+            if let onRegenerate = request.onRegenerate {
+                list.append(TileSpec(title: "重新回答", symbol: "arrow.clockwise", spin: true) {
+                    spinning = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.34) {
+                        close()
+                        onRegenerate()
+                    }
+                })
+            }
+            list.append(TileSpec(title: copyDone ? "已复制" : "复制",
+                                 symbol: copyDone ? "checkmark" : "doc.on.doc.fill") { copyText() })
+            if request.onFeedback != nil {
+                list.append(TileSpec(title: "反馈", symbol: "text.bubble.fill") { showFeedback = true })
+            }
+            if let onDelete = request.onDeleteAssistant {
+                list.append(TileSpec(title: "删除", symbol: "trash.fill", danger: true) {
+                    close()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { onDelete() }
+                })
+            }
+            return list
+        }
+
+        // 我的消息
+        list.append(TileSpec(title: copyDone ? "已复制" : "复制",
+                             symbol: copyDone ? "checkmark" : "doc.on.doc.fill") { copyText() })
+        if let onEdit = request.onEdit {
+            list.append(TileSpec(title: "编辑", symbol: "square.and.pencil") {
+                close(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onEdit() }
+            })
+        }
+        if let onRetry = request.onRetry {
+            list.append(TileSpec(title: "重发", symbol: "arrow.clockwise") {
+                close(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onRetry() }
+            })
+        }
+        if request.onDeleteSingle != nil {
+            list.append(TileSpec(title: "删除", symbol: "trash.fill", danger: true) { confirmSingle = true })
+        }
+        if request.onDeleteFrom != nil {
+            list.append(TileSpec(title: "从这里删", symbol: "trash.slash.fill", danger: true) { confirmFrom = true })
+        }
+        if let onCompact = request.onCompact {
+            list.append(TileSpec(title: "压缩以上", symbol: "arrow.down.right.and.arrow.up.left") {
+                close(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onCompact() }
+            })
+        }
+        if request.isQueued, let onWithdraw = request.onWithdraw {
+            list.append(TileSpec(title: "撤回", symbol: "arrow.uturn.backward") {
+                close(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onWithdraw() }
+            })
+        }
+        if let onCopyScreenshot = request.onCopyScreenshot {
+            list.append(TileSpec(title: "复制截图", symbol: "camera.viewfinder") {
+                close(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onCopyScreenshot() }
+            })
+        }
+        return list
+    }
+
+    private func tileButton(_ tile: TileSpec, index: Int) -> some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            tile.action()
+        } label: {
             VStack(spacing: 6) {
                 ZStack {
                     Circle()
-                        .fill(accent ? CSSThemeVariables.accentSoft(scope: scope)
-                              : (danger ? MinisTheme.color(.destructive, scope: scope).opacity(0.14)
+                        .fill(tile.accent ? CSSThemeVariables.accentSoft(scope: scope)
+                              : (tile.danger ? MinisTheme.color(.destructive, scope: scope).opacity(0.14)
                                  : MinisTheme.color(.iconTile, scope: scope)))
                         .frame(width: 42, height: 42)
-                    Image(systemName: symbol)
+                    Image(systemName: tile.symbol)
                         .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(danger
+                        .foregroundStyle(tile.danger
                                          ? MinisTheme.color(.destructive, scope: scope)
-                                         : (accent ? CSSThemeVariables.accent(scope: scope)
+                                         : (tile.accent ? CSSThemeVariables.accent(scope: scope)
                                             : CSSThemeVariables.textMain(scope: scope)))
                         .contentTransition(.symbolEffect(.replace))
+                        .rotationEffect(.degrees(tile.spin && spinning ? 360 : 0))
+                        .animation(.easeInOut(duration: 0.5), value: spinning)
                 }
-                Text(title)
+                Text(tile.title)
                     .font(ChatFont.font(10.5))
-                    .foregroundStyle(danger ? MinisTheme.color(.destructive, scope: scope)
+                    .foregroundStyle(tile.danger ? MinisTheme.color(.destructive, scope: scope)
                                      : CSSThemeVariables.textDim(scope: scope))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .minimumScaleFactor(0.75)
             }
             .frame(maxWidth: .infinity)
             .padding(.vertical, 4)
@@ -204,15 +321,15 @@ struct MessageActionOverlay: View {
         }
         .buttonStyle(TilePressStyle())
         .opacity(shown ? 1 : 0)
-        .offset(y: shown ? 0 : 7)
-        .animation(.spring(response: 0.5, dampingFraction: 0.82)
-                    .delay(0.04 + Double(index) * 0.028), value: shown)
+        .offset(y: shown ? 0 : 6)
+        .animation(.spring(response: 0.4, dampingFraction: 0.82)
+                    .delay(0.02 + Double(index) * 0.012), value: shown)
     }
 
     // MARK: 动作
 
     private func togglePlay() {
-        if let url = payload.voiceFileURL {
+        if let url = request.voiceFileURL {
             if filePlaying || filePaused {
                 player.togglePlayPause()
             } else if FileManager.default.fileExists(atPath: url.path) {
@@ -223,23 +340,22 @@ struct MessageActionOverlay: View {
             return
         }
         if ttsPlaying || ttsPaused {
-            vm.toggleSpeechPause()
+            request.onTogglePause?()
         } else {
             speak()
         }
     }
 
     private func speak() {
-        vm.stopSpeech()
-        vm.speakText(payload.text)
+        request.onSpeak?(request.text)
     }
 
     private func copyText() {
-        UIPasteboard.general.string = payload.text
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.6)) { copyDone = true }
+        UIPasteboard.general.string = request.text
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.6)) { copyDone = true }
         MinisToast.show(AppLocalized("Copied", comment: "Message action card: copied toast"),
                         systemImage: "doc.on.doc")
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.3) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
             withAnimation(.easeOut(duration: 0.2)) { copyDone = false }
         }
     }
@@ -256,14 +372,14 @@ struct MessageActionOverlay: View {
                 if value.translation.height > 90 || value.predictedEndTranslation.height > 220 {
                     close()
                 } else {
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) { dragY = 0 }
+                    withAnimation(.spring(response: 0.36, dampingFraction: 0.8)) { dragY = 0 }
                 }
             }
     }
 
     private func close() {
-        withAnimation(.easeIn(duration: 0.2)) { shown = false }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.24) { onClose() }
+        withAnimation(.easeIn(duration: 0.18)) { shown = false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onClose() }
     }
 }
 
@@ -272,16 +388,14 @@ struct MessageActionOverlay: View {
 private struct TilePressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.92 : 1)
-            .opacity(configuration.isPressed ? 0.85 : 1)
-            .animation(.spring(response: 0.28, dampingFraction: 0.7), value: configuration.isPressed)
+            .scaleEffect(configuration.isPressed ? 0.94 : 1)
+            .opacity(configuration.isPressed ? 0.88 : 1)
+            .animation(.spring(response: 0.2, dampingFraction: 0.7), value: configuration.isPressed)
     }
 }
 
 // MARK: - 猫（复用语音卡的矢量）
 
-/// 语音卡那只站着的黑猫，只留两只白眼睛。路径来自 VoiceCatArt，
-/// 画布按 HTML 的 crop（viewBox 0 -80 1202 835）等比缩放。
 struct VoiceCatMascot: View {
     var ink: Color = Color(red: 0x1D / 255, green: 0x1B / 255, blue: 0x19 / 255)
     @Environment(\.colorScheme) private var scheme
@@ -293,7 +407,6 @@ struct VoiceCatMascot: View {
             let t = CGAffineTransform(a: -s, b: 0, c: 0, d: s, tx: size.width, ty: 80 * s)
             let body = Path(VoiceCatArt.body().cgPath).applying(t)
             ctx.fill(body, with: .color(ink))
-            // 深色主题上黑猫会贴住卡面，给一道极淡的描边留住轮廓。
             if scheme == .dark {
                 ctx.stroke(body, with: .color(.white.opacity(0.10)), lineWidth: 0.8)
             }

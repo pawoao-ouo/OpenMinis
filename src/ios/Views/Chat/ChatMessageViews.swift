@@ -685,85 +685,28 @@ struct ChatMessageRow: View {
             }
             .modifier(MinisOpenURLHandler())
             .contentShape(Rectangle())
-            // [T-ios-usermsg-contextmenu-preview-shape] The hit-test shape above
-            // stays a full Rectangle (so the whole row is long-pressable), but
-            // the context-menu PREVIEW must clip to the bubble's rounded shape —
-            // otherwise the lifted preview shows square corners while the bubble
-            // is RoundedRectangle(cornerRadius: 16). iOS 16+ lets us specify the
-            // preview clip shape independently from the interaction shape.
-            .contentShape(.contextMenuPreview, MinisThemeShape.userBubble)
-            .contextMenu {
-                Button {
-                    UIPasteboard.general.string = message.content
-                } label: {
-                    Label("Copy", systemImage: "doc.on.doc")
-                }
-                if let onCopyScreenshot {
-                    Button {
-                        onCopyScreenshot()
-                    } label: {
-                        Label(AppLocalized("Copy Screenshot"), systemImage: "camera.viewfinder")
-                    }
-                }
-                if let onEdit {
-                    Button {
-                        onEdit()
-                    } label: {
-                        Label("Edit", systemImage: "square.and.pencil")
-                    }
-                }
-                if let onRetry {
-                    Button {
-                        onRetry()
-                    } label: {
-                        Label("Retry", systemImage: "arrow.counterclockwise")
-                    }
-                }
-                // [T-composer-queue-withdraw] 排队消息的撤回只在这里：气泡边
-                // 不再挂红叉（长得像第二个停止键）。状态只看气泡右上角那颗
-                // 6pt 小圆点（灰=等注入/蓝=送达中）。
-                if message.isQueued, let onWithdraw {
-                    Button(role: .destructive) {
-                        onWithdraw()
-                    } label: {
-                        Label(AppLocalized("撤回排队消息"), systemImage: "arrow.uturn.backward")
-                    }
-                }
-                if onDeleteFrom != nil || onCompact != nil {
-                    Divider()
-                }
-                // [T-chat-single-delete 10-20] Two distinct deletes, because
-                // "delete this message" and "delete everything from here down"
-                // are different intentions and used to be one action:
-                //   • Delete This Message — removes just this row; the replies
-                //     after it stay.
-                //   • Delete From Here — removes this row and every message
-                //     after it.
-                if let onDeleteSingle {
-                    Button(role: .destructive) {
-                        showDeleteSingleConfirm = true
-                    } label: {
-                        Label(AppLocalized("Delete This Message"), systemImage: "trash")
-                    }
-                }
-                if onDeleteFrom != nil {
-                    Button(role: .destructive) {
-                        showDeleteFromConfirm = true
-                    } label: {
-                        Label("Delete From Here", systemImage: "trash.fill")
-                    }
-                }
-                if let onCompact {
-                    Button(role: .destructive) {
-                        onCompact()
-                    } label: {
-                        Label("Compact Above", systemImage: "arrow.down.right.and.arrow.up.left")
-                    }
-                }
-            } preview: {
-                // [T-ios-longpress-menu-preview-background] Opaque card so the
-                // long-press preview isn't transparent (see MessageContextMenuPreview).
-                MessageContextMenuPreview(text: message.content)
+            // [T-message-action-card 12-07 醒醒] 我的气泡也走同一张操作卡：
+            // 长按不再弹系统菜单，改成发请求给聊天页顶层的卡片。
+            .contentShape(Rectangle())
+            .onLongPressGesture(minimumDuration: 0.4) {
+                let name = appearanceStudio.userDisplayName.isEmpty
+                    ? AppLocalized("我") : appearanceStudio.userDisplayName
+                let req = MessageActionPayload(
+                    role: .user,
+                    messageId: message.id,
+                    text: message.content,
+                    createdAt: message.createdAt,
+                    personaName: name,
+                    isQueued: message.isQueued
+                )
+                req.onEdit = onEdit
+                req.onRetry = onRetry
+                req.onDeleteSingle = onDeleteSingle
+                req.onDeleteFrom = onDeleteFrom
+                req.onCompact = onCompact
+                req.onWithdraw = onWithdraw
+                req.onCopyScreenshot = onCopyScreenshot
+                NotificationCenter.default.post(name: .minisShowMessageActions, object: req)
             }
 
             // [bubble-packs] Name in the row (between bubble and

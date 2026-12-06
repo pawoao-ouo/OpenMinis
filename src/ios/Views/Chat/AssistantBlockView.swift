@@ -50,14 +50,20 @@ struct AssistantBlockView: View {
         // 正在生成的那条别弹：流式快照会重配 cell，卡片会被一起收掉。
         // 跟旧操作条一样，只对已经完成的回复开放。
         guard onRegenerate != nil || onDeleteMessage != nil else { return }
-        var info: [String: Any] = [
-            "messageId": message.id,
-            "text": text,
-            "createdAt": message.createdAt,
-        ]
-        if let url = voiceBubbleFileURL { info["voiceFileURL"] = url }
-        info["personaName"] = SoulStore.displayName(for: SoulStore.displayPersonaId(sessionPersonaId))
-        NotificationCenter.default.post(name: .minisShowMessageActions, object: nil, userInfo: info)
+        let req = MessageActionPayload(
+            role: .assistant,
+            messageId: message.id,
+            text: text,
+            createdAt: message.createdAt,
+            personaName: SoulStore.displayName(for: SoulStore.displayPersonaId(sessionPersonaId)),
+            voiceFileURL: voiceBubbleFileURL
+        )
+        req.onSpeak = onSpeakText
+        req.onTogglePause = { speechController?.toggleSpeechPause() }
+        req.onRegenerate = onRegenerate
+        req.onDeleteAssistant = onDeleteMessage
+        req.onFeedback = onFeedback
+        NotificationCenter.default.post(name: .minisShowMessageActions, object: req)
     }
 
     var body: some View {
