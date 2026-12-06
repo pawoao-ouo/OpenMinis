@@ -426,8 +426,24 @@ struct AIChatView: View {
     @State private var pendingAssistantDeleteId: UUID?
 
     /// [T-message-action-card 12-07 醒醒] 长按气泡后由 cell 发通知过来，
-    /// 卡片在本页顶层弹（整屏压暗 + 猫站在卡片沿上）。
-    @State private var actionCardPayload: MessageActionPayload?
+    /// 卡片在本页顶层弹（和加号抽屉同一套系统 sheet，猫站在卡片沿上）。
+    /// 反馈弹窗也走这一张 sheet：用枚举串行，避免两个 .sheet 抢同一帧。
+    private enum ChatPresentation: Identifiable {
+        case actions(MessageActionPayload)
+        case feedback(MessageActionPayload)
+
+        var id: String {
+            switch self {
+            case .actions(let payload): return "actions-\(payload.id.uuidString)"
+            case .feedback(let payload): return "feedback-\(payload.id.uuidString)"
+            }
+        }
+    }
+
+    @State private var chatSheet: ChatPresentation?
+    /// 反馈请求先挂在这里：等操作卡的 sheet 真正收干净（onDismiss）再弹，
+    /// 同一帧起两个 sheet 系统会吞掉第二个。
+    @State private var pendingFeedback: MessageActionPayload?
     /// [T-new-chat-menu-entry] Confirmation gate for "New Chat" from the "…"
     /// menu while the current session is still streaming: stopping the task is
     /// destructive enough to warrant an explicit confirm.
@@ -557,7 +573,7 @@ struct AIChatView: View {
             || callbackDetailTarget != nil || helperSheetTarget != nil
             || showVoiceSettingsSheet
             || showKernelLogs
-            || actionCardPayload != nil
+            || chatSheet != nil
     }
 
     /// Tracks whether this ChatView is the currently visible screen.
@@ -805,7 +821,14 @@ struct AIChatView: View {
                     // 键盘还开着就先收：卡片贴底，不能被键盘挡在后面。
                     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
                                                     to: nil, from: nil, for: nil)
-                    actionCardPayload = req
+                    chatSheet = .actions(req)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: .minisShowMessageFeedback)) { note in
+                    guard let req = note.object as? MessageActionPayload else { return }
+                    // 操作卡正在收，同一帧不能起第二个 sheet；先记下来，
+                    // 等 onDismiss 真正收干净再弹。
+                    pendingFeedback = req
+                    chatSheet = nil
                 }
                 .onChange(of: vm.isLoadingSession) { newValue in
                     // [SpinnerTrace] Every transition of the
@@ -1788,11 +1811,21 @@ struct AIChatView: View {
         .environmentObject(vm)
         // [T-message-action-card 12-07 醒醒] 操作卡改成和加号抽屉同一套：系统 sheet
         // 弹出（从底部滑上来、可下拉收起），不再自己拿 offset 做动画。
-        .sheet(item: $actionCardPayload) { payload in
-            MessageActionSheet(request: payload, onClose: { actionCardPayload = nil })
-                .presentationDetents([.height(payload.sheetHeight)])
-                .presentationDragIndicator(.hidden)
-                .presentationBackground(.clear)
+        .sheet(item: $chatSheet, onDismiss: {
+            if let req = pendingFeedback {
+                pendingFeedback = nil
+                chatSheet = .feedback(req)
+            }
+        }) { item in
+            switch item {
+            case .actions(let payload):
+                MessageActionSheet(request: payload, onClose: { chatSheet = nil })
+                    .presentationDetents([.height(payload.sheetHeight)])
+                    .presentationDragIndicator(.hidden)
+                    .presentationBackground(.clear)
+            case .feedback(let payload):
+                MessageFeedbackSheet(request: payload, onClose: { chatSheet = nil })
+            }
         }
     }
 

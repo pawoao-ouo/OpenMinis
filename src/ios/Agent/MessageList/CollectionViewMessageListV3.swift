@@ -293,9 +293,6 @@ private struct BridgedAssistantBlockV3: View {
     @ObservedObject var message: ChatMessage
     @ObservedObject var bridge: CellStateBridgeV2
     var maxWidth: CGFloat
-    /// [T-ai-bubble-avatar 12-07 醒醒] 这条回复的第一格才画头像，其余格子留
-    /// 同宽空列，保证所有块和气泡左边对齐。
-    var showsAvatar: Bool = false
     var onOpenSoulSettings: (() -> Void)?
 
     private var blockAccessibilityId: String {
@@ -318,35 +315,35 @@ private struct BridgedAssistantBlockV3: View {
         }
     }
 
+    private var isTextBlock: Bool {
+        if case .text = block.kind { return true }
+        return false
+    }
+
+    /// [T-ai-bubble-avatar 12-07 醒醒] 这条文字块是不是本回复的第一个有内容的
+    /// 文字气泡。放在视图里实时算：流式第一段文字到达时头像自己出来，不依赖
+    /// cell 重新配置。
+    private var showsAvatar: Bool {
+        guard case .text = block.kind else { return false }
+        guard let first = message.blocks.first(where: {
+            if case .text = $0.kind { return !$0.content.isEmpty }
+            return false
+        }) else { return false }
+        return first.id == block.id
+    }
+
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            assistantAvatarColumn
-            AssistantBlockView(
-                block: block,
-                message: message,
-                isActiveMessage: bridge.isActiveMessage,
-                commandStartTime: bridge.isActiveMessage ? bridge.commandStartTime : nil,
-                onStop: bridge.isActiveMessage ? bridge.onStop : nil,
-                onTapBlank: { _ in
-                    toggleUsage()
-                },
-                onCopyScreenshot: { bridge.onCopyScreenshot?() },
-                // [T-selection-menu-minis-tts] Selection-menu TTS: whole-reply
-                // replay is suppressed while this reply is still streaming (same
-                // rule as the overlay context menu); Read Selection stays available.
-                onReadAloud: bridge.isStreaming ? nil : bridge.onReadAloud,
-                onSpeakText: bridge.onSpeakText,
-                speechController: bridge.isStreaming ? nil : bridge.speechController,
-                voiceBubbleFileURL: bridge.voiceBubbleFileURL,
-                sessionPersonaId: bridge.sessionPersonaId,
-                onRegenerate: bridge.isStreaming ? nil : bridge.onRegenerate,
-                onDeleteMessage: bridge.isStreaming ? nil : bridge.onDeleteMessage,
-                onFeedback: bridge.isStreaming ? nil : bridge.onFeedback,
-                browserPool: bridge.browserPool,
-                toolSnapshots: bridge.toolSnapshots,
-                highlightedBlockId: .constant(nil),
-                detailBlock: $bridge.detailBlock
-            )
+        Group {
+            // [T-ai-bubble-avatar 12-07 醒醒] 头像只给"话"：文字块左边留头像列；
+            // thinking / 工具 / info 是全宽分割线，不缩进、不挂头像。
+            if isTextBlock {
+                HStack(alignment: .top, spacing: 10) {
+                    assistantAvatarColumn
+                    blockContent
+                }
+            } else {
+                blockContent
+            }
         }
         .frame(maxWidth: maxWidth > 0 ? maxWidth : nil, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -412,7 +409,37 @@ private struct BridgedAssistantBlockV3: View {
         }
     }
 
-    /// 头像列：只有这一轮的第一格画头像；后面的块留同宽透明列。
+    private var blockContent: some View {
+        AssistantBlockView(
+            block: block,
+            message: message,
+            isActiveMessage: bridge.isActiveMessage,
+            commandStartTime: bridge.isActiveMessage ? bridge.commandStartTime : nil,
+            onStop: bridge.isActiveMessage ? bridge.onStop : nil,
+            onTapBlank: { _ in
+                toggleUsage()
+            },
+            onCopyScreenshot: { bridge.onCopyScreenshot?() },
+            // [T-selection-menu-minis-tts] Selection-menu TTS: whole-reply
+            // replay is suppressed while this reply is still streaming (same
+            // rule as the overlay context menu); Read Selection stays available.
+            onReadAloud: bridge.isStreaming ? nil : bridge.onReadAloud,
+            onSpeakText: bridge.onSpeakText,
+            speechController: bridge.isStreaming ? nil : bridge.speechController,
+            voiceBubbleFileURL: bridge.voiceBubbleFileURL,
+            sessionPersonaId: bridge.sessionPersonaId,
+            onRegenerate: bridge.isStreaming ? nil : bridge.onRegenerate,
+            onDeleteMessage: bridge.isStreaming ? nil : bridge.onDeleteMessage,
+            onFeedback: bridge.isStreaming ? nil : bridge.onFeedback,
+            browserPool: bridge.browserPool,
+            toolSnapshots: bridge.toolSnapshots,
+            highlightedBlockId: .constant(nil),
+            detailBlock: $bridge.detailBlock
+        )
+    }
+
+    /// 头像列：这条回复的第一个文字气泡画头像；同一条回复后面的文字块留同宽
+    /// 透明列，保证话都在同一条列上。
     @ViewBuilder
     private var assistantAvatarColumn: some View {
         if showsAvatar {
@@ -530,7 +557,8 @@ private struct BridgedAssistantFooterV3: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .frame(maxWidth: maxWidth > 0 ? maxWidth : nil, alignment: .leading)
         .frame(maxWidth: .infinity)
-        .padding(.horizontal, hasFooterContent ? 16 : 0)
+        .padding(.leading, hasFooterContent ? 16 + MinisThemeShape.avatarSize + 10 : 0)
+        .padding(.trailing, hasFooterContent ? 16 : 0)
         .padding(.vertical, hasFooterContent ? 2 : 0)
         .opacity(message.isCompactedHistory ? 0.5 : 1.0)
         .accessibilityIdentifier("assistantFooter")
@@ -1334,23 +1362,6 @@ extension CollectionViewMessageListV3 {
         private var cellConfigCount: Int = 0
         private var firstCellConfigTime: CFAbsoluteTime = 0
 
-        /// [T-ai-bubble-avatar 12-07 醒醒] 头像只挂在每条回复的第一格上（和我的
-        /// 气泡对称：头像→气泡）。零高的 header 条目要跳过，不然每条都会被判成
-        /// "前面还有同一条消息的格子"。
-        private func isFirstVisibleCell(of messageId: UUID, at indexPath: IndexPath) -> Bool {
-            guard indexPath.item < previousSnapshotIds.count else { return true }
-            var i = indexPath.item - 1
-            while i >= 0 {
-                // header 零高；时间胶囊虽然借了这一条的 id，但不是回复内容本身，
-                // 两个都要跳过，否则每条都会被判成"不是第一格"。
-                if case .assistantHeader = previousSnapshotIds[i] { i -= 1; continue }
-                if case .timeDivider = previousSnapshotIds[i] { i -= 1; continue }
-                break
-            }
-            guard i >= 0 else { return true }
-            return Self.messageId(of: previousSnapshotIds[i]) != messageId
-        }
-
         private func configureCell(_ cell: SelfSizingCell, item: MessageListItem, indexPath: IndexPath) {
             guard let vm else { return }
             let configStart = CACurrentMediaTime()
@@ -1434,7 +1445,6 @@ extension CollectionViewMessageListV3 {
                         message: message,
                         bridge: bridge,
                         maxWidth: width,
-                        showsAvatar: isFirstVisibleCell(of: message.id, at: indexPath),
                         onOpenSoulSettings: onOpenSoulSettings
                     )
                     .transaction { $0.disablesAnimations = true }
@@ -1496,29 +1506,19 @@ extension CollectionViewMessageListV3 {
                 }
                 let bridge = getOrCreateBridge(for: message, in: messages)
                 cell.backgroundColor = .clear
-                let showsAvatar = isFirstVisibleCell(of: message.id, at: indexPath)
                 let config = UIHostingConfiguration {
-                    HStack(alignment: .top, spacing: 10) {
-                        if showsAvatar {
-                            PersonAvatarView(kind: .assistant, size: MinisThemeShape.avatarSize,
-                                             personaID: SoulStore.displayPersonaId(vm.sessionPersonaId))
-                                .padding(.top, 2)
-                        } else {
-                            Color.clear.frame(width: MinisThemeShape.avatarSize, height: 1)
+                    TurnSummaryRow(
+                        message: message,
+                        memberIDs: memberBlocks.map(\.id),
+                        isWorking: bridge.isActiveMessage,
+                        onTap: {
+                            // Set the run's IDs BEFORE the message id: the
+                            // forwarding sink fires on the message id and
+                            // reads the IDs in the same pass.
+                            bridge.turnSheetMemberIDs = memberBlocks.map(\.id)
+                            bridge.turnSheetMessageId = message.id
                         }
-                        TurnSummaryRow(
-                            message: message,
-                            memberIDs: memberBlocks.map(\.id),
-                            isWorking: bridge.isActiveMessage,
-                            onTap: {
-                                // Set the run's IDs BEFORE the message id: the
-                                // forwarding sink fires on the message id and
-                                // reads the IDs in the same pass.
-                                bridge.turnSheetMemberIDs = memberBlocks.map(\.id)
-                                bridge.turnSheetMessageId = message.id
-                            }
-                        )
-                    }
+                    )
                     .frame(maxWidth: width > 0 ? width : nil, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
@@ -4560,7 +4560,7 @@ extension CollectionViewMessageListV3 {
                     guard block.isThinkingExpanded, !block.content.isEmpty else {
                         return headerH
                     }
-                    let innerWidth = max(width - 24 - (MinisThemeShape.avatarSize + 10), 100) // 12pt pad + 头像列
+                    let innerWidth = max(width - 24, 100)         // 12pt horizontal pad each side
                     let innerLineHeight: CGFloat = thinkingFont * 1.4 + 3   // .lineSpacing(3)
                     let lines = block.content.split(separator: "\n", omittingEmptySubsequences: false)
                     var textH: CGFloat = 0

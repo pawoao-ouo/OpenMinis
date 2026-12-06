@@ -18,6 +18,8 @@ import Combine
 extension Notification.Name {
     /// 气泡长按 → 请求打开操作卡。object 是 MessageActionPayload。
     static let minisShowMessageActions = Notification.Name("minis.showMessageActions")
+    /// 操作卡里的「反馈」→ 先收卡，再由聊天页弹反馈弹窗。
+    static let minisShowMessageFeedback = Notification.Name("minis.showMessageFeedback")
 }
 
 /// 一次长按请求。assistant 用播放/重答/反馈/删除，user 用编辑/重发/删除/
@@ -74,7 +76,6 @@ struct MessageActionSheet: View {
 
     @State private var copyDone = false
     @State private var spinning = false
-    @State private var showFeedback = false
     @State private var confirmSingle = false
     @State private var confirmFrom = false
 
@@ -121,38 +122,14 @@ struct MessageActionSheet: View {
                 onClose()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { request.onDeleteSingle?() }
             }
-            Button("取消", role: .cancel) {}
+            Button("取消", role: .cancel) { onClose() }
         }
         .confirmationDialog("从这里往下全删？", isPresented: $confirmFrom, titleVisibility: .visible) {
             Button("全部删除", role: .destructive) {
                 onClose()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { request.onDeleteFrom?() }
             }
-            Button("取消", role: .cancel) {}
-        }
-        .sheet(isPresented: $showFeedback, onDismiss: {
-            // 反馈弹窗不管是发完、点 X 还是下滑收起，都连操作卡一起收掉，
-            // 不留下"点完还挂着"的观感。
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { onClose() }
-        }) {
-            ZStack {
-                Color.black.opacity(0.001)
-                    .ignoresSafeArea()
-                    .contentShape(Rectangle())
-                    .onTapGesture { showFeedback = false }
-                MessageFeedbackDialog(
-                    onSend: { xml in
-                        request.onFeedback?(xml)
-                        showFeedback = false
-                    },
-                    onClose: { showFeedback = false }
-                )
-                .padding(.horizontal, 34)
-            }
-            // 全高透明底，只留小弹窗居中；系统负责上滑和下拉收起。
-            .presentationDetents([.large])
-            .presentationDragIndicator(.hidden)
-            .presentationBackground(.clear)
+            Button("取消", role: .cancel) { onClose() }
         }
     }
 
@@ -264,7 +241,10 @@ struct MessageActionSheet: View {
             })
             if request.onFeedback != nil {
                 list.append(TileSpec(title: "反馈", symbol: "text.bubble.fill") {
-                    showFeedback = true
+                    // [T-message-action-card 12-07 醒醒] 先收卡；反馈弹窗由聊天页
+                    // 在卡片收干净后弹，所以点完按钮整张卡不会留在后面。
+                    onClose()
+                    NotificationCenter.default.post(name: .minisShowMessageFeedback, object: request)
                 })
             }
             if let onDelete = request.onDeleteAssistant {
@@ -425,6 +405,36 @@ struct VoiceCatMascot: View {
         .animation(.easeInOut(duration: 4.8).repeatForever(autoreverses: true), value: breathing)
         .onAppear { breathing = true }
         .accessibilityHidden(true)
+    }
+}
+
+// MARK: - 反馈弹窗（页面级）
+
+/// [T-message-action-card 12-07 醒醒] 反馈不再挂在操作卡里面：点反馈先收卡，
+/// 聊天页等卡收干净再弹这一张，所以点完整张卡不会留在后面。
+struct MessageFeedbackSheet: View {
+    let request: MessageActionPayload
+    var onClose: () -> Void
+
+    var body: some View {
+        ZStack {
+            Color.black.opacity(0.001)
+                .ignoresSafeArea()
+                .contentShape(Rectangle())
+                .onTapGesture { onClose() }
+            MessageFeedbackDialog(
+                onSend: { xml in
+                    request.onFeedback?(xml)
+                    onClose()
+                },
+                onClose: { onClose() }
+            )
+            .padding(.horizontal, 34)
+        }
+        // 全高透明底，只留小弹窗居中；系统负责上滑和下拉收起。
+        .presentationDetents([.large])
+        .presentationDragIndicator(.hidden)
+        .presentationBackground(.clear)
     }
 }
 

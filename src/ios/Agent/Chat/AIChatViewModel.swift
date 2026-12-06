@@ -5611,7 +5611,9 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// 对它没意义，间隔才是它能用的信息。
     private func queuedTimingNote(for prompt: QueuedPrompt, previous: QueuedPrompt?) -> String {
         let fmt = DateFormatter()
-        fmt.dateFormat = "HH:mm"
+        // [T-user-message-timestamp 12-07 醒醒] 带上日期，隔天回来也分得清；
+        // 间隔信息仍用下面的相对描述。
+        fmt.dateFormat = "yyyy-MM-dd HH:mm"
         fmt.locale = Locale(identifier: "en_US_POSIX")
 
         guard let prev = previous else {
