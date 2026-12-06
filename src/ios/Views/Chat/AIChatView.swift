@@ -557,6 +557,7 @@ struct AIChatView: View {
             || callbackDetailTarget != nil || helperSheetTarget != nil
             || showVoiceSettingsSheet
             || showKernelLogs
+            || actionCardPayload != nil
     }
 
     /// Tracks whether this ChatView is the currently visible screen.
@@ -1785,16 +1786,13 @@ struct AIChatView: View {
         // descendants (e.g. ToolCapsuleView's long-press menu) can react to
         // `vm.isProcessing` without threading the vm through every level.
         .environmentObject(vm)
-        // [T-message-action-card 12-07 醒醒] 操作卡挂在整页最外层：要盖住输入栏，
-        // 不能再缩在消息区里面（那样卡片底边在输入栏上面，看着悬空）。
-        .overlay {
-            if let payload = actionCardPayload {
-                MessageActionOverlay(request: payload,
-                                     onClose: { actionCardPayload = nil })
-                    .ignoresSafeArea()
-                    .transition(.opacity)
-                    .zIndex(500)
-            }
+        // [T-message-action-card 12-07 醒醒] 操作卡改成和加号抽屉同一套：系统 sheet
+        // 弹出（从底部滑上来、可下拉收起），不再自己拿 offset 做动画。
+        .sheet(item: $actionCardPayload) { payload in
+            MessageActionSheet(request: payload, onClose: { actionCardPayload = nil })
+                .presentationDetents([.height(payload.sheetHeight)])
+                .presentationDragIndicator(.hidden)
+                .presentationBackground(.clear)
         }
     }
 

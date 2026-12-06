@@ -359,6 +359,11 @@ extension AIChatViewModel {
             // boundaries by id after restore.
             var agentMsg = raw.toAgentMessage(mediaResolver: resolver)
             agentMsg.dbMessageId = raw.id
+            // [T-user-message-timestamp 12-07 醒醒] 真实用户消息记下发出时间；
+            // 工具结果 / 系统提醒不算。
+            if raw.role == .user && !raw.isToolResultOnly && !raw.isSystemReminderOnly {
+                agentMsg.sentAt = raw.createdAt
+            }
             // [T-voice-bubble-context-clean 09-12] The wx-style voice bubble this
             // app composes (an `![voice](…voice_bubble=1…)` text part riding at
             // the end of the reply row) is UI/DB decoration, not conversation:
@@ -1755,7 +1760,8 @@ extension AIChatViewModel {
                     isInterrupted: history[lastIdx].isInterrupted,
                     reasoningContent: history[lastIdx].reasoningContent,
                     reasoningEcho: history[lastIdx].reasoningEcho,
-                    dbMessageId: history[lastIdx].dbMessageId
+                    dbMessageId: history[lastIdx].dbMessageId,
+                    sentAt: history[lastIdx].sentAt
                 )
             }
         }
@@ -1801,17 +1807,53 @@ extension AIChatViewModel {
             isInterrupted: history[lastIdx].isInterrupted,
             reasoningContent: history[lastIdx].reasoningContent,
             reasoningEcho: history[lastIdx].reasoningEcho,
-            dbMessageId: history[lastIdx].dbMessageId
+            dbMessageId: history[lastIdx].dbMessageId,
+            sentAt: history[lastIdx].sentAt
         )
         return history
     }
 
     func effectiveAgentHistory() -> [AgentMessage] {
-        let result = Self.dropOrphanedToolParts(effectiveAgentHistoryUncounted(), logger: logger)
+        var result = Self.dropOrphanedToolParts(effectiveAgentHistoryUncounted(), logger: logger)
+        // [T-user-message-timestamp 12-07 醒醒] 每条用户消息给模型带一行时间戳，
+        // 界面上不显示：只改这一次出站的历史副本，agentHistory / DB 原样不动。
+        result = Self.stampingUserSentTimes(result)
         // One-line breadcrumb on every inference call so a "summary-only"
         // regression is visible in logs without scraping agent traces.
         logger.info("[Compact] effectiveAgentHistory: returning \(result.count) msg(s) from agentHistory.count=\(self.agentHistory.count) markerId=\(self.cachedLatestMarker?.id.prefix(8) ?? "nil")")
         return result
+    }
+
+    /// [T-user-message-timestamp 12-07 醒醒] 用户消息出站时间戳。
+    ///
+    /// 她要看的是：模型知道每条是谁什么时候说的，界面上一个字都不多。
+    /// 所以只加在 provider 请求的副本里（`effectiveAgentHistory` 出口），
+    /// 显示与落盘永远读原文本。
+    ///
+    /// 跳过两类：
+    ///   • 带 toolResult 的消息——Anthropic 要求 tool_result 排在最前，
+    ///     前面插文字会被 400 掉；
+    ///   • 排队消息——它在入历史时已经带了自己的相对时间锚点
+    ///     （"(Sent at 10:53, 3 seconds after …)"），不重复。
+    static func stampingUserSentTimes(_ history: [AgentMessage]) -> [AgentMessage] {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = .current
+        fmt.dateFormat = "yyyy-MM-dd HH:mm"
+        return history.map { msg in
+            guard msg.role == .user, let sentAt = msg.sentAt else { return msg }
+            if msg.parts.contains(where: {
+                if case .toolResult = $0 { return true }
+                return false
+            }) { return msg }
+            if msg.parts.contains(where: {
+                if case .text(let s) = $0 { return s.contains("(Sent at ") }
+                return false
+            }) { return msg }
+            var copy = msg
+            copy.parts.insert(.text("[\(fmt.string(from: sentAt))]"), at: 0)
+            return copy
+        }
     }
 
     /// [T-ios-compact-orphan-toolcall] Last line of defence before a history
@@ -1965,7 +2007,8 @@ extension AIChatViewModel {
                     isInterrupted: prev.isInterrupted || msg.isInterrupted,
                     reasoningContent: prev.reasoningContent ?? msg.reasoningContent,
                     reasoningEcho: prev.reasoningEcho ?? msg.reasoningEcho,
-                    dbMessageId: prev.dbMessageId
+                    dbMessageId: prev.dbMessageId,
+                    sentAt: prev.sentAt ?? msg.sentAt
                 )
                 mergedPairs += 1
             } else {

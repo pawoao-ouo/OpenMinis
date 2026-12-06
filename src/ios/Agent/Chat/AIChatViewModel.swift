@@ -3385,7 +3385,10 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 }()
                 userParts.append(.text(outgoing))
             }
-            let userMessage = AgentMessage(role: .user, parts: userParts)
+            var userMessage = AgentMessage(role: .user, parts: userParts)
+            // [T-user-message-timestamp 12-07 醒醒] 当前这条也带时间，模型能
+            // 分清是刚发还是隔了很久才回来补的。
+            userMessage.sentAt = Date()
             let userIdx = self.agentHistory.count
             // [batch3 / W1A-17] This is where the current turn's history begins.
             self.currentTurnStartHistoryIndex = userIdx
@@ -3645,7 +3648,9 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 // [T-ios-retry-db-drift 09-27] Preserve dbMessageId — the old
                 // rebuild dropped it, silently unlinking the entry from its DB
                 // row and breaking the id anchor for every later truncation.
-                agentHistory[i] = AgentMessage(role: .user, parts: cleaned, dbMessageId: agentHistory[i].dbMessageId)
+                agentHistory[i] = AgentMessage(role: .user, parts: cleaned,
+                                               dbMessageId: agentHistory[i].dbMessageId,
+                                               sentAt: agentHistory[i].sentAt)
             }
         }
         // [S11] Capture the rollback-delete Task so the rerun below cannot
@@ -6739,7 +6744,9 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     // [T-ios-retry-db-drift 09-27] Preserve dbMessageId — the old
                     // rebuild dropped it, silently unlinking the entry from its
                     // DB row and breaking the id anchor for later truncations.
-                    agentHistory[i] = AgentMessage(role: .user, parts: cleanedParts, dbMessageId: msg.dbMessageId)
+                    agentHistory[i] = AgentMessage(role: .user, parts: cleanedParts,
+                                                   dbMessageId: msg.dbMessageId,
+                                                   sentAt: msg.sentAt)
                 }
             }
         }

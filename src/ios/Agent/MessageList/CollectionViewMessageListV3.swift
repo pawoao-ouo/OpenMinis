@@ -274,127 +274,15 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
 /// obvious place to reach for when changing it.
 private struct BridgedAssistantHeaderV3: View {
     @ObservedObject var message: ChatMessage
-    @ObservedObject private var fontSettings = FontSettings.shared
     var maxWidth: CGFloat = 0
-    @State private var soulMeta: SoulMetadata = SoulStore.cachedMetadata
-    /// [T-ios-assistant-header-open-soul] Injected, NOT read from the
-    /// environment.
-    ///
-    /// `\.openMinisURL` is set on AIChatView, but each cell here is hosted in
-    /// its own `UIHostingConfiguration`, which starts a fresh SwiftUI hierarchy
-    /// rather than inheriting that one. Reading the environment inside a cell
-    /// therefore silently yields the key's default — an action that returns
-    /// `.systemAction` and does nothing. (Verified on device: the tap fired, no
-    /// navigation happened, and no deep-link log line appeared.) So the handler
-    /// is threaded down the same way every other cell callback already is.
     var onOpenSoulSettings: (() -> Void)?
-    /// [问题12] 这个会话绑的人设。头像和名字都按它取，跟人设列表同源。
     var sessionPersonaId: String?
-    /// [问题12] 每次人设变动 +1，把 SwiftUI 从缓存里拽出来重算。
-    @State private var personaRevision: Int = 0
-    /// [问题12] 会话绑定的人设 id，没绑就回落到全局当前人设。
-    private var resolvedPersonaID: String {
-        SoulStore.displayPersonaId(sessionPersonaId)
-    }
-
-    /// [问题12] 名字从人设本身取，不再读"当前人设"的缓存。
-    private var displayedName: String {
-        guard sessionPersonaId != nil else {
-            return soulMeta.name.isEmpty ? "嘟嘟" : soulMeta.name
-        }
-        return SoulStore.displayName(for: resolvedPersonaID)
-    }
-
-    /// [fixed-header 12-06] 头像行的高度标尺：算出来，不测。
-    /// 见 `.frame(height:)` 那条注释；这里只负责把名字/时间的实际字高算进去。
-    private var fixedHeaderHeight: CGFloat {
-        let nameLine = UIFont.preferredFont(forTextStyle: .body).lineHeight
-        var h = 4 + max(MinisThemeShape.avatarSize, nameLine) + 8
-        if MinisThemeShape.assistantMeta == .above {
-            h += 2 + ceil(fontSettings.scaledApp(10) * 1.3)
-        }
-        return ceil(h)
-    }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 8) {
-                PersonAvatarView(kind: .assistant, size: MinisThemeShape.avatarSize,
-                                 personaID: resolvedPersonaID)
-                // [bubble-packs] Name hidden hides the name here too;
-                // above/inline both show it (see ChatMessageRow note).
-                if MinisThemeShape.assistantName != .hidden {
-                    Text(displayedName)
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(ChatColors.primaryText)
-                }
-                // [醒醒 10-18] 名字旁边的小猫咪去掉了。她原话：「把对话框里，
-                // ai名字旁边的小猫咪去掉」。思考/工具运行状态本来就由
-                // TypingIndicator 和工具卡自己表达，这里那只猫是重复的装饰。
-            }
-            // [bubble-packs] Meta above: the time under the header,
-            // before the blocks. Meta below lives under the last
-            // text block (AssistantBlockView), not in the footer,
-            // because the footer cell only exists for some turns.
-            if MinisThemeShape.assistantMeta == .above {
-                Text(message.createdAt, format: .dateTime.hour().minute())
-                    .font(.system(size: fontSettings.scaledApp(10)))
-                    .foregroundStyle(ChatColors.secondaryText.opacity(0.8))
-            }
-        }
-        // [T-ios-assistant-header-open-soul] Hit area and tap, applied to the
-        // icon+name HStack only — NOT to the full-width row below it.
-        //
-        // The `.frame(maxWidth: .infinity)` modifiers further down stretch this
-        // header across the whole message column; making that tappable would
-        // turn the empty space beside the name into a button and swallow taps
-        // meant for the transcript.
-        //
-        // `contentShape` makes the whole icon+name box (including the 6pt gap)
-        // hittable rather than only the glyph and text pixels.
-        //
-        // On the 44pt HIG target: the row is deliberately NOT grown to 44pt.
-        // The comment above records that this header measures 28pt and that
-        // the cell height is UIKit-self-sized, so enlarging the frame would
-        // shift every assistant message in the transcript — the task explicitly
-        // asks not to disturb layout. Instead the touch target is widened
-        // horizontally (the tappable box spans icon + gap + full name, well
-        // over 44pt across) and the 28pt height is left alone. That is the
-        // trade the surrounding code forces; growing it would need the height
-        // constant re-measured, which is out of scope here.
-        .contentShape(Rectangle())
-        .onTapGesture { onOpenSoulSettings?() }
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(.isButton)
-        .accessibilityLabel(AppLocalized("Open Soul settings"))
-        .accessibilityHint(AppLocalized("Change the assistant's name, icon and personality"))
-        .onReceive(NotificationCenter.default.publisher(for: .soulMdChanged)) { _ in
-            soulMeta = SoulStore.cachedMetadata
-        }
-        // [问题12] 人设列表里改名/换头像走的是 PersonaStore.updatePersona →
-        // .personaDidChange（不是 .soulMdChanged），header 得跟着重画，
-        // 否则列表变了、对话框还挂着旧的。
-        .onReceive(NotificationCenter.default.publisher(for: .personaDidChange)) { _ in
-            soulMeta = SoulStore.cachedMetadata
-            personaRevision &+= 1
-        }
-        .padding(.top, 4)
-        .padding(.bottom, 0)
-        // [fixed-header 12-06 醒醒] 头像行高度改成算出来的定值，不再让容器自己量。
-        //
-        // 11-24 的日志：同一格 62ms 内被测成 50 → 38；38 那一帧只剩头像高，
-        // 下面 12pt 留白没了，下一条气泡就顶上来——她看到的就是「气泡粘着头像」
-        // 一起冒出来。minHeight 只是抬高地板，挡不住第二遍被量小。
-        //
-        // 现在高度 = 上 4 + max(头像, 名字行高) + 下 8；时间在上时再加
-        // 「2 间距 + 一行时间」。名字/时间跟着系统字号走，字号调大也不会裁字。
-        .frame(height: fixedHeaderHeight, alignment: .top)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .frame(maxWidth: maxWidth > 0 ? maxWidth : .infinity, alignment: .leading)
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 16)
-        .opacity(message.isCompactedHistory ? 0.5 : 1.0)
-        .accessibilityIdentifier("assistantHeader")
+        // [T-ai-bubble-avatar 12-07 醒醒] 名字和独立头像行不要了：头像挪到每条
+        // 回复气泡左边，和我的气泡同一套。这里只留零高占位，条目结构不动
+        // （滚动定位、段落边界都靠 .assistantHeader 认这一轮的起点）。
+        Color.clear.frame(height: 0)
     }
 }
 
@@ -405,6 +293,10 @@ private struct BridgedAssistantBlockV3: View {
     @ObservedObject var message: ChatMessage
     @ObservedObject var bridge: CellStateBridgeV2
     var maxWidth: CGFloat
+    /// [T-ai-bubble-avatar 12-07 醒醒] 这条回复的第一格才画头像，其余格子留
+    /// 同宽空列，保证所有块和气泡左边对齐。
+    var showsAvatar: Bool = false
+    var onOpenSoulSettings: (() -> Void)?
 
     private var blockAccessibilityId: String {
         switch block.kind {
@@ -427,32 +319,35 @@ private struct BridgedAssistantBlockV3: View {
     }
 
     var body: some View {
-        AssistantBlockView(
-            block: block,
-            message: message,
-            isActiveMessage: bridge.isActiveMessage,
-            commandStartTime: bridge.isActiveMessage ? bridge.commandStartTime : nil,
-            onStop: bridge.isActiveMessage ? bridge.onStop : nil,
-            onTapBlank: { _ in
-                toggleUsage()
-            },
-            onCopyScreenshot: { bridge.onCopyScreenshot?() },
-            // [T-selection-menu-minis-tts] Selection-menu TTS: whole-reply
-            // replay is suppressed while this reply is still streaming (same
-            // rule as the overlay context menu); Read Selection stays available.
-            onReadAloud: bridge.isStreaming ? nil : bridge.onReadAloud,
-            onSpeakText: bridge.onSpeakText,
-            speechController: bridge.isStreaming ? nil : bridge.speechController,
-            voiceBubbleFileURL: bridge.voiceBubbleFileURL,
-            sessionPersonaId: bridge.sessionPersonaId,
-            onRegenerate: bridge.isStreaming ? nil : bridge.onRegenerate,
-            onDeleteMessage: bridge.isStreaming ? nil : bridge.onDeleteMessage,
-            onFeedback: bridge.isStreaming ? nil : bridge.onFeedback,
-            browserPool: bridge.browserPool,
-            toolSnapshots: bridge.toolSnapshots,
-            highlightedBlockId: .constant(nil),
-            detailBlock: $bridge.detailBlock
-        )
+        HStack(alignment: .top, spacing: 10) {
+            assistantAvatarColumn
+            AssistantBlockView(
+                block: block,
+                message: message,
+                isActiveMessage: bridge.isActiveMessage,
+                commandStartTime: bridge.isActiveMessage ? bridge.commandStartTime : nil,
+                onStop: bridge.isActiveMessage ? bridge.onStop : nil,
+                onTapBlank: { _ in
+                    toggleUsage()
+                },
+                onCopyScreenshot: { bridge.onCopyScreenshot?() },
+                // [T-selection-menu-minis-tts] Selection-menu TTS: whole-reply
+                // replay is suppressed while this reply is still streaming (same
+                // rule as the overlay context menu); Read Selection stays available.
+                onReadAloud: bridge.isStreaming ? nil : bridge.onReadAloud,
+                onSpeakText: bridge.onSpeakText,
+                speechController: bridge.isStreaming ? nil : bridge.speechController,
+                voiceBubbleFileURL: bridge.voiceBubbleFileURL,
+                sessionPersonaId: bridge.sessionPersonaId,
+                onRegenerate: bridge.isStreaming ? nil : bridge.onRegenerate,
+                onDeleteMessage: bridge.isStreaming ? nil : bridge.onDeleteMessage,
+                onFeedback: bridge.isStreaming ? nil : bridge.onFeedback,
+                browserPool: bridge.browserPool,
+                toolSnapshots: bridge.toolSnapshots,
+                highlightedBlockId: .constant(nil),
+                detailBlock: $bridge.detailBlock
+            )
+        }
         .frame(maxWidth: maxWidth > 0 ? maxWidth : nil, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 16)
@@ -514,6 +409,21 @@ private struct BridgedAssistantBlockV3: View {
                         .filter { if case .text = $0.kind { return true }; return false }
                         .map(\.content).joined(separator: "\n\n"))
                 }
+        }
+    }
+
+    /// 头像列：只有这一轮的第一格画头像；后面的块留同宽透明列。
+    @ViewBuilder
+    private var assistantAvatarColumn: some View {
+        if showsAvatar {
+            PersonAvatarView(kind: .assistant, size: MinisThemeShape.avatarSize,
+                             personaID: SoulStore.displayPersonaId(bridge.sessionPersonaId))
+                .padding(.top, 2)
+                .contentShape(Rectangle())
+                .onTapGesture { onOpenSoulSettings?() }
+                .accessibilityAddTraits(.isButton)
+        } else {
+            Color.clear.frame(width: MinisThemeShape.avatarSize, height: 1)
         }
     }
 
@@ -1424,6 +1334,23 @@ extension CollectionViewMessageListV3 {
         private var cellConfigCount: Int = 0
         private var firstCellConfigTime: CFAbsoluteTime = 0
 
+        /// [T-ai-bubble-avatar 12-07 醒醒] 头像只挂在每条回复的第一格上（和我的
+        /// 气泡对称：头像→气泡）。零高的 header 条目要跳过，不然每条都会被判成
+        /// "前面还有同一条消息的格子"。
+        private func isFirstVisibleCell(of messageId: UUID, at indexPath: IndexPath) -> Bool {
+            guard indexPath.item < previousSnapshotIds.count else { return true }
+            var i = indexPath.item - 1
+            while i >= 0 {
+                // header 零高；时间胶囊虽然借了这一条的 id，但不是回复内容本身，
+                // 两个都要跳过，否则每条都会被判成"不是第一格"。
+                if case .assistantHeader = previousSnapshotIds[i] { i -= 1; continue }
+                if case .timeDivider = previousSnapshotIds[i] { i -= 1; continue }
+                break
+            }
+            guard i >= 0 else { return true }
+            return Self.messageId(of: previousSnapshotIds[i]) != messageId
+        }
+
         private func configureCell(_ cell: SelfSizingCell, item: MessageListItem, indexPath: IndexPath) {
             guard let vm else { return }
             let configStart = CACurrentMediaTime()
@@ -1506,7 +1433,9 @@ extension CollectionViewMessageListV3 {
                         block: block,
                         message: message,
                         bridge: bridge,
-                        maxWidth: width
+                        maxWidth: width,
+                        showsAvatar: isFirstVisibleCell(of: message.id, at: indexPath),
+                        onOpenSoulSettings: onOpenSoulSettings
                     )
                     .transaction { $0.disablesAnimations = true }
                     .environmentObject(vm)
@@ -1567,19 +1496,29 @@ extension CollectionViewMessageListV3 {
                 }
                 let bridge = getOrCreateBridge(for: message, in: messages)
                 cell.backgroundColor = .clear
+                let showsAvatar = isFirstVisibleCell(of: message.id, at: indexPath)
                 let config = UIHostingConfiguration {
-                    TurnSummaryRow(
-                        message: message,
-                        memberIDs: memberBlocks.map(\.id),
-                        isWorking: bridge.isActiveMessage,
-                        onTap: {
-                            // Set the run's IDs BEFORE the message id: the
-                            // forwarding sink fires on the message id and
-                            // reads the IDs in the same pass.
-                            bridge.turnSheetMemberIDs = memberBlocks.map(\.id)
-                            bridge.turnSheetMessageId = message.id
+                    HStack(alignment: .top, spacing: 10) {
+                        if showsAvatar {
+                            PersonAvatarView(kind: .assistant, size: MinisThemeShape.avatarSize,
+                                             personaID: SoulStore.displayPersonaId(vm.sessionPersonaId))
+                                .padding(.top, 2)
+                        } else {
+                            Color.clear.frame(width: MinisThemeShape.avatarSize, height: 1)
                         }
-                    )
+                        TurnSummaryRow(
+                            message: message,
+                            memberIDs: memberBlocks.map(\.id),
+                            isWorking: bridge.isActiveMessage,
+                            onTap: {
+                                // Set the run's IDs BEFORE the message id: the
+                                // forwarding sink fires on the message id and
+                                // reads the IDs in the same pass.
+                                bridge.turnSheetMemberIDs = memberBlocks.map(\.id)
+                                bridge.turnSheetMessageId = message.id
+                            }
+                        )
+                    }
                     .frame(maxWidth: width > 0 ? width : nil, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 16)
@@ -3535,7 +3474,7 @@ extension CollectionViewMessageListV3 {
                         // 就先低了一点，撑开时再顶上去。改成跟 avatarSize
                         // 联动（38 + 12 = 50，正好对上实测），主题包把头像
                         // 调到 64 时估值也跟着走，不会再出现“估的值比头像还小”。
-                        layout.setEstimatedHeight(MinisThemeShape.avatarSize + 12, at: i)
+                        layout.setEstimatedHeight(0, at: i)
 
                     case .assistantFooter:
                         // Prominent banners (error/resume/typing) measure
@@ -4498,9 +4437,13 @@ extension CollectionViewMessageListV3 {
             let display = AppearanceChatDisplay.parse(
                 AppearanceStudio.shared.currentThemePack().chatDisplay)
             let bubbled = display != .flat && display != .document
+            // [T-ai-bubble-avatar 12-07 醒醒] 每条回复左边多了一列头像
+            // （头像宽 + 间距），文本可排版的宽度要同步扣掉，不然预估值偏矮、
+            // 滚回旧消息时会看到格子先矮后撑。
+            let avatarColumn = MinisThemeShape.avatarSize + 10
             let width = bubbled
-                ? max(containerWidth - 32 - 2 * MinisThemeShape.assistantPadding, 100)
-                : max(containerWidth - 32, 100)
+                ? max(containerWidth - 32 - avatarColumn - 2 * MinisThemeShape.assistantPadding, 100)
+                : max(containerWidth - 32 - avatarColumn, 100)
             let vertical: CGFloat = bubbled ? 16 : 8
 
             let parts = content.components(separatedBy: "\n\n").filter {
@@ -4572,9 +4515,8 @@ extension CollectionViewMessageListV3 {
                 case .assistant: return 200
                 }
             case .assistantHeader:
-                // 与种子循环用同一公式（实测渲染 50pt）。以前这里写死 44，
-                // 缓存被清、走回退估值时 header 先占 44，实测 50 后再跳 6pt。
-                return MinisThemeShape.avatarSize + 12
+                // [T-ai-bubble-avatar 12-07 醒醒] 头像行没了，这一格零高。
+                return 0
             case .assistantBlock(let msgId, let blockId):
                 guard let msg = messages.first(where: { $0.id == msgId }),
                       let block = msg.blocks.first(where: { $0.id == blockId }) else { return 44 }
@@ -4618,7 +4560,7 @@ extension CollectionViewMessageListV3 {
                     guard block.isThinkingExpanded, !block.content.isEmpty else {
                         return headerH
                     }
-                    let innerWidth = max(width - 24, 100)         // 12pt horizontal pad each side
+                    let innerWidth = max(width - 24 - (MinisThemeShape.avatarSize + 10), 100) // 12pt pad + 头像列
                     let innerLineHeight: CGFloat = thinkingFont * 1.4 + 3   // .lineSpacing(3)
                     let lines = block.content.split(separator: "\n", omittingEmptySubsequences: false)
                     var textH: CGFloat = 0
@@ -4671,7 +4613,8 @@ extension CollectionViewMessageListV3 {
             // (EmptyView) — the one-line floor below is only for non-empty
             // streaming placeholders whose first delta is about to land.
             guard !content.isEmpty else { return 0 }
-            let hPad: CGFloat = 80
+            // 80 = 左右 cell 16 + 气泡内边距；再扣掉头像列（头像宽 + 10 间距）。
+            let hPad: CGFloat = 80 + MinisThemeShape.avatarSize + 10
             let tw = max(width - hPad, 100)
             let cpl = tw / (scale * 0.5)
             var total: CGFloat = 4

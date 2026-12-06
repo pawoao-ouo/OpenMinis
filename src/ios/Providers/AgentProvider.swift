@@ -119,6 +119,10 @@ struct AgentMessage: @unchecked Sendable {
     /// via id instead of sort_order. nil while the message is still in-flight
     /// (e.g. mid-stream before persist).
     var dbMessageId: String? = nil
+    /// [T-user-message-timestamp 12-07 醒醒] 这条用户消息的发出时间。只用来在
+    /// 出站的历史副本里给模型补一行时间戳，界面上不显示。工具结果、系统提醒、
+    /// 排队消息（自带相对时间锚点）不填。
+    var sentAt: Date? = nil
 }
 
 // MARK: - Stream Events

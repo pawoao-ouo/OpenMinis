@@ -22,9 +22,14 @@ extension Notification.Name {
 
 /// 一次长按请求。assistant 用播放/重答/反馈/删除，user 用编辑/重发/删除/
 /// 更多（从这里删、压缩、撤回、截图）。闭包由气泡那一侧原样带过来。
-final class MessageActionPayload: NSObject {
+final class MessageActionPayload: NSObject, Identifiable {
     enum Role { case assistant, user }
 
+    /// .sheet(item:) 要的标识；每次长按新建一个，同一会话里连按也只弹一张。
+    let id = UUID()
+    /// 抽屉高度：卡片自身高度 + 猫站的那一截。多出来的透明区看不见（窗外还是
+    /// 后面的聊天），只保证卡片和猫不被顶边裁掉。
+    var sheetHeight: CGFloat { role == .user ? 400 : 340 }
     let role: Role
     let messageId: UUID
     let text: String
@@ -58,19 +63,18 @@ final class MessageActionPayload: NSObject {
     }
 }
 
-// MARK: - 遮罩 + 卡片
+// MARK: - 抽屉（长按气泡弹出）
 
-struct MessageActionOverlay: View {
+/// [T-message-action-card 12-07 醒醒] 改成和加号抽屉同一套：系统 sheet 弹出，
+/// 从底部滑上来、可下拉收起，不再自己拿 offset 做动画（那层透明叠加就是
+/// 图标残影的来源）。sheet 背景全透明，上面留一截空白让猫站在卡片沿上。
+struct MessageActionSheet: View {
     let request: MessageActionPayload
     var onClose: () -> Void
 
-    @State private var shown = false
-    @State private var dragY: CGFloat = 0
-    @State private var playState = 0          // 0 空闲 / 1 播放中 / 2 暂停
     @State private var copyDone = false
     @State private var spinning = false
     @State private var showFeedback = false
-    @State private var catLanded = false
     @State private var confirmSingle = false
     @State private var confirmFrom = false
 
@@ -102,48 +106,53 @@ struct MessageActionOverlay: View {
     }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
-            // 只留一个透明的点击收卡层，不再压暗屏幕。
-            Color.black.opacity(0.001)
-                .ignoresSafeArea()
+        VStack(spacing: 0) {
+            Spacer(minLength: 0)
                 .contentShape(Rectangle())
-                .onTapGesture { close() }
-
+                .onTapGesture { onClose() }
             card
-                .offset(y: shown ? dragY : 640)
-                .animation(.spring(response: 0.34, dampingFraction: 0.88), value: shown)
-
-            if showFeedback {
-                ZStack {
-                    Color.black.opacity(0.24)
-                        .ignoresSafeArea()
-                        .contentShape(Rectangle())
-                        .onTapGesture { showFeedback = false }
-                    MessageFeedbackDialog(
-                        onSend: { xml in
-                            request.onFeedback?(xml)
-                            withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) { showFeedback = false }
-                        },
-                        onClose: { withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) { showFeedback = false } }
-                    )
-                    .padding(.horizontal, 34)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-                .transition(.opacity)
-                .zIndex(5)
-            }
+                .frame(maxWidth: .infinity)
         }
-        .onAppear {
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) { shown = true }
-        }
+        // sheet 的内容默认让出 Home 条那 34pt；卡片要吃到屏幕底，底部内边距
+        // 才和以前一样是「离屏幕底 12pt + 安全区」，不会凭空多一截空白。
+        .ignoresSafeArea(edges: .bottom)
         .confirmationDialog("删除这条消息？", isPresented: $confirmSingle, titleVisibility: .visible) {
-            Button("删除", role: .destructive) { request.onDeleteSingle?() }
+            Button("删除", role: .destructive) {
+                onClose()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { request.onDeleteSingle?() }
+            }
             Button("取消", role: .cancel) {}
         }
         .confirmationDialog("从这里往下全删？", isPresented: $confirmFrom, titleVisibility: .visible) {
-            Button("全部删除", role: .destructive) { request.onDeleteFrom?() }
+            Button("全部删除", role: .destructive) {
+                onClose()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { request.onDeleteFrom?() }
+            }
             Button("取消", role: .cancel) {}
+        }
+        .sheet(isPresented: $showFeedback, onDismiss: {
+            // 反馈弹窗不管是发完、点 X 还是下滑收起，都连操作卡一起收掉，
+            // 不留下"点完还挂着"的观感。
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { onClose() }
+        }) {
+            ZStack {
+                Color.black.opacity(0.001)
+                    .ignoresSafeArea()
+                    .contentShape(Rectangle())
+                    .onTapGesture { showFeedback = false }
+                MessageFeedbackDialog(
+                    onSend: { xml in
+                        request.onFeedback?(xml)
+                        showFeedback = false
+                    },
+                    onClose: { showFeedback = false }
+                )
+                .padding(.horizontal, 34)
+            }
+            // 全高透明底，只留小弹窗居中；系统负责上滑和下拉收起。
+            .presentationDetents([.large])
+            .presentationDragIndicator(.hidden)
+            .presentationBackground(.clear)
         }
     }
 
@@ -193,7 +202,6 @@ struct MessageActionOverlay: View {
                 .offset(x: 46, y: -58)
                 .allowsHitTesting(false)
         }
-        .gesture(dragGesture)
     }
 
     private var quoteHeader: some View {
@@ -239,26 +247,29 @@ struct MessageActionOverlay: View {
     private func makeTiles() -> [TileSpec] {
         var list: [TileSpec] = []
         if request.role == .assistant {
-            list.append(TileSpec(title: playTitle, symbol: playSymbol, accent: true) { togglePlay() })
+            list.append(TileSpec(title: playTitle, symbol: playSymbol, accent: true) {
+                togglePlay()
+                onClose()
+            })
             if let onRegenerate = request.onRegenerate {
                 list.append(TileSpec(title: "重新回答", symbol: "arrow.clockwise", spin: true) {
-                    spinning = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.34) {
-                        close()
-                        onRegenerate()
-                    }
+                    onClose()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onRegenerate() }
                 })
             }
             list.append(TileSpec(title: copyDone ? "已复制" : "复制",
-                                 symbol: copyDone ? "checkmark" : "doc.on.doc.fill") { copyText() })
+                                 symbol: copyDone ? "checkmark" : "doc.on.doc.fill") {
+                copyText()
+                onClose()
+            })
             if request.onFeedback != nil {
                 list.append(TileSpec(title: "反馈", symbol: "text.bubble.fill") {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) { showFeedback = true }
+                    showFeedback = true
                 })
             }
             if let onDelete = request.onDeleteAssistant {
                 list.append(TileSpec(title: "删除", symbol: "trash.fill", danger: true) {
-                    close()
+                    onClose()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { onDelete() }
                 })
             }
@@ -267,16 +278,15 @@ struct MessageActionOverlay: View {
 
         // 我的消息
         list.append(TileSpec(title: copyDone ? "已复制" : "复制",
-                             symbol: copyDone ? "checkmark" : "doc.on.doc.fill") { copyText() })
+                             symbol: copyDone ? "checkmark" : "doc.on.doc.fill") {
+            copyText()
+            onClose()
+        })
         if let onEdit = request.onEdit {
-            list.append(TileSpec(title: "编辑", symbol: "square.and.pencil") {
-                close(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onEdit() }
-            })
+            list.append(TileSpec(title: "编辑", symbol: "square.and.pencil") { dismissThen(onEdit) })
         }
         if let onRetry = request.onRetry {
-            list.append(TileSpec(title: "重发", symbol: "arrow.clockwise") {
-                close(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onRetry() }
-            })
+            list.append(TileSpec(title: "重发", symbol: "arrow.clockwise") { dismissThen(onRetry) })
         }
         if request.onDeleteSingle != nil {
             list.append(TileSpec(title: "删除", symbol: "trash.fill", danger: true) { confirmSingle = true })
@@ -285,21 +295,20 @@ struct MessageActionOverlay: View {
             list.append(TileSpec(title: "从这里删", symbol: "trash.slash.fill", danger: true) { confirmFrom = true })
         }
         if let onCompact = request.onCompact {
-            list.append(TileSpec(title: "压缩以上", symbol: "arrow.down.right.and.arrow.up.left") {
-                close(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onCompact() }
-            })
+            list.append(TileSpec(title: "压缩以上", symbol: "arrow.down.right.and.arrow.up.left") { dismissThen(onCompact) })
         }
         if request.isQueued, let onWithdraw = request.onWithdraw {
-            list.append(TileSpec(title: "撤回", symbol: "arrow.uturn.backward") {
-                close(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onWithdraw() }
-            })
+            list.append(TileSpec(title: "撤回", symbol: "arrow.uturn.backward") { dismissThen(onWithdraw) })
         }
         if let onCopyScreenshot = request.onCopyScreenshot {
-            list.append(TileSpec(title: "复制截图", symbol: "camera.viewfinder") {
-                close(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onCopyScreenshot() }
-            })
+            list.append(TileSpec(title: "复制截图", symbol: "camera.viewfinder") { dismissThen(onCopyScreenshot) })
         }
         return list
+    }
+
+    private func dismissThen(_ action: @escaping () -> Void) {
+        onClose()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { action() }
     }
 
     private func tileButton(_ tile: TileSpec, index: Int) -> some View {
@@ -370,28 +379,6 @@ struct MessageActionOverlay: View {
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
             withAnimation(.easeOut(duration: 0.2)) { copyDone = false }
         }
-    }
-
-    // MARK: 手势 / 关闭
-
-    private var dragGesture: some Gesture {
-        DragGesture(minimumDistance: 6)
-            .onChanged { value in
-                guard value.translation.height > 0 else { return }
-                dragY = value.translation.height
-            }
-            .onEnded { value in
-                if value.translation.height > 90 || value.predictedEndTranslation.height > 220 {
-                    close()
-                } else {
-                    withAnimation(.spring(response: 0.36, dampingFraction: 0.8)) { dragY = 0 }
-                }
-            }
-    }
-
-    private func close() {
-        withAnimation(.easeIn(duration: 0.18)) { shown = false }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onClose() }
     }
 }
 
