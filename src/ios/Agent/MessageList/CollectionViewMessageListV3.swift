@@ -2102,11 +2102,10 @@ extension CollectionViewMessageListV3 {
         private struct ActionBarShape: Equatable {
             let showsBar: Bool
             init(bridge: CellStateBridgeV2, message: ChatMessage) {
-                // Mirror AssistantBlockView.canShowActionBar exactly: the bar
-                // renders only when regenerate AND delete hooks are both set
-                // (hooks are only set on assistant messages, so the role is
-                // implied).
-                showsBar = bridge.onRegenerate != nil && bridge.onDeleteMessage != nil
+                // [T-message-action-card 12-06 醒醒] 气泡下面那排图标已经删了，
+                // 改成按需长按弹操作卡；不存在「条挂上/摘掉」的高度变化。
+                // 恒 false，让这套旧的高度补丁彻底空转（不再白清缓存）。
+                showsBar = false
             }
         }
 

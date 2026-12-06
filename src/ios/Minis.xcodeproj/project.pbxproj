@@ -316,6 +316,7 @@
 		E5F200001 /* MarkdownPrepRegex.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5F200011 /* MarkdownPrepRegex.swift */; };
 		E5F200002 /* MinisMediaViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5F200012 /* MinisMediaViews.swift */; };
 		F1T00033 /* MessageActionBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1T00034 /* MessageActionBar.swift */; };
+		F1T0004A /* MessageActionCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1T0004B /* MessageActionCard.swift */; };
 		F1T0003B /* BubbleAudioActionBar.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1T0003C /* BubbleAudioActionBar.swift */; };
 		F1T00040 /* ScheduledPromptManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1T00041 /* ScheduledPromptManager.swift */; };
 		F1T00042 /* ScheduledPromptsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F1T00043 /* ScheduledPromptsView.swift */; };
@@ -1104,6 +1105,7 @@
 		E5F200011 /* MarkdownPrepRegex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MarkdownPrepRegex.swift; sourceTree = "<group>"; };
 		E5F200012 /* MinisMediaViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MinisMediaViews.swift; sourceTree = "<group>"; };
 		F1T00034 /* MessageActionBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageActionBar.swift; sourceTree = "<group>"; };
+		F1T0004B /* MessageActionCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageActionCard.swift; sourceTree = "<group>"; };
 		F1T0003C /* BubbleAudioActionBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BubbleAudioActionBar.swift; sourceTree = "<group>"; };
 		F1T00041 /* ScheduledPromptManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScheduledPromptManager.swift; sourceTree = "<group>"; };
 		F1T00043 /* ScheduledPromptsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScheduledPromptsView.swift; sourceTree = "<group>"; };
@@ -2571,6 +2573,7 @@
 				E5F200011 /* MarkdownPrepRegex.swift */,
 				E5F200012 /* MinisMediaViews.swift */,
 				F1T00034 /* MessageActionBar.swift */,
+				F1T0004B /* MessageActionCard.swift */,
 				F1T0003C /* BubbleAudioActionBar.swift */,
 				E5F200013 /* AssistantBlockView.swift */,
 				E5F200014 /* ChatMessageViews.swift */,
@@ -3301,6 +3304,7 @@
 				E5F200001 /* MarkdownPrepRegex.swift in Sources */,
 				E5F200002 /* MinisMediaViews.swift in Sources */,
 				F1T00033 /* MessageActionBar.swift in Sources */,
+				F1T0004A /* MessageActionCard.swift in Sources */,
 				F1T0003B /* BubbleAudioActionBar.swift in Sources */,
 				E5F200003 /* AssistantBlockView.swift in Sources */,
 				E5F200004 /* ChatMessageViews.swift in Sources */,

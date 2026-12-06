@@ -5826,6 +5826,13 @@ final class SelectableMarkdownTextView: UITextView, UIGestureRecognizerDelegate 
     /// Set by the SwiftUI layer so the menu item can reach the owning turn.
     var onCopyScreenshot: (() -> Void)?
 
+    /// [T-message-action-card 12-06 醒醒] 长按正文 → 消息操作卡。
+    /// 设了它以后，0.4 秒长按先于系统的选字长按触发（系统那个约 0.5 秒），
+    /// 选字还在，只是挪到双击（双击本来就能选词）。
+    var onLongPressAction: (() -> Void)?
+    /// 我们自己的长按；选中态下让位给系统扩展选择。
+    private weak var actionLongPressGesture: UILongPressGestureRecognizer?
+
     /// Coalesce guard for math-attachment `onLoad` refreshes. With hundreds of
     /// formulas each completing asynchronously, scheduling a full
     /// `refreshAttachmentViews()` per callback multiplies the cost N×; instead
@@ -6063,6 +6070,15 @@ final class SelectableMarkdownTextView: UITextView, UIGestureRecognizerDelegate 
         codeTap.delegate = self
         addGestureRecognizer(codeTap)
         inlineCodeTapGesture = codeTap
+
+        // [T-message-action-card 12-06 醒醒] 0.4 秒长按开消息操作卡。
+        // 比系统的选字长按（约 0.5 秒）早，先识别就先赢；系统那个自然失败，
+        // 所以长按不会再冒出一片蓝。双击选词、点链接都不受影响。
+        let cardPress = UILongPressGestureRecognizer(target: self, action: #selector(handleActionLongPress(_:)))
+        cardPress.minimumPressDuration = 0.4
+        cardPress.delegate = self
+        addGestureRecognizer(cardPress)
+        actionLongPressGesture = cardPress
 
         // [T-ios-text-selection-autoscroll-followthrough] A non-cancelling,
         // zero-duration long-press that simply TRACKS the live touch during a
@@ -6382,6 +6398,13 @@ final class SelectableMarkdownTextView: UITextView, UIGestureRecognizerDelegate 
 
     private let tapLogger = AppLogger(category: "MarkdownTap")
 
+    /// [T-message-action-card 12-06 醒醒] 0.4 秒长按 → 交给气泡弹操作卡。
+    @objc private func handleActionLongPress(_ gesture: UILongPressGestureRecognizer) {
+        guard gesture.state == .began, let onLongPressAction = onLongPressAction else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        onLongPressAction()
+    }
+
     private func showCopiedFeedback(at charIndex: Int) {
         var effectiveRange = NSRange()
         guard textStorage.attribute(.inlineCodeText, at: charIndex, effectiveRange: &effectiveRange) != nil else { return }
@@ -6428,6 +6451,15 @@ final class SelectableMarkdownTextView: UITextView, UIGestureRecognizerDelegate 
     // even when isScrollEnabled=false; reject horizontal pans that
     // originate inside a scrollable code block subview.
     override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        // [T-message-action-card 12-06 醒醒] 长按开操作卡：有选区时不抢
+        // （那是在扩展选择），附件区（代码块/表格/图片）也不抢。
+        if gestureRecognizer === actionLongPressGesture {
+            guard onLongPressAction != nil else { return false }
+            if let sel = selectedTextRange, !sel.isEmpty { return false }
+            let p = gestureRecognizer.location(in: self)
+            for v in attachmentViews where v.frame.contains(p) { return false }
+            return true
+        }
         if gestureRecognizer == self.panGestureRecognizer {
             let location = gestureRecognizer.location(in: self)
             // Check if touch is inside any code block UITextView subview
@@ -8467,6 +8499,9 @@ struct SelectableMarkdownView: UIViewRepresentable {
     var onReadAloud: (() -> Void)?
     /// [T-selection-menu-minis-tts] "Read Selection" (selected text) via Minis TTS.
     var onSpeakText: ((String) -> Void)?
+    /// [T-message-action-card 12-06 醒醒] 长按气泡正文 → 消息操作卡。
+    /// nil 时保持系统原本的长按选字（独立 markdown 预览等场景不传）。
+    var onLongPressAction: (() -> Void)? = nil
     @Environment(\.openURL) private var openURL
 
     func makeCoordinator() -> Coordinator {
@@ -8526,6 +8561,7 @@ struct SelectableMarkdownView: UIViewRepresentable {
         textView.onCopyScreenshot = onCopyScreenshot
         textView.onReadAloud = onReadAloud
         textView.onSpeakText = onSpeakText
+        textView.onLongPressAction = onLongPressAction
         #if DEBUG
         // [T-ios-markdown-rerender-burst] makeUIView creates a FRESH textView +
         // resets lastMarkdown="", forcing the next updateUIView through a full
@@ -8547,6 +8583,7 @@ struct SelectableMarkdownView: UIViewRepresentable {
         textView.onCopyScreenshot = onCopyScreenshot
         textView.onReadAloud = onReadAloud
         textView.onSpeakText = onSpeakText
+        textView.onLongPressAction = onLongPressAction
 
         let currentFontSize = FontSettings.shared.scaledMessage(16.5)
         let fontChanged = context.coordinator.lastFontSize != currentFontSize

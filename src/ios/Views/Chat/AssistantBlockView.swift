@@ -42,14 +42,36 @@ struct AssistantBlockView: View {
     @Binding var highlightedBlockId: UUID?
     @Binding var detailBlock: AssistantBlock?
     private var isHighlighted: Bool { highlightedBlockId == block.id }
-    /// The action bar belongs to completed assistant replies only. A cell can
-    /// receive speech hooks while it represents a user/system row during reuse;
-    /// requiring both actions prevents controls from appearing on non-AI content.
-    private var canShowActionBar: Bool {
-        message.role == .assistant && onRegenerate != nil && onDeleteMessage != nil
+    /// [T-message-action-card 12-06 醒醒] 长按气泡弹出的操作卡。
+    /// 以前这一排图标常驻在气泡下面，现在收进卡片：功能一个不少，平时不占地方。
+    @State private var showActionCard = false
+    @State private var actionCardText = ""
+    private func presentActionCard(_ text: String) {
+        guard message.role == .assistant else { return }
+        // 正在生成的那条别弹：流式快照会重配 cell，卡片会被一起收掉。
+        // 跟旧操作条一样，只对已经完成的回复开放。
+        guard onRegenerate != nil || onDeleteMessage != nil else { return }
+        actionCardText = text
+        showActionCard = true
     }
 
     var body: some View {
+        blockContent
+            .sheet(isPresented: $showActionCard) {
+                MessageActionCard(
+                    speakText: actionCardText,
+                    voiceFileURL: voiceBubbleFileURL,
+                    onSpeak: onSpeakText,
+                    controller: speechController,
+                    onRegenerate: onRegenerate,
+                    onDelete: onDeleteMessage,
+                    onFeedback: onFeedback
+                )
+            }
+    }
+
+    @ViewBuilder
+    private var blockContent: some View {
         switch block.kind {
         case .text:
             if !block.content.isEmpty {
@@ -87,15 +109,6 @@ struct AssistantBlockView: View {
                             if let activeSticker {
                                 StickerThumbnailView(sticker: activeSticker)
                             }
-                            // [T-message-action-bar 09-11] One action bar under the
-                            // LAST bubble group of the last text block — the reply's
-                            // visible tail. It reads THE WHOLE BLOCK (all segments),
-                            // not just the last segment, so "播放本条" means this
-                            // message's complete text.
-                            if Self.isLastTextBlock(of: message, block: block),
-                               canShowActionBar {
-                                actionBar(forBlockContent: finalContent)
-                            }
                         }
                         .id(appearanceStudio.themePackRevision)
                     } else {
@@ -105,10 +118,6 @@ struct AssistantBlockView: View {
                             }
                             if let activeSticker {
                                 StickerThumbnailView(sticker: activeSticker)
-                            }
-                            if Self.isLastTextBlock(of: message, block: block),
-                               canShowActionBar {
-                                actionBar(forBlockContent: finalContent)
                             }
                         }
                         .id(appearanceStudio.themePackRevision)
@@ -217,13 +226,13 @@ struct AssistantBlockView: View {
             AppearanceStudio.shared.currentThemePack().chatDisplay)
         VStack(alignment: .leading, spacing: 2) {
             if display == .flat || display == .document {
-                textBlockView(markdown: content)
+                textBlockView(markdown: content, onLongPress: { presentActionCard(content) })
                     .padding(.vertical, 4)
             } else {
                 // [bubble-packs] Row surface stretches the bubble to
                 // the full column width; text surface hugs the text.
                 // Padding and border come from the pack, colours do not.
-                let bubbled = textBlockView(markdown: content)
+                let bubbled = textBlockView(markdown: content, onLongPress: { presentActionCard(content) })
                     .padding(.horizontal, MinisThemeShape.assistantPadding)
                     .padding(.vertical, 8)
                 if MinisThemeShape.assistantSurface == .row {
@@ -271,7 +280,7 @@ struct AssistantBlockView: View {
                             // 这样代码卡片才能从气泡里"脱"出来，是独立的卡。
                             // [bubble-packs] Row surface, pack padding
                             // and border, same as singleTextBubble.
-                            let bubbled = textBlockView(markdown: text)
+                            let bubbled = textBlockView(markdown: text, onLongPress: { presentActionCard(actionContent) })
                                 .padding(.horizontal, MinisThemeShape.assistantPadding)
                                 .padding(.vertical, 8)
                             if MinisThemeShape.assistantSurface == .row {
@@ -315,10 +324,6 @@ struct AssistantBlockView: View {
             }
             if let sticker {
                 StickerThumbnailView(sticker: sticker)
-            }
-            if Self.isLastTextBlock(of: message, block: block),
-               canShowActionBar {
-                actionBar(forBlockContent: actionContent)
             }
             }
             // [bubble-packs] Meta below removed, same as
@@ -367,37 +372,6 @@ struct AssistantBlockView: View {
         return last.id == block.id
     }
 
-    /// The kelivo-style action row (copy / play-pause / stop). Uses the
-    /// selection-TTS hook (`onSpeakText`) so the bubble speaks through the
-    /// service-layer voice; the vm doubles as the SpeechControlling for
-    /// pause/resume/stop. Nil hooks (streaming / bridging gaps) hide the bar.
-    @ViewBuilder
-    private func actionBar(forBlockContent content: String) -> some View {
-        if let onSpeakText, let controller = speechController {
-            // [T-action-bar-play-bubble 09-13] Reply with a voice bubble →
-            // Play replays the bubble's audio file (its synthesized audio IS
-            // this reply's voice form; re-synthesizing the text would produce
-            // a second, differently-timed take and waste a vendor call).
-            if let fileURL = voiceBubbleFileURL {
-                BubbleAudioActionBar(fileURL: fileURL,
-                                     onRegenerate: { onRegenerate?() },
-                                     onDelete: { onDeleteMessage?() },
-                                     speakText: content,
-                                     onSpeak: onSpeakText,
-                                     onFeedback: onFeedback)
-            } else {
-                MessageActionBar(
-                    speakText: content,
-                    onSpeak: onSpeakText,
-                    controller: controller,
-                    onRegenerate: { onRegenerate?() },
-                    onDelete: { onDeleteMessage?() },
-                    onFeedback: onFeedback
-                )
-            }
-        }
-    }
-
     /// Split assistant markdown into bubble segments on blank lines.
     /// Empty when the content should stay one bubble (no blank lines, or
     /// structural markdown that must not be shredded).
@@ -422,7 +396,7 @@ struct AssistantBlockView: View {
     }
 
     @ViewBuilder
-    private func textBlockView(markdown: String) -> some View {
+    private func textBlockView(markdown: String, onLongPress: (() -> Void)? = nil) -> some View {
         SelectableMarkdownView(
             markdown: markdown,
             cachedContent: markdown == block.content ? block.cachedMarkdown : nil,
@@ -434,7 +408,8 @@ struct AssistantBlockView: View {
             onTapBlank: onTapBlank,
             onCopyScreenshot: onCopyScreenshot,
             onReadAloud: onReadAloud,
-            onSpeakText: onSpeakText
+            onSpeakText: onSpeakText,
+            onLongPressAction: onLongPress
         )
         .fixedSize(horizontal: false, vertical: true)
         .modifier(MinisOpenURLHandler())
