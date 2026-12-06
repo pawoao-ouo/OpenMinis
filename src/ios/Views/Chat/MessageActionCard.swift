@@ -110,10 +110,7 @@ struct MessageActionOverlay: View {
                 .onTapGesture { close() }
 
             card
-                .frame(maxWidth: 520)
-                .padding(.horizontal, 12)
-                .padding(.bottom, 8)
-                .offset(y: shown ? dragY : 480)
+                .offset(y: shown ? dragY : 640)
                 .animation(.spring(response: 0.34, dampingFraction: 0.88), value: shown)
 
             if showFeedback {
@@ -130,6 +127,7 @@ struct MessageActionOverlay: View {
                         onClose: { withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) { showFeedback = false } }
                     )
                     .padding(.horizontal, 34)
+                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                 .transition(.opacity)
@@ -182,21 +180,20 @@ struct MessageActionOverlay: View {
             .padding(.bottom, 12 + bottomSafe)
         }
         .background(
-            RoundedRectangle(cornerRadius: 30, style: .continuous)
-                .fill(CSSThemeVariables.card(scope: scope))
-                .shadow(color: .black.opacity(0.22), radius: 30, x: 0, y: -12)
+            UnevenRoundedRectangle(topLeadingRadius: 30, bottomLeadingRadius: 0,
+                                   bottomTrailingRadius: 0, topTrailingRadius: 30,
+                                   style: .continuous)
+                .fill(CSSThemeVariables.surface(scope: scope))
+                .shadow(color: .black.opacity(0.22), radius: 26, x: 0, y: -8)
+                .ignoresSafeArea(edges: .bottom)
         )
         .overlay(alignment: .topLeading) {
             VoiceCatMascot(ink: catInk)
                 .frame(width: 86, height: 60)
                 .offset(x: 46, y: -58)
-                .opacity(catLanded ? 1 : 0)
-                .scaleEffect(catLanded ? 1 : 0.86, anchor: .bottom)
-                .animation(.spring(response: 0.45, dampingFraction: 0.6).delay(0.04), value: catLanded)
                 .allowsHitTesting(false)
         }
         .gesture(dragGesture)
-        .onAppear { catLanded = true }
     }
 
     private var quoteHeader: some View {
@@ -255,7 +252,9 @@ struct MessageActionOverlay: View {
             list.append(TileSpec(title: copyDone ? "已复制" : "复制",
                                  symbol: copyDone ? "checkmark" : "doc.on.doc.fill") { copyText() })
             if request.onFeedback != nil {
-                list.append(TileSpec(title: "反馈", symbol: "text.bubble.fill") { showFeedback = true })
+                list.append(TileSpec(title: "反馈", symbol: "text.bubble.fill") {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.86)) { showFeedback = true }
+                })
             }
             if let onDelete = request.onDeleteAssistant {
                 list.append(TileSpec(title: "删除", symbol: "trash.fill", danger: true) {
@@ -337,10 +336,6 @@ struct MessageActionOverlay: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(TilePressStyle())
-        .opacity(shown ? 1 : 0)
-        .offset(y: shown ? 0 : 6)
-        .animation(.spring(response: 0.4, dampingFraction: 0.82)
-                    .delay(0.02 + Double(index) * 0.012), value: shown)
     }
 
     // MARK: 动作

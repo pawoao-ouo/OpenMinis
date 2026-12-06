@@ -799,13 +799,6 @@ struct AIChatView: View {
                     .animation(.easeOut(duration: 0.28), value: vm.isLoadingSession)
                     .allowsHitTesting(false)
                 }
-                .overlay {
-                    if let payload = actionCardPayload {
-                        MessageActionOverlay(request: payload,
-                                             onClose: { actionCardPayload = nil })
-                            .transition(.opacity)
-                    }
-                }
                 .onReceive(NotificationCenter.default.publisher(for: .minisShowMessageActions)) { note in
                     guard let req = note.object as? MessageActionPayload else { return }
                     // 键盘还开着就先收：卡片贴底，不能被键盘挡在后面。
@@ -1792,6 +1785,17 @@ struct AIChatView: View {
         // descendants (e.g. ToolCapsuleView's long-press menu) can react to
         // `vm.isProcessing` without threading the vm through every level.
         .environmentObject(vm)
+        // [T-message-action-card 12-07 醒醒] 操作卡挂在整页最外层：要盖住输入栏，
+        // 不能再缩在消息区里面（那样卡片底边在输入栏上面，看着悬空）。
+        .overlay {
+            if let payload = actionCardPayload {
+                MessageActionOverlay(request: payload,
+                                     onClose: { actionCardPayload = nil })
+                    .ignoresSafeArea()
+                    .transition(.opacity)
+                    .zIndex(500)
+            }
+        }
     }
 
     // MARK: - Home Screen Quick Actions
