@@ -299,6 +299,17 @@ private struct BridgedAssistantHeaderV3: View {
         return SoulStore.displayName(for: resolvedPersonaID)
     }
 
+    /// [fixed-header 12-06] 头像行的高度标尺：算出来，不测。
+    /// 见 `.frame(height:)` 那条注释；这里只负责把名字/时间的实际字高算进去。
+    private var fixedHeaderHeight: CGFloat {
+        let nameLine = UIFont.preferredFont(forTextStyle: .body).lineHeight
+        var h = 4 + max(MinisThemeShape.avatarSize, nameLine) + 8
+        if MinisThemeShape.assistantMeta == .above {
+            h += 2 + ceil(fontSettings.scaledApp(10) * 1.3)
+        }
+        return ceil(h)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 2) {
             HStack(spacing: 8) {
@@ -363,20 +374,15 @@ private struct BridgedAssistantHeaderV3: View {
         }
         .padding(.top, 4)
         .padding(.bottom, 0)
-        // [header-floor 11-24 醒醒] 内容高度兜底：绝不低于头像 + 上下留白。
+        // [fixed-header 12-06 醒醒] 头像行高度改成算出来的定值，不再让容器自己量。
         //
-        // 她报的现象：AI 回复时头像被裁成半截、压在气泡下面。
-        // 日志实锤（12:33:07.555 / .617）同一格在 62ms 内被量成 50 → 38，
-        // 而 SelfSizingCell 是 `contentView.clipsToBounds = true`，
-        // 格高一旦落到 38（= 头像直径），头像就顶满被切。
+        // 11-24 的日志：同一格 62ms 内被测成 50 → 38；38 那一帧只剩头像高，
+        // 下面 12pt 留白没了，下一条气泡就顶上来——她看到的就是「气泡粘着头像」
+        // 一起冒出来。minHeight 只是抬高地板，挡不住第二遍被量小。
         //
-        // 这里用 minHeight 把测量地板抬上去：UIKit 再怎么重测、
-        // 缓存再怎么闪，量到的也不会小于这个值。这是渲染层兜底，
-        // 不去碰那套带 FB13213926 闪退史的自适应测量机制。
-        //
-        // 放在横向 frame **里面**（先定最小高，再撑满宽），
-        // 这样 minHeight 只作用于竖向测量，不会影响宽度分配。
-        .frame(minHeight: MinisThemeShape.avatarSize + 12)
+        // 现在高度 = 上 4 + max(头像, 名字行高) + 下 8；时间在上时再加
+        // 「2 间距 + 一行时间」。名字/时间跟着系统字号走，字号调大也不会裁字。
+        .frame(height: fixedHeaderHeight, alignment: .top)
         .frame(maxWidth: .infinity, alignment: .leading)
         .frame(maxWidth: maxWidth > 0 ? maxWidth : .infinity, alignment: .leading)
         .frame(maxWidth: .infinity)
@@ -2352,6 +2358,13 @@ extension CollectionViewMessageListV3 {
                     // is pin while the keyboard is still moving — see
                     // pinAfterKeyboardSettles.
                     guard let self, self.scrollMode == .autoScrolling else { return }
+                    // [send-absorb 12-06 醒醒] 发送这条路只有 scrollToBottomSignal，
+                    // 没有 forceScrollToBottom；而「输入栏变矮、新气泡吃掉这段高度」
+                    // 的吸收窗口只在 force 那边打开。贴纸/图片发送时输入栏一下矮
+                    // 56~160pt，没有吸收就只能重新钉底——键盘在落、列表在追，看起来
+                    // 就是气泡弹一下。这里把同一个窗口打开（2 秒），让快照把新行
+                    // 吃掉的高度先吸走；吸收不了的再由下面的兜底去对。
+                    self.composerShrinkAbsorbDeadline = CFAbsoluteTimeGetCurrent() + 2.0
                     self.pinAfterKeyboardSettles(animated: false)
                 }
                 .store(in: &subscriptions)
@@ -4020,12 +4033,7 @@ extension CollectionViewMessageListV3 {
                     // forceRelax bypasses the monotonic guard.
                     applySubViewportCompensation(caller: "snapshot-shrink", forceRelax: true)
                 } else if scrollMode == .autoScrolling && maxOff > 0 {
-                    // [send-bubble-jump 12-06 醒醒] 新气泡进场时这里原来是硬写
-                    // contentOffset：内容一出现就已经在终点，但屏幕上那一帧
-                    // 看着就是「跳一下」。改成和流式出字同一条 0.14 秒滑动，
-                    // 气泡顺势滑上来；差值大于 160 或用户正在拖动时它自己会
-                    // 退回一帧到位（见 glideOffset 的守卫）。
-                    glideOffset(to: maxOff, in: cv)
+                    cv.contentOffset.y = maxOff
                     // Deferred pin-to-bottom: UIHostingConfiguration self-sizing may
                     // complete asynchronously after layoutIfNeeded(), updating contentSize
                     // via KVO. But if another applySnapshot starts before that KVO fires,
