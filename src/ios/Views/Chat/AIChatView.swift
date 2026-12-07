@@ -951,14 +951,6 @@ struct AIChatView: View {
         } message: {
             Text(AppLocalized("All messages in this session will be permanently deleted, along with this session's workspace, attachments, offloads and browser files."))
         }
-        // [T-regen-truncate-confirm] 编辑旧消息再发送同样会截断后面全部；
-        // 条数在弹窗出现前算好，确认后才进原来的截断+重发路径。
-        .alert("提交编辑并发送？", isPresented: $showEditTruncateConfirm) {
-            Button("删除并发送", role: .destructive) { performSaveEditNow() }
-            Button("取消", role: .cancel) {}
-        } message: {
-            Text("这条消息之后的 \(editTruncateCount) 条消息会被删除，无法撤销。")
-        }
         // [T-action-bar 09-12] A message turn is not safely deletable as a
         // single row: its model history can contain tool-use/result rows and
         // continuation rows. The safe operation is delete-from-its-user-prompt,
@@ -3675,6 +3667,15 @@ struct AIChatView: View {
         .padding(.horizontal, 12)
         .padding(.top, 4)
         .padding(.bottom, 2)
+        // [T-regen-truncate-confirm] 编辑提交前的截断确认挂在编辑提示条上：
+        // 它只在编辑时挂载，且不往主 body 的巨型修饰链再加一层 .alert
+        // （编译器会在主链上 type-check 超时）。
+        .alert("提交编辑并发送？", isPresented: $showEditTruncateConfirm) {
+            Button("删除并发送", role: .destructive) { performSaveEditNow() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("这条消息之后的 \(editTruncateCount) 条消息会被删除，无法撤销。")
+        }
         return AnyView(view)
     }
 
