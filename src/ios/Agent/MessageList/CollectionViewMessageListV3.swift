@@ -3400,8 +3400,16 @@ extension CollectionViewMessageListV3 {
                         // rendered row can never disagree.
                         let isActive = isLastMsg && vm.isProcessing
                             && (footerMsg?.shouldShowTypingIndicator ?? false)
+                        let hasUsage = (footerMsg?.streamInterruptCount ?? 0) > 0
+                            || (cellBridges[footerMsgId]?.showUsage == true)
+                        let footerHasContent = hasError || showsResume || isActive || hasUsage
                         footerProminent = hasError || showsResume || isActive
-                        layout.setFooterHug(!footerProminent, at: i)
+                        // [T-bubble-stick 12-07 醒醒] 空 footer 是零高，它自己的
+                        // 间距本来就不加；如果上一块还按 hug 把 block→footer 的
+                        // 间距也吃掉，下一条消息就会直接黏在气泡上（916 偶尔黏
+                        // 一起的根因）。没有内容的 footer 不许 hug，让上一块照常
+                        // 留出 itemSpacing。
+                        layout.setFooterHug(footerHasContent ? !footerProminent : false, at: i)
 
                     }
 
