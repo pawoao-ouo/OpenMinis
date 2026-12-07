@@ -425,25 +425,11 @@ struct AIChatView: View {
     /// whole turn (its preceding user prompt + every following message).
     @State private var pendingAssistantDeleteId: UUID?
 
-    /// [T-message-action-card 12-07 醒醒] 长按气泡后由 cell 发通知过来，
-    /// 卡片在本页顶层弹（和加号抽屉同一套系统 sheet，猫站在卡片沿上）。
-    /// 反馈弹窗也走这一张 sheet：用枚举串行，避免两个 .sheet 抢同一帧。
-    private enum ChatPresentation: Identifiable {
-        case actions(MessageActionPayload)
-        case feedback(MessageActionPayload)
-
-        var id: String {
-            switch self {
-            case .actions(let payload): return "actions-\(payload.id.uuidString)"
-            case .feedback(let payload): return "feedback-\(payload.id.uuidString)"
-            }
-        }
-    }
-
-    @State private var chatSheet: ChatPresentation?
-    /// 反馈请求先挂在这里：等操作卡的 sheet 真正收干净（onDismiss）再弹，
-    /// 同一帧起两个 sheet 系统会吞掉第二个。
-    @State private var pendingFeedback: MessageActionPayload?
+    /// [T-message-action-card 12-07 醒醒] 长按卡片和反馈弹窗都是本页的 overlay：
+    /// iOS 26 的系统 sheet 透明底失效（FB23093425，小 detent 还会套玻璃），
+    /// 自己画才能保持小抽屉的样子。
+    @State private var actionCardPayload: MessageActionPayload?
+    @State private var feedbackPayload: MessageActionPayload?
     /// [T-new-chat-menu-entry] Confirmation gate for "New Chat" from the "…"
     /// menu while the current session is still streaming: stopping the task is
     /// destructive enough to warrant an explicit confirm.
@@ -573,7 +559,7 @@ struct AIChatView: View {
             || callbackDetailTarget != nil || helperSheetTarget != nil
             || showVoiceSettingsSheet
             || showKernelLogs
-            || chatSheet != nil
+            || actionCardPayload != nil || feedbackPayload != nil
     }
 
     /// Tracks whether this ChatView is the currently visible screen.
@@ -821,14 +807,12 @@ struct AIChatView: View {
                     // 键盘还开着就先收：卡片贴底，不能被键盘挡在后面。
                     UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder),
                                                     to: nil, from: nil, for: nil)
-                    chatSheet = .actions(req)
+                    actionCardPayload = req
                 }
                 .onReceive(NotificationCenter.default.publisher(for: .minisShowMessageFeedback)) { note in
                     guard let req = note.object as? MessageActionPayload else { return }
-                    // 操作卡正在收，同一帧不能起第二个 sheet；先记下来，
-                    // 等 onDismiss 真正收干净再弹。
-                    pendingFeedback = req
-                    chatSheet = nil
+                    // 卡片正在滑下去，反馈弹窗直接盖上来；两者都是本页 overlay。
+                    feedbackPayload = req
                 }
                 .onChange(of: vm.isLoadingSession) { newValue in
                     // [SpinnerTrace] Every transition of the
@@ -1809,23 +1793,25 @@ struct AIChatView: View {
         // descendants (e.g. ToolCapsuleView's long-press menu) can react to
         // `vm.isProcessing` without threading the vm through every level.
         .environmentObject(vm)
-        // [T-message-action-card 12-07 醒醒] 操作卡改成和加号抽屉同一套：系统 sheet
-        // 弹出（从底部滑上来、可下拉收起），不再自己拿 offset 做动画。
-        .sheet(item: $chatSheet, onDismiss: {
-            if let req = pendingFeedback {
-                pendingFeedback = nil
-                chatSheet = .feedback(req)
+        // [T-message-action-card 12-07 醒醒] iOS 26 系统 sheet 的透明底失效
+        // （FB23093425），卡片和反馈都改成本页 overlay 自己画。
+        .overlay {
+            ZStack {
+                if let payload = actionCardPayload {
+                    MessageActionOverlay(request: payload, onClose: {
+                        // 收尾动画回调可能晚到；别把新弹的那张一起清掉。
+                        if actionCardPayload?.id == payload.id { actionCardPayload = nil }
+                    })
+                    .zIndex(600)
+                }
+                if let feedback = feedbackPayload {
+                    MessageFeedbackOverlay(request: feedback, onClose: {
+                        if feedbackPayload?.id == feedback.id { feedbackPayload = nil }
+                    })
+                    .zIndex(700)
+                }
             }
-        }) { item in
-            switch item {
-            case .actions(let payload):
-                MessageActionSheet(request: payload, onClose: { chatSheet = nil })
-                    .presentationDetents([.height(payload.sheetHeight)])
-                    .presentationDragIndicator(.hidden)
-                    .presentationBackground(.clear)
-            case .feedback(let payload):
-                MessageFeedbackSheet(request: payload, onClose: { chatSheet = nil })
-            }
+            .ignoresSafeArea()
         }
     }
 

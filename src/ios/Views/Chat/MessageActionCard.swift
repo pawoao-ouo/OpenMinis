@@ -27,11 +27,8 @@ extension Notification.Name {
 final class MessageActionPayload: NSObject, Identifiable {
     enum Role { case assistant, user }
 
-    /// .sheet(item:) 要的标识；每次长按新建一个，同一会话里连按也只弹一张。
+    /// 每次长按新建一个，同一会话里连按也只弹一张。
     let id = UUID()
-    /// 抽屉高度：卡片自身高度 + 猫站的那一截。多出来的透明区看不见（窗外还是
-    /// 后面的聊天），只保证卡片和猫不被顶边裁掉。
-    var sheetHeight: CGFloat { role == .user ? 400 : 340 }
     let role: Role
     let messageId: UUID
     let text: String
@@ -67,13 +64,16 @@ final class MessageActionPayload: NSObject, Identifiable {
 
 // MARK: - 抽屉（长按气泡弹出）
 
-/// [T-message-action-card 12-07 醒醒] 改成和加号抽屉同一套：系统 sheet 弹出，
-/// 从底部滑上来、可下拉收起，不再自己拿 offset 做动画（那层透明叠加就是
-/// 图标残影的来源）。sheet 背景全透明，上面留一截空白让猫站在卡片沿上。
-struct MessageActionSheet: View {
+/// [T-message-action-card 12-07 醒醒] iOS 26 的系统 sheet 透明底失效
+/// （FB23093425，小 detent 还会套一层玻璃），所以卡片改回本页 overlay：
+/// 只做一条「卡片从底部滑上来」的动画，整层不做透明度过渡——914 的图标残影
+/// 就是叠加层淡入 + 卡片位移两条动画一起跑出来的。上面不放压暗，光标透明。
+struct MessageActionOverlay: View {
     let request: MessageActionPayload
     var onClose: () -> Void
 
+    @State private var shown = false
+    @State private var dragY: CGFloat = 0
     @State private var copyDone = false
     @State private var spinning = false
     @State private var confirmSingle = false
@@ -107,30 +107,56 @@ struct MessageActionSheet: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            Spacer(minLength: 0)
+        ZStack(alignment: .bottom) {
+            // 只留透明的点击收卡层，不压暗：避免再出现「发灰/闪」。
+            Color.black.opacity(0.001)
+                .ignoresSafeArea()
                 .contentShape(Rectangle())
-                .onTapGesture { onClose() }
+                .onTapGesture { close() }
+
             card
                 .frame(maxWidth: .infinity)
+                .offset(y: shown ? dragY : 600)
+                .gesture(dragGesture)
         }
-        // sheet 的内容默认让出 Home 条那 34pt；卡片要吃到屏幕底，底部内边距
-        // 才和以前一样是「离屏幕底 12pt + 安全区」，不会凭空多一截空白。
         .ignoresSafeArea(edges: .bottom)
+        .onAppear {
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.88)) { shown = true }
+        }
         .confirmationDialog("删除这条消息？", isPresented: $confirmSingle, titleVisibility: .visible) {
             Button("删除", role: .destructive) {
-                onClose()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { request.onDeleteSingle?() }
+                close()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { request.onDeleteSingle?() }
             }
-            Button("取消", role: .cancel) { onClose() }
+            Button("取消", role: .cancel) { close() }
         }
         .confirmationDialog("从这里往下全删？", isPresented: $confirmFrom, titleVisibility: .visible) {
             Button("全部删除", role: .destructive) {
-                onClose()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { request.onDeleteFrom?() }
+                close()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { request.onDeleteFrom?() }
             }
-            Button("取消", role: .cancel) { onClose() }
+            Button("取消", role: .cancel) { close() }
         }
+    }
+
+    private var dragGesture: some Gesture {
+        DragGesture()
+            .onChanged { value in
+                guard value.translation.height > 0 else { return }
+                dragY = value.translation.height
+            }
+            .onEnded { value in
+                if value.translation.height > 90 || value.predictedEndTranslation.height > 220 {
+                    close()
+                } else {
+                    withAnimation(.spring(response: 0.36, dampingFraction: 0.8)) { dragY = 0 }
+                }
+            }
+    }
+
+    private func close() {
+        withAnimation(.easeIn(duration: 0.18)) { shown = false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onClose() }
     }
 
     // MARK: 卡片本体
@@ -226,31 +252,31 @@ struct MessageActionSheet: View {
         if request.role == .assistant {
             list.append(TileSpec(title: playTitle, symbol: playSymbol, accent: true) {
                 togglePlay()
-                onClose()
+                close()
             })
             if let onRegenerate = request.onRegenerate {
                 list.append(TileSpec(title: "重新回答", symbol: "arrow.clockwise", spin: true) {
-                    onClose()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onRegenerate() }
+                    close()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { onRegenerate() }
                 })
             }
             list.append(TileSpec(title: copyDone ? "已复制" : "复制",
                                  symbol: copyDone ? "checkmark" : "doc.on.doc.fill") {
                 copyText()
-                onClose()
+                close()
             })
             if request.onFeedback != nil {
                 list.append(TileSpec(title: "反馈", symbol: "text.bubble.fill") {
-                    // [T-message-action-card 12-07 醒醒] 先收卡；反馈弹窗由聊天页
-                    // 在卡片收干净后弹，所以点完按钮整张卡不会留在后面。
-                    onClose()
+                    // [T-message-action-card 12-07 醒醒] 卡先滑下去，反馈弹窗由
+                    // 聊天页的 overlay 接着弹，不在卡里叠一张。
+                    close()
                     NotificationCenter.default.post(name: .minisShowMessageFeedback, object: request)
                 })
             }
             if let onDelete = request.onDeleteAssistant {
                 list.append(TileSpec(title: "删除", symbol: "trash.fill", danger: true) {
-                    onClose()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { onDelete() }
+                    close()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { onDelete() }
                 })
             }
             return list
@@ -260,7 +286,7 @@ struct MessageActionSheet: View {
         list.append(TileSpec(title: copyDone ? "已复制" : "复制",
                              symbol: copyDone ? "checkmark" : "doc.on.doc.fill") {
             copyText()
-            onClose()
+            close()
         })
         if let onEdit = request.onEdit {
             list.append(TileSpec(title: "编辑", symbol: "square.and.pencil") { dismissThen(onEdit) })
@@ -287,8 +313,8 @@ struct MessageActionSheet: View {
     }
 
     private func dismissThen(_ action: @escaping () -> Void) {
-        onClose()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { action() }
+        close()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { action() }
     }
 
     private func tileButton(_ tile: TileSpec, index: Int) -> some View {
@@ -408,33 +434,42 @@ struct VoiceCatMascot: View {
     }
 }
 
-// MARK: - 反馈弹窗（页面级）
+// MARK: - 反馈弹窗（页面级 overlay）
 
-/// [T-message-action-card 12-07 醒醒] 反馈不再挂在操作卡里面：点反馈先收卡，
-/// 聊天页等卡收干净再弹这一张，所以点完整张卡不会留在后面。
-struct MessageFeedbackSheet: View {
+/// [T-message-action-card 12-07 醒醒] 反馈弹窗住在聊天页的 overlay 里，
+/// 不经过系统 sheet：iOS 26 sheet 的透明底会失效，且这样能保持居中 + 缩放入场。
+struct MessageFeedbackOverlay: View {
     let request: MessageActionPayload
     var onClose: () -> Void
 
+    @State private var shown = false
+
     var body: some View {
         ZStack {
-            Color.black.opacity(0.001)
+            Color.black.opacity(shown ? 0.24 : 0)
                 .ignoresSafeArea()
                 .contentShape(Rectangle())
-                .onTapGesture { onClose() }
+                .onTapGesture { close() }
+
             MessageFeedbackDialog(
                 onSend: { xml in
                     request.onFeedback?(xml)
-                    onClose()
+                    close()
                 },
-                onClose: { onClose() }
+                onClose: { close() }
             )
             .padding(.horizontal, 34)
+            .scaleEffect(shown ? 1 : 0.96)
+            .opacity(shown ? 1 : 0)
         }
-        // 全高透明底，只留小弹窗居中；系统负责上滑和下拉收起。
-        .presentationDetents([.large])
-        .presentationDragIndicator(.hidden)
-        .presentationBackground(.clear)
+        .onAppear {
+            withAnimation(.spring(response: 0.32, dampingFraction: 0.9)) { shown = true }
+        }
+    }
+
+    private func close() {
+        withAnimation(.easeOut(duration: 0.18)) { shown = false }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { onClose() }
     }
 }
 
