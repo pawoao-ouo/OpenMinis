@@ -242,10 +242,11 @@ struct AssistantBlockView: View {
         }
     }
 
-    /// 贴纸不是文字气泡，留出同宽空列跟气泡对齐，不额外挂头像。
+    /// [T-ai-bubble-avatar 12-07 醒醒] 表情包也是 AI 发出来的一条消息，
+    /// 头像照挂，不能秃着。
     private func stickerRow(_ sticker: StickerItem) -> some View {
         HStack(alignment: .top, spacing: MinisThemeShape.avatarGap) {
-            Color.clear.frame(width: MinisThemeShape.avatarSize, height: 1)
+            assistantAvatar
             StickerThumbnailView(sticker: sticker)
         }
     }
