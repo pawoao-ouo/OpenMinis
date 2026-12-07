@@ -31,6 +31,8 @@ struct AssistantBlockView: View {
     /// [batch9d / W1C-08] 会话绑定人设 id——正则显示规则按它取；
     /// nil 回退全局当前人设（与模型侧 sessionPersonaId 同一语义）。
     var sessionPersonaId: String? = nil
+    /// [T-ai-bubble-avatar 12-07 醒醒] 每个文字气泡左边都有头像，点头像开 Soul 设置。
+    var onOpenSoulSettings: (() -> Void)? = nil
     /// [T-action-bar 09-11] Regenerate this assistant message.
     var onRegenerate: (() -> Void)?
     /// [T-action-bar 09-11] Delete this single assistant message.
@@ -94,30 +96,33 @@ struct AssistantBlockView: View {
                     return false
                 }
                 if hasCodeSegment {
-                    mixedTextBubble(mixedSegments,
-                                    sticker: activeSticker,
-                                    actionContent: finalContent)
+                    HStack(alignment: .top, spacing: MinisThemeShape.avatarGap) {
+                        assistantAvatar
+                        mixedTextBubble(mixedSegments,
+                                        sticker: activeSticker,
+                                        actionContent: finalContent)
+                    }
                 } else {
                     let segments = Self.splitBubbleSegments(finalContent)
                     if segments.count > 1 {
                         VStack(alignment: .leading, spacing: 8) {
                             ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
                                 if !seg.isEmpty {
-                                    self.singleTextBubble(seg)
+                                    self.bubbleRow(seg)
                                 }
                             }
                             if let activeSticker {
-                                StickerThumbnailView(sticker: activeSticker)
+                                self.stickerRow(activeSticker)
                             }
                         }
                         .id(appearanceStudio.themePackRevision)
                     } else {
                         VStack(alignment: .leading, spacing: 8) {
                             if !finalContent.isEmpty {
-                                self.singleTextBubble(finalContent)
+                                self.bubbleRow(finalContent)
                             }
                             if let activeSticker {
-                                StickerThumbnailView(sticker: activeSticker)
+                                self.stickerRow(activeSticker)
                             }
                         }
                         .id(appearanceStudio.themePackRevision)
@@ -217,6 +222,32 @@ struct AssistantBlockView: View {
             pattern: MinisThemeShape.packPattern(user: false),
             patternOpacity: MinisThemeShape.packPatternOpacity(user: false),
             textColour: ChatColors.assistantBubbleText)
+    }
+
+    /// [T-ai-bubble-avatar 12-07 醒醒] 一个文字气泡配一个头像，和微信一样：
+    /// 一句/一段一行「头像｜气泡」，同一条回复里拆几段就挂几个头像。
+    private var assistantAvatar: some View {
+        PersonAvatarView(kind: .assistant, size: MinisThemeShape.avatarSize,
+                         personaID: SoulStore.displayPersonaId(sessionPersonaId))
+            .padding(.top, 2)
+            .contentShape(Rectangle())
+            .onTapGesture { onOpenSoulSettings?() }
+            .accessibilityAddTraits(.isButton)
+    }
+
+    private func bubbleRow(_ content: String) -> some View {
+        HStack(alignment: .top, spacing: MinisThemeShape.avatarGap) {
+            assistantAvatar
+            singleTextBubble(content)
+        }
+    }
+
+    /// 贴纸不是文字气泡，留出同宽空列跟气泡对齐，不额外挂头像。
+    private func stickerRow(_ sticker: StickerItem) -> some View {
+        HStack(alignment: .top, spacing: MinisThemeShape.avatarGap) {
+            Color.clear.frame(width: MinisThemeShape.avatarSize, height: 1)
+            StickerThumbnailView(sticker: sticker)
+        }
     }
 
     @ViewBuilder

@@ -315,36 +315,10 @@ private struct BridgedAssistantBlockV3: View {
         }
     }
 
-    private var isTextBlock: Bool {
-        if case .text = block.kind { return true }
-        return false
-    }
-
-    /// [T-ai-bubble-avatar 12-07 醒醒] 这条文字块是不是本回复的第一个有内容的
-    /// 文字气泡。放在视图里实时算：流式第一段文字到达时头像自己出来，不依赖
-    /// cell 重新配置。
-    private var showsAvatar: Bool {
-        guard case .text = block.kind else { return false }
-        guard let first = message.blocks.first(where: {
-            if case .text = $0.kind { return !$0.content.isEmpty }
-            return false
-        }) else { return false }
-        return first.id == block.id
-    }
-
     var body: some View {
-        Group {
-            // [T-ai-bubble-avatar 12-07 醒醒] 头像只给"话"：文字块左边留头像列；
-            // thinking / 工具 / info 是全宽分割线，不缩进、不挂头像。
-            if isTextBlock {
-                HStack(alignment: .top, spacing: 10) {
-                    assistantAvatarColumn
-                    blockContent
-                }
-            } else {
-                blockContent
-            }
-        }
+        // [T-ai-bubble-avatar 12-07 醒醒] 头像搬进文字块里，一个气泡一个；
+        // thinking / 工具 / info 仍是全宽分割线，不缩进、不挂头像。
+        blockContent
         .frame(maxWidth: maxWidth > 0 ? maxWidth : nil, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 16)
@@ -428,6 +402,7 @@ private struct BridgedAssistantBlockV3: View {
             speechController: bridge.isStreaming ? nil : bridge.speechController,
             voiceBubbleFileURL: bridge.voiceBubbleFileURL,
             sessionPersonaId: bridge.sessionPersonaId,
+            onOpenSoulSettings: onOpenSoulSettings,
             onRegenerate: bridge.isStreaming ? nil : bridge.onRegenerate,
             onDeleteMessage: bridge.isStreaming ? nil : bridge.onDeleteMessage,
             onFeedback: bridge.isStreaming ? nil : bridge.onFeedback,
@@ -436,22 +411,6 @@ private struct BridgedAssistantBlockV3: View {
             highlightedBlockId: .constant(nil),
             detailBlock: $bridge.detailBlock
         )
-    }
-
-    /// 头像列：这条回复的第一个文字气泡画头像；同一条回复后面的文字块留同宽
-    /// 透明列，保证话都在同一条列上。
-    @ViewBuilder
-    private var assistantAvatarColumn: some View {
-        if showsAvatar {
-            PersonAvatarView(kind: .assistant, size: MinisThemeShape.avatarSize,
-                             personaID: SoulStore.displayPersonaId(bridge.sessionPersonaId))
-                .padding(.top, 2)
-                .contentShape(Rectangle())
-                .onTapGesture { onOpenSoulSettings?() }
-                .accessibilityAddTraits(.isButton)
-        } else {
-            Color.clear.frame(width: MinisThemeShape.avatarSize, height: 1)
-        }
     }
 
     private func toggleUsage() {
@@ -557,7 +516,7 @@ private struct BridgedAssistantFooterV3: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .frame(maxWidth: maxWidth > 0 ? maxWidth : nil, alignment: .leading)
         .frame(maxWidth: .infinity)
-        .padding(.leading, hasFooterContent ? 16 + MinisThemeShape.avatarSize + 10 : 0)
+        .padding(.leading, hasFooterContent ? 16 + MinisThemeShape.avatarSize + MinisThemeShape.avatarGap : 0)
         .padding(.trailing, hasFooterContent ? 16 : 0)
         .padding(.vertical, hasFooterContent ? 2 : 0)
         .opacity(message.isCompactedHistory ? 0.5 : 1.0)
@@ -4440,7 +4399,7 @@ extension CollectionViewMessageListV3 {
             // [T-ai-bubble-avatar 12-07 醒醒] 每条回复左边多了一列头像
             // （头像宽 + 间距），文本可排版的宽度要同步扣掉，不然预估值偏矮、
             // 滚回旧消息时会看到格子先矮后撑。
-            let avatarColumn = MinisThemeShape.avatarSize + 10
+            let avatarColumn = MinisThemeShape.avatarSize + MinisThemeShape.avatarGap
             let width = bubbled
                 ? max(containerWidth - 32 - avatarColumn - 2 * MinisThemeShape.assistantPadding, 100)
                 : max(containerWidth - 32 - avatarColumn, 100)
@@ -4614,7 +4573,7 @@ extension CollectionViewMessageListV3 {
             // streaming placeholders whose first delta is about to land.
             guard !content.isEmpty else { return 0 }
             // 80 = 左右 cell 16 + 气泡内边距；再扣掉头像列（头像宽 + 10 间距）。
-            let hPad: CGFloat = 80 + MinisThemeShape.avatarSize + 10
+            let hPad: CGFloat = 80 + MinisThemeShape.avatarSize + MinisThemeShape.avatarGap
             let tw = max(width - hPad, 100)
             let cpl = tw / (scale * 0.5)
             var total: CGFloat = 4

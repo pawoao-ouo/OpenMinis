@@ -312,7 +312,7 @@ struct AppearanceThemePack: Equatable, Codable, Identifiable {
         assistantBubbleBorderWidth: 0,
         userBubblePadding: 14,
         assistantBubblePadding: 12,
-        avatarSize: 38,
+        avatarSize: 32,
         avatarBorderWidth: 0.7,
         avatarPlacement: BubbleAvatarPlacement.inline.rawValue,
         userMetaPosition: BubbleMetaPosition.hidden.rawValue,
@@ -1086,6 +1086,14 @@ extension AppearanceStudio {
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               var pack = try? AppearanceThemePack.decode(obj) else {
             return .default
+        }
+        // [T-avatar-size 12-07 醒醒] 旧默认头像太大（主题包 38 / 气泡包 40），
+        // 一次性收到 32；她自己用滑杆调过的其他尺寸不动。
+        if pack.avatarSize == 38 || pack.avatarSize == 40 {
+            pack.avatarSize = 32
+            if let healed = try? JSONSerialization.data(withJSONObject: pack.asJSONObject()) {
+                UserDefaults.standard.set(healed, forKey: Self.packKey)
+            }
         }
         // Font-unification healing, same one-time pattern as
         // the bubble-surface fix below: a pack stored when
@@ -2564,6 +2572,8 @@ enum MinisThemeShape {
     static var userPadding: CGFloat { CGFloat(min(20, max(8, pack.userBubblePadding))) }
     static var assistantPadding: CGFloat { CGFloat(min(20, max(8, pack.assistantBubblePadding))) }
     static var avatarSize: CGFloat { CGFloat(min(64, max(28, pack.avatarSize))) }
+    /// [T-avatar-size 12-07 醒醒] 聊天里头像和气泡之间的间距。
+    static var avatarGap: CGFloat { 8 }
     static var avatarBorderWidth: CGFloat { CGFloat(min(3, max(0, pack.avatarBorderWidth))) }
     static var avatarPlacement: BubbleAvatarPlacement { BubbleAvatarPlacement.parse(pack.avatarPlacement) }
     static var userMeta: BubbleMetaPosition { BubbleMetaPosition.parse(pack.userMetaPosition) }

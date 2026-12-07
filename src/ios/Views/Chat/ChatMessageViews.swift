@@ -591,10 +591,9 @@ struct ChatMessageRow: View {
     }
 
     private var userRow: some View {
-        HStack(alignment: .top, spacing: 10) {
-            // Keep the bubble width identical to the original 60pt leading
-            // spacer: 12pt breathing room + 10pt gap + avatar (38pt by
-            // default, pack avatarSize when a pack is applied).
+        HStack(alignment: .top, spacing: MinisThemeShape.avatarGap) {
+            // [T-avatar-size 12-07 醒醒] 头像收小、间距收窄，气泡能多让出一点
+            // 宽度；两边共用同一个 avatarGap。
             Spacer(minLength: 12)
 
             VStack(alignment: .trailing, spacing: 6) {
