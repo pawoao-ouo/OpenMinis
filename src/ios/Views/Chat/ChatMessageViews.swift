@@ -357,6 +357,8 @@ struct ChatMessageRow: View {
     var commandStartTime: Date?
     var onStop: (() -> Void)?
     var onRetry: (() -> Void)?
+    /// [T-regen-truncate-confirm] 重发前现算截断条数，给操作卡确认用。
+    var retryTruncation: (() -> MessageActionTruncationInfo?)?
     var onEdit: (() -> Void)?
     /// [T-ios-delete-from-message] Delete this user message and everything
     /// after it. Only set for non-queued user bubbles when idle.
@@ -700,6 +702,7 @@ struct ChatMessageRow: View {
                 )
                 req.onEdit = onEdit
                 req.onRetry = onRetry
+                req.retryTruncation = retryTruncation
                 req.onDeleteSingle = onDeleteSingle
                 req.onDeleteFrom = onDeleteFrom
                 req.onCompact = onCompact

@@ -4681,6 +4681,29 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     // 不能只删 UI 里的一个 AI row，否则 agentHistory / tool_use-result 配对 /
     // 数据库原始行会不同步，下次发消息会带着已经看不见的上下文。
 
+    /// [T-regen-truncate-confirm] 重新回答的截断范围：从这条回复前面的用户
+    /// 消息之后整段截掉（含这条回复本身），返回「这条回复后面还有几条、总共
+    /// 会删掉几条」。找不到前面的用户消息时走 retry() 兜底（不截断），返回
+    /// nil——卡片据此跳过确认，保持原行为。只读，不做任何改动。
+    func regenerateTruncationInfo(forAssistant assistantMessageId: UUID) -> MessageActionTruncationInfo? {
+        guard let idx = messages.firstIndex(where: { $0.id == assistantMessageId }),
+              messages[idx].role == .assistant else { return nil }
+        guard let ui = messages[..<idx].lastIndex(where: { $0.role == .user }) else { return nil }
+        return MessageActionTruncationInfo(
+            trailing: messages.count - idx - 1,
+            deleted: messages.count - ui - 1)
+    }
+
+    /// [T-regen-truncate-confirm] 重发的截断范围：删掉这条用户消息之后的全部
+    /// 消息（不含它自己）。只读，不做任何改动。
+    func retryTruncationInfo(forUser userMessageId: UUID) -> MessageActionTruncationInfo? {
+        guard let idx = messages.firstIndex(where: { $0.id == userMessageId }),
+              messages[idx].role == .user else { return nil }
+        return MessageActionTruncationInfo(
+            trailing: messages.count - idx - 1,
+            deleted: messages.count - idx - 1)
+    }
+
     /// Regenerate one assistant message: find the preceding user message,
     /// then retry-from-that (truncates this assistant turn + reruns).
     /// Falls back to retry() if no preceding user message is found.

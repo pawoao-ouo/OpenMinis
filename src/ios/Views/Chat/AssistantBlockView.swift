@@ -35,6 +35,9 @@ struct AssistantBlockView: View {
     var onOpenSoulSettings: (() -> Void)? = nil
     /// [T-action-bar 09-11] Regenerate this assistant message.
     var onRegenerate: (() -> Void)?
+    /// [T-regen-truncate-confirm] 重新回答前现算截断条数，给操作卡确认用。
+    /// nil 或 trailing==0 时不弹确认。
+    var regenerateTruncation: (() -> MessageActionTruncationInfo?)? = nil
     /// [T-action-bar 09-11] Delete this single assistant message.
     var onDeleteMessage: (() -> Void)?
     /// [Feedback 10-12] 回复反馈与整蛊回调
@@ -63,6 +66,7 @@ struct AssistantBlockView: View {
         req.onSpeak = onSpeakText
         req.onTogglePause = { speechController?.toggleSpeechPause() }
         req.onRegenerate = onRegenerate
+        req.regenerateTruncation = regenerateTruncation
         req.onDeleteAssistant = onDeleteMessage
         req.onFeedback = onFeedback
         NotificationCenter.default.post(name: .minisShowMessageActions, object: req)

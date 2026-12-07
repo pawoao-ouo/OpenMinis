@@ -420,6 +420,10 @@ struct AIChatView: View {
     // the tool sheet stacks its own presentation instead.
     @State private var helperSheetTarget: HelperSheetTarget?
     @State private var showClearChatConfirm = false
+    /// [T-regen-truncate-confirm] 编辑旧消息再发送会截掉这条之后的全部对话，
+    /// 跟重发/重新回答一样先确认；取消时不动草稿、不动编辑态。
+    @State private var showEditTruncateConfirm = false
+    @State private var editTruncateCount = 0
     /// [T-action-bar 09-12] Assistant action bar delete needs an explicit
     /// confirmation because the safe data-consistent operation removes the
     /// whole turn (its preceding user prompt + every following message).
@@ -946,6 +950,14 @@ struct AIChatView: View {
             Button(AppLocalized("Cancel"), role: .cancel) {}
         } message: {
             Text(AppLocalized("All messages in this session will be permanently deleted, along with this session's workspace, attachments, offloads and browser files."))
+        }
+        // [T-regen-truncate-confirm] 编辑旧消息再发送同样会截断后面全部；
+        // 条数在弹窗出现前算好，确认后才进原来的截断+重发路径。
+        .alert("提交编辑并发送？", isPresented: $showEditTruncateConfirm) {
+            Button("删除并发送", role: .destructive) { performSaveEditNow() }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("这条消息之后的 \(editTruncateCount) 条消息会被删除，无法撤销。")
         }
         // [T-action-bar 09-12] A message turn is not safely deletable as a
         // single row: its model history can contain tool-use/result rows and
@@ -3042,6 +3054,20 @@ struct AIChatView: View {
     }
 
     private func performSaveEdit() {
+        // [T-regen-truncate-confirm] 编辑旧消息再发送会把这条之后的对话整段
+        // 删掉，和重发/重新回答同一条截断路径；先问一句再动手。取消时什么都
+        // 不动（不停生成、不退出编辑、草稿还在）。最后一条没有后续，直接发。
+        if let idx = vm.editingMessageIndex, idx >= 0, idx < vm.messages.count,
+           vm.messages.count - idx - 1 > 0 {
+            editTruncateCount = vm.messages.count - idx - 1
+            showEditTruncateConfirm = true
+            return
+        }
+        performSaveEditNow()
+    }
+
+    /// [T-regen-truncate-confirm] 确认后真正提交编辑；先停再发的顺序不变。
+    private func performSaveEditNow() {
         if vm.isProcessing {
             vm.cancel()
         }

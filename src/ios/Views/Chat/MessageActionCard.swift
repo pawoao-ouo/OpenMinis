@@ -22,6 +22,15 @@ extension Notification.Name {
     static let minisShowMessageFeedback = Notification.Name("minis.showMessageFeedback")
 }
 
+/// [T-regen-truncate-confirm] 操作卡确认弹窗要用的截断预览。
+/// `trailing`＝这条消息之后还有几条会被带走；`deleted`＝实际从会话里删掉的
+/// 总条数（重新回答含这条回复本身，重发不含）。由 AIChatViewModel 现算，
+/// 只读，点下按钮那一刻取值，保证和接下来真正执行的截断同一份数据。
+struct MessageActionTruncationInfo {
+    let trailing: Int
+    let deleted: Int
+}
+
 /// 一次长按请求。assistant 用播放/重答/反馈/删除，user 用编辑/重发/删除/
 /// 更多（从这里删、压缩、撤回、截图）。闭包由气泡那一侧原样带过来。
 final class MessageActionPayload: NSObject, Identifiable {
@@ -49,6 +58,12 @@ final class MessageActionPayload: NSObject, Identifiable {
     var onCompact: (() -> Void)?
     var onWithdraw: (() -> Void)?
     var onCopyScreenshot: (() -> Void)?
+
+    /// [T-regen-truncate-confirm] 点「重新回答」前现算的截断预览；nil 或
+    /// trailing == 0 时不弹确认，直接重跑（最后一条的老行为）。
+    var regenerateTruncation: (() -> MessageActionTruncationInfo?)?
+    /// 点「重发」前现算的截断预览；nil 或 trailing == 0 时不弹确认。
+    var retryTruncation: (() -> MessageActionTruncationInfo?)?
 
     init(role: Role, messageId: UUID, text: String, createdAt: Date,
          personaName: String, voiceFileURL: URL? = nil, isQueued: Bool = false) {
@@ -78,6 +93,12 @@ struct MessageActionOverlay: View {
     @State private var spinning = false
     @State private var confirmSingle = false
     @State private var confirmFrom = false
+    /// [T-regen-truncate-confirm] 重新回答 / 重发前的截断确认（最后一个
+    /// 回合没有后续消息时不弹，直接执行）。
+    @State private var confirmRegenerate = false
+    @State private var confirmRetry = false
+    @State private var pendingRegenerateInfo: MessageActionTruncationInfo?
+    @State private var pendingRetryInfo: MessageActionTruncationInfo?
 
     @ObservedObject private var output = VoiceOutputState.shared
     @ObservedObject private var player = GlobalAudioPlayer.shared
@@ -137,6 +158,44 @@ struct MessageActionOverlay: View {
             }
             Button("取消", role: .cancel) { close() }
         }
+        // [T-regen-truncate-confirm] 中间那条 AI 回复点「重新回答」，实际会从
+        // 它前面的用户消息之后整段截掉（含这条回复），后面的轮次一起没。
+        // 跟卡里现有的删除确认同一套样式，先把后果和条数说清再动手。
+        .confirmationDialog("重新回答？", isPresented: $confirmRegenerate, titleVisibility: .visible) {
+            Button("删除并重新回答", role: .destructive) {
+                close()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { request.onRegenerate?() }
+            }
+            Button("取消", role: .cancel) { close() }
+        } message: {
+            Text(regenerateConfirmText)
+        }
+        // [T-regen-truncate-confirm] 重发同一条路：这条用户消息之后的全部
+        // 消息都会被删掉（不含它自己）。
+        .confirmationDialog("重发这条消息？", isPresented: $confirmRetry, titleVisibility: .visible) {
+            Button("删除并重发", role: .destructive) {
+                close()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { request.onRetry?() }
+            }
+            Button("取消", role: .cancel) { close() }
+        } message: {
+            Text(retryConfirmText)
+        }
+    }
+
+    /// [T-regen-truncate-confirm] 重新回答的确认文案：条数现算，重新回答的
+    /// 删除范围从这条回复起到对话末尾（含这条），所以 trailing 和 deleted
+    /// 分开说，避免「这条之后的 N 条」和实际删掉的条数对不上。
+    private var regenerateConfirmText: String {
+        guard let info = pendingRegenerateInfo else { return "这条消息之后的对话会被删除，无法撤销。" }
+        return "这条回复和它后面的 \(info.trailing) 条消息会被删除，共 \(info.deleted) 条，无法撤销。"
+    }
+
+    /// [T-regen-truncate-confirm] 重发的确认文案：只删这条之后的，条数就是
+    /// trailing（也等于 deleted）。
+    private var retryConfirmText: String {
+        guard let info = pendingRetryInfo else { return "这条消息之后的对话会被删除，无法撤销。" }
+        return "这条消息之后的 \(info.trailing) 条消息会被删除，无法撤销。"
     }
 
     private var dragGesture: some Gesture {
@@ -256,8 +315,16 @@ struct MessageActionOverlay: View {
             })
             if let onRegenerate = request.onRegenerate {
                 list.append(TileSpec(title: "重新回答", symbol: "arrow.clockwise", spin: true) {
-                    close()
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { onRegenerate() }
+                    // [T-regen-truncate-confirm] 只有这条后面还有会被带走的
+                    // 消息时才问；最后一条直接重跑，跟原来一样。点下这一刻
+                    // 现算条数，确认弹窗出现前没有任何数据改动。
+                    if let info = request.regenerateTruncation?(), info.trailing > 0 {
+                        pendingRegenerateInfo = info
+                        confirmRegenerate = true
+                    } else {
+                        close()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { onRegenerate() }
+                    }
                 })
             }
             list.append(TileSpec(title: copyDone ? "已复制" : "复制",
@@ -292,7 +359,16 @@ struct MessageActionOverlay: View {
             list.append(TileSpec(title: "编辑", symbol: "square.and.pencil") { dismissThen(onEdit) })
         }
         if let onRetry = request.onRetry {
-            list.append(TileSpec(title: "重发", symbol: "arrow.clockwise") { dismissThen(onRetry) })
+            list.append(TileSpec(title: "重发", symbol: "arrow.clockwise") {
+                // [T-regen-truncate-confirm] 中间的用户消息点重发会截掉后面
+                // 全部轮次；先确认。最后一条没有后续，直接发。
+                if let info = request.retryTruncation?(), info.trailing > 0 {
+                    pendingRetryInfo = info
+                    confirmRetry = true
+                } else {
+                    dismissThen(onRetry)
+                }
+            })
         }
         if request.onDeleteSingle != nil {
             list.append(TileSpec(title: "删除", symbol: "trash.fill", danger: true) { confirmSingle = true })

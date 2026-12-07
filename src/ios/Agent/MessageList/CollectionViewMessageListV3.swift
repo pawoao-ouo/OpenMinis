@@ -404,6 +404,7 @@ private struct BridgedAssistantBlockV3: View {
             sessionPersonaId: bridge.sessionPersonaId,
             onOpenSoulSettings: onOpenSoulSettings,
             onRegenerate: bridge.isStreaming ? nil : bridge.onRegenerate,
+            regenerateTruncation: bridge.isStreaming ? nil : bridge.onRegenerateTruncation,
             onDeleteMessage: bridge.isStreaming ? nil : bridge.onDeleteMessage,
             onFeedback: bridge.isStreaming ? nil : bridge.onFeedback,
             browserPool: bridge.browserPool,
@@ -702,6 +703,7 @@ private struct BridgedWholeMessageV3: View {
             commandStartTime: nil,
             onStop: nil,
             onRetry: bridge.onRetry,
+            retryTruncation: bridge.onRetryTruncation,
             onEdit: bridge.onEdit,
             onDeleteFrom: bridge.onDeleteFrom,
             onDeleteSingle: bridge.onDeleteSingle,
@@ -1813,6 +1815,13 @@ extension CollectionViewMessageListV3 {
             // from the preceding user bubble instead.
             bridge.onRegenerate = (message.role == .assistant && !vm.isProcessing)
                 ? { [weak vm] in vm?.regenerateAssistantMessage(message.id) } : nil
+            // [T-regen-truncate-confirm] 卡片弹确认前现算：这条回复之后还有
+            // 多少条会被整段截掉。门槛跟 onRegenerate 完全一致。
+            bridge.onRegenerateTruncation = (message.role == .assistant && !vm.isProcessing)
+                ? { [weak vm] in
+                    guard let vm, !vm.isProcessing else { return nil }
+                    return vm.regenerateTruncationInfo(forAssistant: message.id)
+                } : nil
             bridge.onDeleteMessage = (message.role == .assistant && !vm.isProcessing)
                 ? { [weak self] in self?.onRequestDeleteAssistant?(message.id) } : nil
             bridge.onFeedback = (message.role == .assistant)
@@ -1873,13 +1882,22 @@ extension CollectionViewMessageListV3 {
                 bridge.onRetry = nil; bridge.onEdit = nil; bridge.onCompact = nil
                 bridge.onDeleteFrom = nil
                 bridge.onDeleteSingle = nil
+                bridge.onRetryTruncation = nil
             } else if !vm.isProcessing && !vm.isCompacting {
                 if message.role == .user {
                     bridge.onRetry = { retryMsg?(message.id) }
+                    // [T-regen-truncate-confirm] 重发会截掉这条之后的全部
+                    // 消息；点下时现算条数，给卡片决定是否确认。
+                    bridge.onRetryTruncation = { [weak vm] in
+                        guard let vm, !vm.isProcessing, !vm.isCompacting else { return nil }
+                        return vm.retryTruncationInfo(forUser: message.id)
+                    }
                 } else if isLast {
                     bridge.onRetry = { retryLast?() }
+                    bridge.onRetryTruncation = nil
                 } else {
                     bridge.onRetry = nil
+                    bridge.onRetryTruncation = nil
                 }
                 bridge.onEdit = message.role == .user ? { edit?(message.id) } : nil
                 // [T-ios-delete-from-message] Same gate as Edit/Retry: user
@@ -1897,6 +1915,7 @@ extension CollectionViewMessageListV3 {
                 bridge.onRetry = nil; bridge.onEdit = nil; bridge.onCompact = nil
                 bridge.onDeleteFrom = nil
                 bridge.onDeleteSingle = nil
+                bridge.onRetryTruncation = nil
             }
 
             // [T-ios-plaf-cache-footer-staleness] If the footer's rendered SHAPE

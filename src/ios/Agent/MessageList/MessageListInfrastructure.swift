@@ -1201,6 +1201,8 @@ final class CellStateBridgeV2: ObservableObject {
     @Published var commandStartTime: Date?
     @Published var onStop: (() -> Void)?
     @Published var onRetry: (() -> Void)?
+    /// [T-regen-truncate-confirm] 重发前现算截断条数（只读）。
+    @Published var onRetryTruncation: (() -> MessageActionTruncationInfo?)?
     @Published var onEdit: (() -> Void)?
     @Published var onDeleteFrom: (() -> Void)?
     /// [T-chat-single-delete 10-20] Remove ONLY this message; later messages stay.
@@ -1221,6 +1223,9 @@ final class CellStateBridgeV2: ObservableObject {
     @Published var onSpeakText: ((String) -> Void)?
     /// [T-action-bar 09-11] Regenerate the assistant message this cell owns.
     @Published var onRegenerate: (() -> Void)?
+    /// [T-regen-truncate-confirm] 重新回答前现算截断条数（只读）。nil 时卡片
+    /// 不弹确认，保持原行为。
+    @Published var onRegenerateTruncation: (() -> MessageActionTruncationInfo?)?
     /// [T-action-bar 09-11] Delete the assistant message this cell owns.
     @Published var onDeleteMessage: (() -> Void)?
     /// [Feedback 10-12] 回复反馈与整蛊发送回调 (点赞/踩/快捷标签/系统通知)
