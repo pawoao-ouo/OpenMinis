@@ -443,6 +443,8 @@ struct MessageFeedbackOverlay: View {
     var onClose: () -> Void
 
     @State private var shown = false
+    /// 键盘高度：居中弹窗不再是系统 sheet，要自己让键盘。
+    @State private var keyboard: CGFloat = 0
 
     var body: some View {
         ZStack {
@@ -461,9 +463,20 @@ struct MessageFeedbackOverlay: View {
             .padding(.horizontal, 34)
             .scaleEffect(shown ? 1 : 0.96)
             .opacity(shown ? 1 : 0)
+            .offset(y: -keyboard / 2)
+            .animation(.easeOut(duration: 0.2), value: keyboard)
         }
         .onAppear {
             withAnimation(.spring(response: 0.32, dampingFraction: 0.9)) { shown = true }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillChangeFrameNotification)) { note in
+            guard let frame = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
+                  let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first,
+                  let window = scene.windows.first(where: \.isKeyWindow) else { return }
+            keyboard = max(0, window.bounds.height - frame.minY)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            keyboard = 0
         }
     }
 
