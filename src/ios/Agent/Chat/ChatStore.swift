@@ -2563,6 +2563,24 @@ actor ChatStore {
         return Self.colTextOpt(stmt, 0) ?? PersonaStore.defaultPersonaID
     }
 
+    /// [T-persona-delete-confirm] 删除人设的确认弹窗要写清会被级联删掉的
+    /// 会话条数。查询条件与 deleteSessions(forPersonaId:) 完全一致（含老数据
+    /// NULL 归默认人设），只读，不动任何会话。
+    func sessionCount(forPersonaId personaId: String) -> Int {
+        var stmt: OpaquePointer?
+        let sql = "SELECT COUNT(*) FROM sessions WHERE persona_id IS ?1 OR (persona_id IS NULL AND ?2 = '\(PersonaStore.defaultPersonaID)')"
+        var count = 0
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
+            sqlite3_bind_text(stmt, 1, (personaId as NSString).utf8String, -1, nil)
+            sqlite3_bind_text(stmt, 2, (personaId as NSString).utf8String, -1, nil)
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                count = Int(sqlite3_column_int(stmt, 0))
+            }
+        }
+        sqlite3_finalize(stmt)
+        return count
+    }
+
     /// ［persona］删人设时级联删它的全部会话（对标 Kelivo
     /// deleteConversationsForAssistant）。走 deleteSession 保证
     /// 云删除队列、tombstone 等副作用一致。

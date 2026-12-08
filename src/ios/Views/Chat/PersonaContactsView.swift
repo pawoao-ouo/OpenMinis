@@ -35,6 +35,9 @@ struct PersonaContactsView: View {
     @State private var showNewSheet = false
     @State private var newName = ""
     @State private var deleteTarget: Persona?
+    /// [T-persona-delete-confirm] 当前确认框里要删的人设名下会有多少个会话。
+    /// 点删除时现数，跟 deleteSessions 同一个查询条件。
+    @State private var deleteSessionCount = 0
     @State private var appeared = false
     @State private var refreshTick = 0
 
@@ -165,7 +168,16 @@ struct PersonaContactsView: View {
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         if !persona.isBuiltIn && store.personas.count > 1 {
                             Button(role: .destructive) {
-                                deleteTarget = persona
+                                // [T-persona-delete-confirm] 先数清会被级联删掉的
+                                // 会话条数（查询条件与 deleteSessions 完全一致），
+                                // 数完再弹确认，文案里的 N 跟实际删除数对得上。
+                                Task {
+                                    let n = await ChatStore.shared.sessionCount(forPersonaId: persona.id)
+                                    await MainActor.run {
+                                        deleteSessionCount = n
+                                        deleteTarget = persona
+                                    }
+                                }
                             } label: {
                                 Label("删除", systemImage: "trash.fill")
                             }
@@ -242,7 +254,9 @@ struct PersonaContactsView: View {
             }
         } message: {
             if let target = deleteTarget {
-                Text("确认删除人设「\(target.name)」？该人设的专属记忆目录将一并移除。")
+                // [T-persona-delete-confirm] 原来只提记忆目录，低报了会话会
+                // 一起删；现在如实写清并带上现数的会话条数。
+                Text("「\(target.name)」的全部聊天记录（\(deleteSessionCount) 个会话）和专属记忆目录会一起删掉，无法撤销。")
             }
         }
     }
@@ -300,6 +314,9 @@ struct PersonaDetailHomeView: View {
     @State private var showRenameAlert = false
     @State private var renameText = ""
     @State private var photoItem: PhotosPickerItem?
+    /// [T-persona-delete-confirm] 菜单删除前的确认，和级联会话数。
+    @State private var showDeleteConfirm = false
+    @State private var deleteSessionCount = 0
 
     private var persona: Persona? {
         store.personas.first { $0.id == personaId }
@@ -554,15 +571,15 @@ struct PersonaDetailHomeView: View {
 
                             if !p.isBuiltIn && store.personas.count > 1 {
                                 Button(role: .destructive) {
-                                    // [D7/P3-7] 没删掉就别关页面：关了她会以为删掉了。
-                                    guard store.deletePersona(p.id) else {
-                                        MinisToast.show(store.registryDegraded
-                                            ? AppLocalized("人设数据坏了，改了也存不上，重启再试。")
-                                            : AppLocalized("人设没能删掉，请重试。"),
-                                            systemImage: "exclamationmark.triangle.fill")
-                                        return
+                                    // [T-persona-delete-confirm] 先数清会被级联删掉的
+                                    // 会话条数，再弹确认；确认前不碰任何人设/会话。
+                                    Task {
+                                        let n = await ChatStore.shared.sessionCount(forPersonaId: p.id)
+                                        await MainActor.run {
+                                            deleteSessionCount = n
+                                            showDeleteConfirm = true
+                                        }
                                     }
-                                    dismiss()
                                 } label: {
                                     Label("删除人设", systemImage: "trash.fill")
                                 }
@@ -626,6 +643,25 @@ struct PersonaDetailHomeView: View {
                             return
                         }
                     }
+                }
+                // [T-persona-delete-confirm] 详情页菜单删除人设的确认：文案
+                // 如实写清会级联删掉全部聊天记录和记忆目录，条数是现数的。
+                // 取消时什么都不动、页面不关；删除失败保留原提示、也不关页。
+                .alert("删除人设？", isPresented: $showDeleteConfirm) {
+                    Button("取消", role: .cancel) {}
+                    Button("删除", role: .destructive) {
+                        // [D7/P3-7] 没删掉就别关页面：关了她会以为删掉了。
+                        guard store.deletePersona(p.id) else {
+                            MinisToast.show(store.registryDegraded
+                                ? AppLocalized("人设数据坏了，改了也存不上，重启再试。")
+                                : AppLocalized("人设没能删掉，请重试。"),
+                                systemImage: "exclamationmark.triangle.fill")
+                            return
+                        }
+                        dismiss()
+                    }
+                } message: {
+                    Text("「\(p.name)」的全部聊天记录（\(deleteSessionCount) 个会话）和专属记忆目录会一起删掉，无法撤销。")
                 }
             } else {
                 Text("人设不存在或已被删除")
