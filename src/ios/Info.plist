@@ -239,6 +239,11 @@
 		<string>location</string>
 		<string>remote-notification</string>
 		<string>bluetooth-central</string>
+		<!-- [T-continued-processing-mode] iOS 26 的 BGContinuedProcessingTask
+		     走的是 processing 后台模式：只登记 BGTaskSchedulerPermittedIdentifiers
+		     而缺这一项，register/submit 会直接失败，继续处理这条腿运行时起不来。
+		     BGTaskSchedulerPermittedIdentifiers 里的 continued.* 通配符保留。 -->
+		<string>processing</string>
 	</array>
 	<key>UTExportedTypeDeclarations</key>
 	<array>

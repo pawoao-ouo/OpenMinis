@@ -399,6 +399,76 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         activationRetryGeneration += 1
     }
 
+    /// [T-bka-audio-endless-revive] 3 次激活重试耗尽之后的兜底重试。
+    ///
+    /// 原来耗尽就「giving up」，watchdog 又在 teardown 里被停掉、只由
+    /// startSilentAudio 成功重启 —— 于是来电/切前台把 engine 连杀几次之后，
+    /// 保活彻底死掉，只剩等下一次中断结束或回前台才可能重新评估。
+    /// 现在只要保活仍然被需要（后台 + 开关在 + 有活 + 没被挂起）且 App 在后台，
+    /// 就按 2s、4s…封顶 60s 的退避继续试；保活不再被需要时这条链立刻清掉。
+    /// 用 DispatchSourceTimer 保证后台 run loop 挂起时也会醒。
+    private var silentAudioReviveBackoffTimer: DispatchSourceTimer?
+    private var silentAudioReviveBackoffStep = 0
+    private static let reviveBackoffBase: TimeInterval = 2
+    private static let reviveBackoffCap: TimeInterval = 60
+
+    /// 保活现在还应不应该在响 —— 跟 evaluateSilentAudio 的 shouldPlay 同一套条件。
+    private var silentAudioShouldPlay: Bool {
+        isActive && backgroundSpeakEnabled && appIsInBackground && silentAudioSuspendCount == 0
+    }
+
+    /// 起不来、且还被需要：排下一次兜底尝试。已有一次在排就不叠加。
+    private func scheduleSilentAudioReviveBackoff(reason: String) {
+        guard silentAudioShouldPlay else {
+            cancelSilentAudioReviveBackoff(reason: "not wanted (\(reason))")
+            return
+        }
+        guard silentAudioReviveBackoffTimer == nil else { return }
+        silentAudioReviveBackoffStep += 1
+        let step = silentAudioReviveBackoffStep
+        let delay = min(Self.reviveBackoffCap,
+                        Self.reviveBackoffBase * pow(2, Double(step - 1)))
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + delay)
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.silentAudioReviveBackoffTimer?.cancel()
+            self.silentAudioReviveBackoffTimer = nil
+            guard self.silentAudioShouldPlay else {
+                self.cancelSilentAudioReviveBackoff(reason: "not wanted at fire")
+                return
+            }
+            if self.silentAudioIsPlaying {
+                // 已经自己回来了（别的事件救活）：这条链到此为止。
+                self.silentAudioReviveBackoffStep = 0
+                return
+            }
+            self.logger.warning("[BKA][ReviveBackoff] step \(step) — keep-alive still dead, re-evaluating")
+            self.recordBKAEvent("ReviveBackoff(step=\(step))")
+            // 激活重试还排着就交给它，别两条链一起抢 engine。
+            if self.pendingActivationRetry == nil {
+                self.evaluateSilentAudio(caller: "reviveBackoff#\(step)")
+            }
+            if !self.silentAudioIsPlaying {
+                self.scheduleSilentAudioReviveBackoff(reason: "still dead after step \(step)")
+            }
+        }
+        silentAudioReviveBackoffTimer = timer
+        timer.resume()
+        logger.info("[BKA][ReviveBackoff] armed step \(step) in \(String(format: "%.0f", delay))s — \(reason)")
+    }
+
+    /// 保活不再被需要（前台/关开关/停止/挂起）时立刻收干净，退避计数归零。
+    private func cancelSilentAudioReviveBackoff(reason: String) {
+        let had = silentAudioReviveBackoffTimer != nil
+        silentAudioReviveBackoffTimer?.cancel()
+        silentAudioReviveBackoffTimer = nil
+        silentAudioReviveBackoffStep = 0
+        if had {
+            logger.info("[BKA][ReviveBackoff] cancelled — \(reason)")
+        }
+    }
+
     /// Wall-clock when the current debounced stop was scheduled, for logging the
     /// remaining window. nil when no stop is pending.
     private var pendingStopScheduledAt: Date?
@@ -1511,6 +1581,11 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         }
 
         let shouldPlay = isActive && backgroundSpeakEnabled && appIsInBackground && silentAudioSuspendCount == 0
+        // [T-bka-audio-endless-revive] 只要这一次评估说「不该响」，退避链当场作废：
+        // 回前台、关开关、媒体挂起都不该继续追着起音频。
+        if !shouldPlay {
+            cancelSilentAudioReviveBackoff(reason: "evaluate says not needed")
+        }
         let sessions = SessionActivityTracker.shared.activeSessions.count
         let reason: String = {
             if !isActive { return "isActive=false" }
@@ -1778,6 +1853,8 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
             silentAudioActive = true
             silentAudioActivationRetries = 0
             startSilentAudioWatchdog()
+            // [T-bka-audio-endless-revive] 真起来了，兜底退避链作废、计数归零。
+            cancelSilentAudioReviveBackoff(reason: "started")
             startAudioUpdateTimer()
             logger.info("[BKA][Start] engine running — silent audio keep-alive ACTIVE (watchdog 1s, heartbeat \(Int(Self.renderHeartbeatFreshness))s)")
         } catch {
@@ -1815,7 +1892,7 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         cancelPendingActivationRetry()
         silentAudioActivationRetries += 1
         guard silentAudioActivationRetries < Self.maxActivationRetries else {
-            logger.error("[BKA][Start] exhausted \(Self.maxActivationRetries) activation attempts — giving up")
+            logger.error("[BKA][Start] exhausted \(Self.maxActivationRetries) activation attempts — giving up this round")
             recordBKAEvent("Start FAILED (exhausted retries)")
             silentAudioActivationRetries = 0
             // [R3-094] No further attempt will re-begin or pair off the
@@ -1826,6 +1903,9 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
             MainActor.assumeIsolated {
                 AudioSessionCoordinator.shared.end(.backgroundKeepAlive)
             }
+            // [T-bka-audio-endless-revive] 这一轮重试用完，不代表保活结束：
+            // 还被需要就按退避接着试，不需要就什么都不排。
+            scheduleSilentAudioReviveBackoff(reason: "activation retries exhausted")
             return
         }
         let attempt = silentAudioActivationRetries
@@ -1899,6 +1979,9 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         // A direct stop supersedes any debounced one and aborts pending retries.
         cancelPendingSilentAudioStop(reason: "stopSilentAudio called")
         cancelPendingActivationRetry()
+        // [T-bka-audio-endless-revive] 真的不要了：兜底退避链立刻收掉，
+        // 不留一个暗中的定时器把音频又拉起来。
+        cancelSilentAudioReviveBackoff(reason: "stopSilentAudio(\(reason))")
         // [T-ios-bg-idle-grace] Also clear a pending idle grace. Required, not
         // belt-and-braces: stopSilentAudio has direct callers (media suspend,
         // interruption teardown) that never go through evaluateSilentAudio, and

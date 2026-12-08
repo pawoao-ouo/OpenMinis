@@ -424,6 +424,10 @@ struct AIChatView: View {
     /// 跟重发/重新回答一样先确认；取消时不动草稿、不动编辑态。
     @State private var showEditTruncateConfirm = false
     @State private var editTruncateCount = 0
+    /// [T-send-gate] 确认过后要接着做哪种发送。上滑/排队/语音/回车原来各走各的
+    /// 分支，编辑态只有「保存编辑」这一条会问截断；现在所有入口先落到
+    /// routeSend，确认通过后再按这里记下的意图继续，意图本身不会变。
+    @State private var pendingSendIntent: SendIntent = .send
     /// [T-action-bar 09-12] Assistant action bar delete needs an explicit
     /// confirmation because the safe data-consistent operation removes the
     /// whole turn (its preceding user prompt + every following message).
@@ -2499,6 +2503,16 @@ struct AIChatView: View {
 
     // MARK: - Error Banner
 
+    /// [T-banner-retry-target] retry() 真正会接手的那一行：最后一条非 QABubble
+    /// 消息，而且必须是挂错的 assistant。横幅只按这条出 Retry，才不会出现
+    /// 「点了只关横幅什么都不跑」或「重跑一条无关回复」。
+    private var bannerRetryTarget: ChatMessage? {
+        guard let idx = vm.messages.lastIndex(where: { !$0.isQABubble }) else { return nil }
+        let msg = vm.messages[idx]
+        guard msg.role == .assistant, msg.error != nil else { return nil }
+        return msg
+    }
+
     private func errorBanner(_ error: String) -> some View {
         // [T-error-detail-visible issue #368] 和气泡同一条：8 行、顶部对齐。
         // 群组失败把上游原因放在最后一行的位置，2 行永远看不到它。
@@ -2513,14 +2527,23 @@ struct AIChatView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
             Spacer()
-            // [T-error-banner-retry] The inline bubble has Retry; the banner
-            // was the only surfaced error without one. Only show it when a
-            // failed assistant row actually exists to retry.
-            if vm.messages.contains(where: { $0.role == .assistant && $0.error != nil }) {
+            // [T-banner-retry-target] 只在 retry() 真会接手的那一行上出按钮：
+            // 生成中不出（retry 会直接拒绝），接手失败横幅留着，只有真接手了
+            // 才撤横幅。以前是「任意一条带 error 就显示」，点一下先清横幅、
+            // 再调一个直接返回的 retry —— 什么都没跑。
+            if bannerRetryTarget != nil, !vm.isProcessing {
                 Button {
-                    vm.errorMessage = nil
-                    vm.retry()
-                    vm.forceScrollToBottom.send()
+                    if vm.retry() {
+                        vm.errorMessage = nil
+                        vm.forceScrollToBottom.send()
+                    } else {
+                        // 判定和点击之间状态变了（比如新一轮刚好开始）：
+                        // 横幅留着，给一句反馈，不装作重试了。
+                        MinisToast.show(
+                            AppLocalized("这条错误现在没法重试"),
+                            systemImage: "exclamationmark.triangle"
+                        )
+                    }
                 } label: {
                     HStack(spacing: 4) {
                         Image(systemName: "arrow.clockwise")
@@ -3068,25 +3091,45 @@ struct AIChatView: View {
         }
     }
 
-    private func performSaveEdit() {
-        // [T-regen-truncate-confirm] 编辑旧消息再发送会把这条之后的对话整段
-        // 删掉，和重发/重新回答同一条截断路径；先问一句再动手。取消时什么都
-        // 不动（不停生成、不退出编辑、草稿还在）。最后一条没有后续，直接发。
+    /// 发送意图：只有「发一条新的」和「排队」两种。编辑态两种都要先过截断确认，
+    /// 确认后编辑一律走 send 的截断重跑语义，不会把改过的字当成新消息排队。
+    private enum SendIntent { case send, enqueue }
+
+    /// [T-send-gate] 唯一的发送关口。以前截断确认只挂在编辑提交上，上滑、
+    /// 排队、语音发送绕过它，编辑旧消息上滑就把编辑点之后整段无警告删掉。
+    /// 现在所有入口都先落到这里：
+    /// - 编辑旧消息且后面还有消息：先问一句，记下意图，确认后再执行；
+    /// - 编辑最后一条（没有后续）：没有东西可截断，照旧直接发；
+    /// - 不在编辑：按意图发或排队。
+    /// 取消确认时这里什么都没动过：生成不停、编辑态不退、草稿还在。
+    private func routeSend(_ intent: SendIntent) {
         if let idx = vm.editingMessageIndex, idx >= 0, idx < vm.messages.count,
            vm.messages.count - idx - 1 > 0 {
             editTruncateCount = vm.messages.count - idx - 1
+            pendingSendIntent = intent
             showEditTruncateConfirm = true
             return
         }
-        performSaveEditNow()
+        executeSend(intent)
     }
 
-    /// [T-regen-truncate-confirm] 确认后真正提交编辑；先停再发的顺序不变。
-    private func performSaveEditNow() {
-        if vm.isProcessing {
-            vm.cancel()
+    /// 确认之后（或没有可截断内容时）真正执行。
+    private func executeSend(_ intent: SendIntent) {
+        if vm.editingMessageIndex != nil {
+            // 编辑提交是「先停再发」：send() 自己会截断到编辑点重跑。
+            if vm.isProcessing { vm.cancel() }
+            commitSend()
+            return
         }
-        performSend()
+        switch intent {
+        case .send: commitSend()
+        case .enqueue: commitEnqueue()
+        }
+    }
+
+    /// 编辑态统一走发送，不排队：只有 send() 带截断+重跑语义。
+    private func performSaveEdit() {
+        routeSend(.send)
     }
 
     /// [T-voice-exit] 从语音模式回到文字输入。
@@ -3694,7 +3737,7 @@ struct AIChatView: View {
         // 它只在编辑时挂载，且不往主 body 的巨型修饰链再加一层 .alert
         // （编译器会在主链上 type-check 超时）。
         .alert("提交编辑并发送？", isPresented: $showEditTruncateConfirm) {
-            Button("删除并发送", role: .destructive) { performSaveEditNow() }
+            Button("删除并发送", role: .destructive) { executeSend(pendingSendIntent) }
             Button("取消", role: .cancel) {}
         } message: {
             Text("这条消息之后的 \(editTruncateCount) 条消息会被删除，无法撤销。")
@@ -5146,7 +5189,10 @@ struct AIChatView: View {
     }
 
 
-    private func performEnqueue() {
+    /// [T-send-gate] 排队入口。所有调用点都经 routeSend，编辑态先问截断。
+    private func performEnqueue() { routeSend(.enqueue) }
+
+    private func commitEnqueue() {
         // [sticker-row-preclear 12-05] 跟 performSend 同款：先把贴纸条收掉。
         if vm.pendingSticker != nil {
             var t = Transaction()
@@ -5201,7 +5247,10 @@ struct AIChatView: View {
     }
 
     /// Dismiss keyboard (commit dictation/marked text) before sending.
-    private func performSend() {
+    /// [T-send-gate] 发送入口。所有调用点都经 routeSend，编辑态先问截断。
+    private func performSend() { routeSend(.send) }
+
+    private func commitSend() {
         // Intercept slash commands — execute instead of sending to LLM.
         // [AUD8-33] NEVER for text that came from voice dictation: ASR output
         // that happens to read "/clear" (or any command name) is the user's

@@ -3588,17 +3588,26 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
 
     /// Retry the next agent loop iteration (continue from where the error occurred,
     /// keeping all previously completed tool blocks and conversation history).
-    func retry() {
+    @discardableResult
+    func retry() -> Bool {
+        // [T-banner-retry-target] 先判定「真能接手」再动任何状态：生成中、
+        // 或最后一条不是 assistant，都直接返回 false。以前先 settle/reset
+        // 再 guard，生成中点一下会把正在流式的草稿状态清掉，然后静默返回。
+        // 现在清理只发生在确定要接手之后，调用方也能凭返回值决定横幅留不留。
+        guard !isProcessing else { return false }
+        // [askuser-bubble] The retried row is the last REAL message, not a UI-only
+        // Q&A bubble sitting after it. 先只做判定，不取行——下面的
+        // settlePendingStop 会清掉挂错的空壳行，下标可能变。
+        guard let preIdx = messages.lastIndex(where: { !$0.isQABubble }),
+              messages[preIdx].role == .assistant else { return false }
+
         settlePendingStop(before: "retry")  // [T-stop-cleanup-before-new-turn]
         resetStreamingDraftState()  // [T-bka-interrupted-draft]
-        guard !isProcessing else { return }
-        // [askuser-bubble] The retried row is the last REAL message, not a UI-only
-        // Q&A bubble sitting after it. (Assign first, then guard: a trailing closure
-        // is not allowed in a guard condition.)
-        let lastIdx = messages.lastIndex(where: { !$0.isQABubble })
-        guard let lastIdx else { return }
+
+        // 清理之后按同一口径重新定位：这才是真正要重试的那一行。
+        guard let lastIdx = messages.lastIndex(where: { !$0.isQABubble }) else { return false }
         let lastMsg = messages[lastIdx]
-        guard lastMsg.role == .assistant else { return }
+        guard lastMsg.role == .assistant else { return false }
 
         // [T-ios-retry-keyboard] This turn exists because the user re-sent an
         // old failure, so its completion must not be treated as "a reply
@@ -3789,6 +3798,9 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             self.isProcessing = false
             self.endBackgroundProcessing()
         }
+        // [T-banner-retry-target] 选好了行、状态也清了、重跑任务已经起来：
+        // 到这里才算「真接手」，横幅可以撤。
+        return true
     }
 
     /// Resume an interrupted agent loop. Injects a "Continue" user message
