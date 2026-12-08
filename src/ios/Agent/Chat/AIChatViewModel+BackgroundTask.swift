@@ -733,7 +733,8 @@ extension AIChatViewModel {
         guard let msgIdx = messages.lastIndex(where: { $0.role == .assistant && $0.error == nil }),
               msgIdx < messages.count else { return }
         let msg = messages[msgIdx]
-        var parts: [ContentPart] = []
+        var dbParts: [ContentPart] = []
+        var agentParts: [AgentContentPart] = []
         var reasoning: String?
         // Only the CURRENT iteration's blocks: blocks before committedBlockCount
         // belong to an earlier assistant row that was already persisted. Writing
@@ -742,14 +743,17 @@ extension AIChatViewModel {
         for block in msg.blocks[draftStart...] {
             switch block.kind {
             case .text:
-                if !block.content.isEmpty { parts.append(.text(block.content)) }
+                if !block.content.isEmpty {
+                    dbParts.append(.text(block.content))
+                    agentParts.append(.text(block.content))
+                }
             case .thinking:
                 if reasoning == nil, !block.content.isEmpty { reasoning = block.content }
             default:
                 break
             }
         }
-        guard !parts.isEmpty else { return }
+        guard !dbParts.isEmpty else { return }
 
         streamingDraftInFlight = true
         streamingDraftLastFlushAt = now
@@ -760,13 +764,13 @@ extension AIChatViewModel {
 
         if let draftId = streamingDraftRowId {
             await ChatStore.shared.updateMessageDraft(
-                messageId: draftId, parts: parts,
+                messageId: draftId, parts: dbParts,
                 reasoningContent: reasoning, interrupted: interrupted)
-            logger.debug("[DraftFlush] updated id=\(draftId.prefix(8)) parts=\(parts.count) reason=\(reason) interrupted=\(interrupted)")
+            logger.debug("[DraftFlush] updated id=\(draftId.prefix(8)) parts=\(dbParts.count) reason=\(reason) interrupted=\(interrupted)")
             return
         }
 
-        var partial = AgentMessage(role: .assistant, parts: parts)
+        var partial = AgentMessage(role: .assistant, parts: agentParts)
         partial.isInterrupted = true
         partial.interruptedByBackground = (interrupted == 2)
         partial.reasoningContent = reasoning
@@ -793,7 +797,7 @@ extension AIChatViewModel {
             messages[msgIdx].wasInterrupted = true
             messages[msgIdx].interruptedByBackground = (interrupted == 2)
         }
-        logger.info("[DraftFlush] INSERTED id=\(raw.id.prefix(8)) parts=\(parts.count) reason=\(reason) interrupted=\(interrupted)")
+        logger.info("[DraftFlush] INSERTED id=\(raw.id.prefix(8)) parts=\(dbParts.count) reason=\(reason) interrupted=\(interrupted)")
     }
 
     /// Called from the agent loop after a tool result is collected.
