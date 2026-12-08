@@ -29,11 +29,22 @@ struct EnhancedBackgroundSettingsView: View {
 
             // [T-bka-continued-setting] iOS 26+ only. An opt-in SUPPLEMENT, not
             // the only leg: the silent-audio / location keep-alive stays exactly
-            // as configured. Off by default because the system shows its own
-            // task card with a Stop button.
+            // as configured. With no manual choice it follows the master
+            // switch; the status row below makes a silent submit failure visible
+            // instead of leaving the switch looking healthy.
             if #available(iOS 26.0, *) {
                 Section {
                     Toggle("Prefer Continued Background Processing (iOS 26+)", isOn: $keepAlive.continuedProcessingPreferred)
+                    if keepAlive.continuedProcessingPreferred {
+                        HStack {
+                            Text("Status")
+                            Spacer()
+                            Text(keepAlive.continuedLegStatusText)
+                                .foregroundColor(keepAlive.continuedLegStatusIsFailure
+                                                 ? .red
+                                                 : (keepAlive.continuedLegStatusIsActive ? .green : .secondary))
+                        }
+                    }
                 } footer: {
                     Text("Shows a Minis task status card so iOS keeps the run going in the background. This is extra; background audio and location stay on as configured.")
                 }

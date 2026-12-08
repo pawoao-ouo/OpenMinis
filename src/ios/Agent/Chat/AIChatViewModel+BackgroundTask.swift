@@ -602,6 +602,12 @@ extension AIChatViewModel {
         guard let error = lastCaughtError else { return }
         lastCaughtError = nil
         guard isBackgroundSuspensionError(error) else { return }
+        // [T-bka-bg-resume-once] One auto-resume per background segment. If a
+        // resume is already queued, or one already fired for this segment, do
+        // not append a second partial or suppress the next failure — otherwise
+        // a real outage loops resume → fail → classify → resume forever and the
+        // user never sees the error.
+        guard !pendingBackgroundAutoResume else { return }
         // [T-bka-bg-resume] Never auto-continue through a half-executed tool:
         // a side-effecting shell/file/browser call must not be re-run by a
         // resume. Leave it for the user's explicit Resume, which goes through
@@ -617,6 +623,10 @@ extension AIChatViewModel {
             return
         }
 
+        // Consume this background segment NOW: the resumed request failing
+        // again must fall through to the normal error path, not re-classify.
+        lastBackgroundEntryAt = nil
+        lastStreamActivityAt = nil
         pendingBackgroundAutoResume = true
         canResume = true
         if let last = messages.last(where: { $0.role == .assistant }) {

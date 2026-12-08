@@ -68,6 +68,16 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
             if enhancedBackgroundEnabled && !backgroundSpeakEnabled {
                 backgroundSpeakEnabled = true
             }
+            // [T-bka-continued-default-follow] If the user never made an
+            // explicit choice for the iOS 26 continued-processing leg, it
+            // follows the master switch: on when keep-alive is on, off when it
+            // is off. A stored true/false is a manual choice and is never
+            // overwritten here.
+            if UserDefaults.standard.object(forKey: Self.continuedPreferredKey) == nil {
+                isSyncingContinuedPreference = true
+                continuedProcessingPreferred = enhancedBackgroundEnabled
+                isSyncingContinuedPreference = false
+            }
         }
     }
 
@@ -103,14 +113,29 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
     /// never the only leg: silent audio / location stay exactly as configured.
     /// On iOS < 26 the switch is hidden and this value does nothing.
     static let continuedPreferredKey = "continuedProcessingPreferred"
-    @Published var continuedProcessingPreferred: Bool =
-        (UserDefaults.standard.object(forKey: BackgroundKeepAliveManager.continuedPreferredKey) as? Bool) ?? false {
+    /// No stored value = the user never made a choice: follow the master
+    /// switch. A stored value is a manual choice and wins in both directions.
+    @Published var continuedProcessingPreferred: Bool = {
+        let defaults = UserDefaults.standard
+        if let stored = defaults.object(forKey: BackgroundKeepAliveManager.continuedPreferredKey) as? Bool {
+            return stored
+        }
+        return defaults.bool(forKey: "enhancedBackgroundExecution")
+    }() {
         didSet {
-            UserDefaults.standard.set(continuedProcessingPreferred, forKey: Self.continuedPreferredKey)
-            logger.info("[BKA][Continued] preferred=\(continuedProcessingPreferred)")
+            guard oldValue != continuedProcessingPreferred else { return }
+            if isSyncingContinuedPreference {
+                logger.info("[BKA][Continued] preferred=\(continuedProcessingPreferred) (follows master; not persisted)")
+            } else {
+                UserDefaults.standard.set(continuedProcessingPreferred, forKey: Self.continuedPreferredKey)
+                logger.info("[BKA][Continued] preferred=\(continuedProcessingPreferred) (manual)")
+            }
             evaluateContinuedProcessing(caller: "settingToggle")
         }
     }
+    /// True while the master switch updates the follow-the-master default; the
+    /// write is suppressed so a "never chosen" state stays distinguishable.
+    private var isSyncingContinuedPreference = false
 
     /// [T-bka-audio-heartbeat] The user's INTENT to keep the app alive: master
     /// switch + Background Speak (the silent-audio leg only plays when both are
@@ -305,6 +330,37 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
     var continuedTaskRunning: Bool { continuedTask != nil }
     func onContinuedTaskEndedMidRun(_ body: @escaping () -> Void) {
         continuedEndCallbacks.append(body)
+    }
+
+    /// [T-bka-continued-visible] What the iOS 26 leg is doing right now. A
+    /// submit/register failure used to be only a log line, so the settings
+    /// switch looked on while the leg had silently fallen back. The Settings
+    /// row renders this; failure is shown in red.
+    enum ContinuedLegStatus: Equatable {
+        case off
+        case waitingForForeground
+        case starting
+        case active
+        case failed(String)
+    }
+    @Published private(set) var continuedLegStatus: ContinuedLegStatus = .off
+    var continuedLegStatusIsFailure: Bool {
+        if case .failed = continuedLegStatus { return true }
+        return false
+    }
+    var continuedLegStatusIsActive: Bool {
+        if case .active = continuedLegStatus { return true }
+        return false
+    }
+    var continuedLegStatusText: String {
+        switch continuedLegStatus {
+        case .off: return AppLocalized("Off")
+        case .waitingForForeground: return AppLocalized("Waiting for foreground")
+        case .starting: return AppLocalized("Starting…")
+        case .active: return AppLocalized("Active")
+        case .failed(let reason):
+            return String(format: AppLocalized("Not active — %@"), reason)
+        }
     }
 
     /// [T-bg-keepalive-debounce] Pending debounced stop of silent audio. When
@@ -2034,6 +2090,7 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         // Master switch OFF means "really no keep-alive": the continued task is
         // a SUPPLEMENT to the existing legs, never a way to bypass the switch.
         guard enhancedBackgroundEnabled, continuedProcessingPreferred, continuedBusy else {
+            continuedLegStatus = .off
             finishContinuedTask(success: true, reason: "\(caller) not wanted")
             return
         }
@@ -2044,9 +2101,11 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
                 logger.info("[BKA][Continued] not submitted (caller=\(caller)) — app not active; retry on foreground")
             }
             continuedAwaitingForeground = true
+            continuedLegStatus = .waitingForForeground
             return
         }
         continuedAwaitingForeground = false
+        continuedLegStatus = .starting
         submitContinuedTask(caller: caller)
     }
 
@@ -2074,6 +2133,7 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         guard registered else {
             logger.warning("[BKA][Continued] register FAILED id=\(id) — check BGTaskSchedulerPermittedIdentifiers")
             continuedUnavailableThisRun = true
+            continuedLegStatus = .failed(AppLocalized("registration failed (Info.plist identifier?)"))
             return
         }
         let card = continuedCardText()
@@ -2082,11 +2142,13 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         do {
             try BGTaskScheduler.shared.submit(request)
             continuedPendingId = id
+            continuedLegStatus = .starting
             logger.info("[BKA][Continued] submitted id=\(id) caller=\(caller)")
         } catch {
             let ns = error as NSError
             logger.warning("[BKA][Continued] submit FAILED id=\(id): \(ns.domain) \(ns.code) \(ns.localizedDescription) — legacy legs cover this run")
             continuedUnavailableThisRun = true
+            continuedLegStatus = .failed("submit failed (code \(ns.code))")
         }
     }
 
@@ -2101,6 +2163,7 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         continuedPendingId = nil
         continuedTask = task
         continuedHandlerHold = hold
+        continuedLegStatus = .active
         task.progress.totalUnitCount = 100
         task.progress.completedUnitCount = 0
         logger.info("[BKA][Continued] STARTED id=\(id) appState=\(UIApplication.shared.applicationState.rawValue)")
@@ -2146,6 +2209,7 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         task.setTaskCompleted(success: success)
         continuedHandlerHold?.signal()
         continuedHandlerHold = nil
+        continuedLegStatus = success ? .off : .failed(reason)
         logger.info("[BKA][Continued] COMPLETED success=\(success) reason=\(reason) busy=\(continuedBusy) callbacks=\(callbacks.count)")
         if continuedBusy { callbacks.forEach { $0() } }
     }
