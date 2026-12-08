@@ -710,7 +710,7 @@ extension AIChatViewModel {
             // excluded since it has its own surfaced error path. `.toolUse` is
             // implicitly excluded because toolEntries would be non-empty.
             let hasReasoning = !(result.reasoningContent ?? "").isEmpty
-            let isEmpty = result.assistantText.isEmpty && result.toolEntries.isEmpty
+            let isEmpty = !Self.hasVisibleAssistantText(result.assistantText) && result.toolEntries.isEmpty
                 && !hasReasoning && !result.isStreamInterrupted
                 && result.stopReason != .maxTokens
                 // [refusal-deterministic 12-03] 安全拒绝是确定性的，换个成员

@@ -2703,8 +2703,24 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     var lastBackgroundEntryAt: Date?
     var lastForegroundEntryAt: Date?
     /// Last time the current stream produced text (wall clock), used to tell a
-    /// background kill from a real network outage.
+    /// background kill from a real network outage. Cleared at every turn start:
+    /// a timestamp from the previous turn made a zero-output new turn look like
+    /// a background suspension and silently swallowed its real error.
     var lastStreamActivityAt: Date?
+    /// Monotonic id of the currently running agent loop. A superseded task
+    /// (Stop handed to a newer send/retry) sees a stale id and must not paint
+    /// its error onto the new turn's row.
+    var runGeneration: UInt64 = 0
+    /// Assistant row created by the current loop. Errors attach here by id, so
+    /// they can never land on the previous completed reply when the placeholder
+    /// was rebuilt or removed.
+    var currentRunAssistantId: UUID?
+    /// Wall clock when the current agent loop started; bounds the background
+    /// suspension classifier to activity that happened inside this turn.
+    var lastTurnStartAt: Date?
+    /// The network error hidden by a background-suspension classification, kept
+    /// so giving up on the auto-resume can put it back on screen.
+    var lastSuppressedBackgroundError: String?
     /// Timer that logs tool execution status while the app is backgrounded.
     var backgroundStatusTimer: Timer?
     /// [T-bka-audio-dead-expiry] One proactive low-background-time decision per
@@ -3508,45 +3524,13 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             }
             defer { concurrency.releaseSlot(sessionId: sid) }
 
+            let runToken = self.beginAgentRun()
             do {
                 try await self.runAgentLoop()
             } catch is CancellationError {
-                logger.info("Agent loop cancelled")
-                self.finishStoppedTurn()
+                self.handleAgentLoopCancellation(context: "send", runToken: runToken)
             } catch {
-                let rawDesc = String(describing: error)
-                self.lastCaughtError = error  // [T-bka-bg-resume] classified at epilogue
-                logger.error("Agent loop error: \(rawDesc)")
-                if let llmErr = error as? LLMError {
-                    logger.error("Agent loop LLMError detail: \(llmErr.errorDescription ?? "nil")")
-                }
-                if self.turnWasStopped {
-                    self.finishStoppedTurn()
-                } else {
-                    let displayDesc = Self.friendlyErrorMessage((error as? LocalizedError)?.errorDescription ?? rawDesc)
-                    // [T-ios-retry-tool-blocks-invisible / T-stream-empty-banner-trace]
-                    // Resolve the streaming assistant by the last ASSISTANT row,
-                    // not messages.last. A queued .user message (enqueuePrompt
-                    // appends one mid-tool) sits AFTER the candidate, so
-                    // messages.last would be that user row — the error then fell
-                    // through to the top red banner (vm.errorMessage) instead of
-                    // attaching to the assistant bubble. Same root cause as the
-                    // Stop-loses-content fix.
-                    if let last = self.messages.last(where: { $0.role == .assistant }) {
-                        last.error = displayDesc
-                        // [stuck-awaiting-flag] Same clearing the runAgentLoop tail uses.
-                        last.isAwaitingModelResponse = false
-                        last.blocks.removeAll { $0.kind == .text && $0.content.isEmpty }
-                        // Cancel stale tool blocks left in streaming/running state
-                        for block in last.blocks {
-                            if case .streaming = block.toolStatus { block.toolStatus = .cancelled }
-                            else if case .running = block.toolStatus { block.toolStatus = .cancelled }
-                        }
-                        Task { await self.persistErrorInfo(displayDesc) }  // [T-error-persist-ios]
-                    } else {
-                        self.reportTurnFailure(displayDesc)   // [T-ios-error-banner-lost]
-                    }
-                }
+                self.handleAgentLoopFailure(error, context: "send", runToken: runToken)
             }
             // If the user tapped Stop while the loop was finishing, still mark as interrupted.
             if self.userDidCancel { self.handleUserCancelledCleanup() }
@@ -3784,42 +3768,13 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             }
             defer { concurrency.releaseSlot(sessionId: retrySid) }
 
+            let runToken = self.beginAgentRun()
             do {
                 try await self.runAgentLoop(resumingAt: existingMsgIdx, committedBlocks: existingBlockCount)
             } catch is CancellationError {
-                logger.info("Agent loop cancelled (retry)")
-                self.finishStoppedTurn()
+                self.handleAgentLoopCancellation(context: "retry", runToken: runToken)
             } catch {
-                let rawDesc = String(describing: error)
-                self.lastCaughtError = error  // [T-bka-bg-resume] classified at epilogue
-                logger.error("Agent loop error (retry): \(rawDesc)")
-                if let llmErr = error as? LLMError {
-                    logger.error("Agent loop LLMError detail: \(llmErr.errorDescription ?? "nil")")
-                }
-                if self.turnWasStopped {
-                    self.finishStoppedTurn()
-                } else {
-                    let displayDesc = Self.friendlyErrorMessage((error as? LocalizedError)?.errorDescription ?? rawDesc)
-                    // [T-ios-retry-tool-blocks-invisible / T-stream-empty-banner-trace]
-                    // Resolve the streaming assistant by the last ASSISTANT row,
-                    // not messages.last. A queued .user message (enqueuePrompt
-                    // appends one mid-tool) sits AFTER the candidate, so
-                    // messages.last would be that user row — the error then fell
-                    // through to the top red banner (vm.errorMessage) instead of
-                    // attaching to the assistant bubble. Same root cause as the
-                    // Stop-loses-content fix.
-                    if let last = self.messages.last(where: { $0.role == .assistant }) {
-                        last.error = displayDesc
-                        Task { await self.persistErrorInfo(displayDesc) }  // [T-error-persist-ios]
-                        last.blocks.removeAll { $0.kind == .text && $0.content.isEmpty }
-                        for block in last.blocks {
-                            if case .streaming = block.toolStatus { block.toolStatus = .cancelled }
-                            else if case .running = block.toolStatus { block.toolStatus = .cancelled }
-                        }
-                    } else {
-                        self.reportTurnFailure(displayDesc)   // [T-ios-error-banner-lost]
-                    }
-                }
+                self.handleAgentLoopFailure(error, context: "retry", runToken: runToken)
             }
             if self.userDidCancel { self.handleUserCancelledCleanup() }
             // [T-stop-with-queue-render-desync] See send(): Stop's cancel() owns
@@ -3946,42 +3901,13 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             }
             defer { concurrency.releaseSlot(sessionId: resumeSid) }
 
+            let runToken = self.beginAgentRun()
             do {
                 try await self.runAgentLoop(resumingAt: existingMsgIdx, committedBlocks: existingBlockCount)
             } catch is CancellationError {
-                logger.info("Agent loop cancelled (resume)")
-                self.finishStoppedTurn()
+                self.handleAgentLoopCancellation(context: "resume", runToken: runToken)
             } catch {
-                let rawDesc = String(describing: error)
-                self.lastCaughtError = error  // [T-bka-bg-resume] classified at epilogue
-                logger.error("Agent loop error (resume): \(rawDesc)")
-                if let llmErr = error as? LLMError {
-                    logger.error("Agent loop LLMError detail: \(llmErr.errorDescription ?? "nil")")
-                }
-                if self.turnWasStopped {
-                    self.finishStoppedTurn()
-                } else {
-                    let displayDesc = Self.friendlyErrorMessage((error as? LocalizedError)?.errorDescription ?? rawDesc)
-                    // [T-ios-retry-tool-blocks-invisible / T-stream-empty-banner-trace]
-                    // Resolve the streaming assistant by the last ASSISTANT row,
-                    // not messages.last. A queued .user message (enqueuePrompt
-                    // appends one mid-tool) sits AFTER the candidate, so
-                    // messages.last would be that user row — the error then fell
-                    // through to the top red banner (vm.errorMessage) instead of
-                    // attaching to the assistant bubble. Same root cause as the
-                    // Stop-loses-content fix.
-                    if let last = self.messages.last(where: { $0.role == .assistant }) {
-                        last.error = displayDesc
-                        Task { await self.persistErrorInfo(displayDesc) }  // [T-error-persist-ios]
-                        last.blocks.removeAll { $0.kind == .text && $0.content.isEmpty }
-                        for block in last.blocks {
-                            if case .streaming = block.toolStatus { block.toolStatus = .cancelled }
-                            else if case .running = block.toolStatus { block.toolStatus = .cancelled }
-                        }
-                    } else {
-                        self.reportTurnFailure(displayDesc)   // [T-ios-error-banner-lost]
-                    }
-                }
+                self.handleAgentLoopFailure(error, context: "resume", runToken: runToken)
             }
             if self.userDidCancel { self.handleUserCancelledCleanup() }
             // [T-stop-with-queue-render-desync] See send(): Stop's cancel() owns
@@ -4072,30 +3998,13 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             }
             defer { concurrency.releaseSlot(sessionId: sid) }
 
+            let runToken = self.beginAgentRun()
             do {
                 try await self.runAgentLoop()
             } catch is CancellationError {
-                logger.info("Agent loop cancelled (orphan-tail resume)")
-                self.finishStoppedTurn()
+                self.handleAgentLoopCancellation(context: "orphan-tail resume", runToken: runToken)
             } catch {
-                let rawDesc = String(describing: error)
-                self.lastCaughtError = error  // [T-bka-bg-resume] classified at epilogue
-                logger.error("Agent loop error (orphan-tail resume): \(rawDesc)")
-                if self.turnWasStopped {
-                    self.finishStoppedTurn()
-                } else {
-                    let displayDesc = Self.friendlyErrorMessage((error as? LocalizedError)?.errorDescription ?? rawDesc)
-                    // runAgentLoop appended the assistant row, so this attaches
-                    // to the bubble; reportTurnFailure is the fallback for the
-                    // window before that append. [T-ios-error-banner-lost]
-                    if let last = self.messages.last(where: { $0.role == .assistant }) {
-                        last.error = displayDesc
-                        Task { await self.persistErrorInfo(displayDesc) }  // [T-error-persist-ios]
-                        last.blocks.removeAll { $0.kind == .text && $0.content.isEmpty }
-                    } else {
-                        self.reportTurnFailure(displayDesc)
-                    }
-                }
+                self.handleAgentLoopFailure(error, context: "orphan-tail resume", runToken: runToken)
             }
             if self.userDidCancel { self.handleUserCancelledCleanup() }
             guard !Task.isCancelled else {
@@ -4926,42 +4835,13 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             }
             defer { concurrency.releaseSlot(sessionId: retryFromSid) }
 
+            let runToken = self.beginAgentRun()
             do {
                 try await self.runAgentLoop(resumingAt: effectiveResumeAt, committedBlocks: effectiveResumeBlocks)
             } catch is CancellationError {
-                logger.info("Agent loop cancelled (\(label))")
-                self.finishStoppedTurn()
+                self.handleAgentLoopCancellation(context: "launchRerun", runToken: runToken)
             } catch {
-                let rawDesc = String(describing: error)
-                self.lastCaughtError = error  // [T-bka-bg-resume] classified at epilogue
-                logger.error("Agent loop error (\(label)): \(rawDesc)")
-                if let llmErr = error as? LLMError {
-                    logger.error("Agent loop LLMError detail: \(llmErr.errorDescription ?? "nil")")
-                }
-                if self.turnWasStopped {
-                    self.finishStoppedTurn()
-                } else {
-                    let displayDesc = Self.friendlyErrorMessage((error as? LocalizedError)?.errorDescription ?? rawDesc)
-                    // [T-ios-retry-tool-blocks-invisible / T-stream-empty-banner-trace]
-                    // Resolve the streaming assistant by the last ASSISTANT row,
-                    // not messages.last. A queued .user message (enqueuePrompt
-                    // appends one mid-tool) sits AFTER the candidate, so
-                    // messages.last would be that user row — the error then fell
-                    // through to the top red banner (vm.errorMessage) instead of
-                    // attaching to the assistant bubble. Same root cause as the
-                    // Stop-loses-content fix.
-                    if let last = self.messages.last(where: { $0.role == .assistant }) {
-                        last.error = displayDesc
-                        Task { await self.persistErrorInfo(displayDesc) }  // [T-error-persist-ios]
-                        last.blocks.removeAll { $0.kind == .text && $0.content.isEmpty }
-                        for block in last.blocks {
-                            if case .streaming = block.toolStatus { block.toolStatus = .cancelled }
-                            else if case .running = block.toolStatus { block.toolStatus = .cancelled }
-                        }
-                    } else {
-                        self.reportTurnFailure(displayDesc)   // [T-ios-error-banner-lost]
-                    }
-                }
+                self.handleAgentLoopFailure(error, context: "launchRerun", runToken: runToken)
             }
             if self.userDidCancel { self.handleUserCancelledCleanup() }
             // [T-stop-with-queue-render-desync] See send(): Stop's cancel() owns
@@ -5611,55 +5491,16 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             await self.appendQueuedPromptsAsOwnTurns(queued, uploadsDir: uploadsDir, nowStr: nowStr)
             self.scrollToBottomSignal.send()
 
+            let runToken = self.beginAgentRun()
             do {
                 try await self.runAgentLoop()
             } catch is CancellationError {
-                logger.info("Agent loop (queued-drain) cancelled")
-                self.finishStoppedTurn()
+                self.handleAgentLoopCancellation(context: "queued-drain", runToken: runToken)
                 // Don't consume remaining queue items — cancel() already took
                 // the queue back (messages removed, last text returned).
                 break
             } catch {
-                let rawDesc = String(describing: error)
-                self.lastCaughtError = error  // [T-bka-bg-resume] classified at epilogue
-                logger.error("Agent loop (queued-drain) error: \(rawDesc)")
-                if self.turnWasStopped {
-                    self.finishStoppedTurn()
-                } else {
-                    let displayDesc = Self.friendlyErrorMessage((error as? LocalizedError)?.errorDescription ?? rawDesc)
-                    // [T-stream-empty-banner-trace] Diagnostic: log the
-                    // messages-tail state when an agent-loop error
-                    // surfaces so we can tell whether the placeholder
-                    // assistant message survived the failure (bubble
-                    // path) or got pruned beforehand (banner path).
-                    // Catalyst users have reported the loading
-                    // indicator flashing once and the error red banner
-                    // appearing at the top of the chat with no
-                    // placeholder bubble — that's the "else" branch
-                    // below and it shouldn't happen if runAgentLoop's
-                    // line 5124 placeholder is still in `messages`.
-                    let lastRoleStr = self.messages.last.map { "\($0.role)" } ?? "nil"
-                    let lastBlocks = self.messages.last?.blocks.count ?? -1
-                    let lastErr = self.messages.last?.error ?? "nil"
-                    let tail3 = self.messages.suffix(3).map { "\($0.role)(\($0.blocks.count)blk err=\($0.error ?? "nil"))" }.joined(separator: " > ")
-                    AppLogger(category: "StreamError").error("[StreamError] catch displayDesc=\"\(displayDesc.prefix(120))\" msgCount=\(self.messages.count) lastRole=\(lastRoleStr) lastBlocks=\(lastBlocks) lastErr=\(lastErr) tail=\(tail3)")
-                    // [T-ios-retry-tool-blocks-invisible / T-stream-empty-banner-trace]
-                    // Resolve the streaming assistant by the last ASSISTANT row,
-                    // not messages.last. A queued .user message (enqueuePrompt
-                    // appends one mid-tool) sits AFTER the candidate, so
-                    // messages.last would be that user row — the error then fell
-                    // through to the top red banner (vm.errorMessage) instead of
-                    // attaching to the assistant bubble. Same root cause as the
-                    // Stop-loses-content fix.
-                    if let last = self.messages.last(where: { $0.role == .assistant }) {
-                        last.error = displayDesc
-                        Task { await self.persistErrorInfo(displayDesc) }  // [T-error-persist-ios]
-                        AppLogger(category: "StreamError").error("[StreamError] → bubble path (set last.error)")
-                    } else {
-                        self.reportTurnFailure(displayDesc)   // [T-ios-error-banner-lost]
-                        AppLogger(category: "StreamError").error("[StreamError] → banner path (carrier row + vm.errorMessage set)")
-                    }
-                }
+                self.handleAgentLoopFailure(error, context: "queued-drain", runToken: runToken)
                 break
             }
         }
@@ -6150,8 +5991,140 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// `errorMessage` is still set as well: it is what drives the top banner for
     /// the current, still-live view, and clearing it is how the user dismisses
     /// that banner. The durable copy is the addition, not a replacement.
+    /// [T-visible-empty-turn] True only when text would render something.
+    /// Whitespace and a sticker tag whose sticker was deleted both render as an
+    /// empty bubble; they must enter the same empty-reply path as "".
+    static func hasVisibleAssistantText(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let (clean, sticker) = StickerParser.parseFirst(in: trimmed)
+        if let sticker, StickerStore.shared.sticker(for: sticker.id) != nil {
+            return true
+        }
+        return !clean.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// Start a new agent loop and return its identity. A superseded task keeps
+    /// the old id and is therefore not allowed to report into the new turn.
+    func beginAgentRun() -> UInt64 {
+        runGeneration &+= 1
+        currentRunAssistantId = nil
+        lastStreamActivityAt = nil
+        lastTurnStartAt = Date()
+        lastSuppressedBackgroundError = nil
+        return runGeneration
+    }
+
+    private func currentTurnHasVisibleOutput() -> Bool {
+        guard let id = currentRunAssistantId,
+              let msg = messages.first(where: { $0.id == id }) else { return false }
+        return msg.blocks.contains { block in
+            switch block.kind {
+            case .text:
+                return Self.hasVisibleAssistantText(block.content)
+            case .thinking:
+                return !block.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            default:
+                return true
+            }
+        }
+    }
+
+    /// One epilogue for every outer agent-loop failure. The old five copies
+    /// attached to `messages.last(where: .assistant)` — which could be the
+    /// PREVIOUS completed reply after a placeholder rebuild — and only set the
+    /// bubble, never the top banner. Both writes now happen here, by the id of
+    /// the assistant row this run actually created.
+    func handleAgentLoopFailure(_ error: Error, context: String, runToken: UInt64) {
+        let rawDesc = String(describing: error)
+        self.lastCaughtError = error
+        logger.error("Agent loop error (\(context)): \(rawDesc)")
+        if let llmErr = error as? LLMError {
+            logger.error("Agent loop LLMError detail (\(context)): \(llmErr.errorDescription ?? "nil")")
+        }
+        if self.userDidCancel {
+            self.finishStoppedTurn()
+            return
+        }
+        guard runToken == self.runGeneration else {
+            logger.info("⏹️ \(context): superseded run ended after a newer turn started — leaving new rows alone")
+            self.finishStoppedTurn()
+            return
+        }
+        if Task.isCancelled, !currentTurnHasVisibleOutput() {
+            self.reportTurnFailure(AppLocalized("Generation stopped unexpectedly. Please try again."))
+            self.closeCurrentRunAfterCancellation()
+            return
+        }
+        if Task.isCancelled {
+            self.finishStoppedTurn()
+            self.closeCurrentRunAfterCancellation()
+            return
+        }
+        let displayDesc = Self.friendlyErrorMessage((error as? LocalizedError)?.errorDescription ?? rawDesc)
+        self.reportTurnFailure(displayDesc)
+    }
+
+    /// A CancellationError is NOT automatically a user Stop. A real user Stop
+    /// sets userDidCancel; a superseded task has a stale runToken; anything
+    /// else with zero output is a system-side cancellation the user must see.
+    func handleAgentLoopCancellation(context: String, runToken: UInt64) {
+        logger.info("Agent loop cancelled (\(context))")
+        if self.userDidCancel {
+            self.finishStoppedTurn()
+            return
+        }
+        guard runToken == self.runGeneration else {
+            self.finishStoppedTurn()
+            return
+        }
+        if !currentTurnHasVisibleOutput() {
+            self.reportTurnFailure(AppLocalized("Generation stopped unexpectedly. Please try again."))
+        } else {
+            self.finishStoppedTurn()
+        }
+        self.closeCurrentRunAfterCancellation()
+    }
+
+    /// The outer task epilogue returns early when `Task.isCancelled`, so a
+    /// system-side cancellation that is NOT a user Stop would otherwise leave
+    /// isProcessing=true forever (the send key stays a pause button). The
+    /// user-Stop path owns its own teardown in cancel(); only close here for a
+    /// still-current, non-user cancellation.
+    private func closeCurrentRunAfterCancellation() {
+        isSuspended = false
+        isProcessing = false
+        endBackgroundProcessing()
+    }
+
     private func reportTurnFailure(_ displayDesc: String) {
         errorMessage = displayDesc
+        // Prefer the row THIS run created. Never `last(where: assistant)`:
+        // after a rebuild that can be the previous, completed reply.
+        if let id = currentRunAssistantId,
+           let idx = messages.firstIndex(where: { $0.id == id }) {
+            let msg = messages[idx]
+            msg.error = displayDesc
+            msg.isAwaitingModelResponse = false
+            msg.blocks.removeAll {
+                $0.kind == .text && $0.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            }
+            for block in msg.blocks {
+                if case .streaming = block.toolStatus { block.toolStatus = .cancelled }
+                else if case .running = block.toolStatus { block.toolStatus = .cancelled }
+            }
+            Task { await self.persistErrorInfo(displayDesc) }
+            return
+        }
+        // No current row (failed before the loop created one). Drop a leftover
+        // empty placeholder so we don't leave a blank bubble beside the error.
+        if let last = messages.last,
+           last.role == .assistant,
+           last.blocks.isEmpty,
+           last.content.isEmpty,
+           last.usage == nil {
+            messages.removeLast()
+        }
         let carrier = ChatMessage(role: .assistant, content: "", blocks: [])
         carrier.error = displayDesc
         messages.append(carrier)
@@ -6746,6 +6719,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         // before touching `messages[msgIdx]`; if the message is gone we
         // bail out cleanly instead of crashing with Index out of range.
         var runMsgId: UUID = msgIdx < messages.count ? messages[msgIdx].id : UUID()
+        self.currentRunAssistantId = runMsgId
         // [stuck-awaiting-flag] A throw anywhere below skips the clearing tail
         // (messages[msgIdx].isAwaitingModelResponse = false), leaving the dead
         // message's typing indicator on forever. Clear on every exit, using the
@@ -6981,6 +6955,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     AppLogger(category: "BlocksLost").warning("[BlocksLost] LOOP-REBIND msgIdx \(msgIdx)→\(lastIdx) — streaming message instance gone, adopting trailing assistant (count=\(messages.count))")
                     msgIdx = lastIdx
                     runMsgId = messages[lastIdx].id
+                    self.currentRunAssistantId = runMsgId
                     committedBlockCount = messages[lastIdx].blocks.count
                     self.committedBlockCount = committedBlockCount
                 } else {
@@ -6991,6 +6966,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     messages.append(ChatMessage(role: .assistant, content: "", blocks: []))
                     msgIdx = messages.count - 1
                     runMsgId = messages[msgIdx].id
+                    self.currentRunAssistantId = runMsgId
                     committedBlockCount = 0
                     self.committedBlockCount = 0
                 }
@@ -7078,6 +7054,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     messages.append(fresh)
                     msgIdx = messages.count - 1
                     runMsgId = fresh.id
+                    self.currentRunAssistantId = runMsgId
                     // Blocks already committed belong to the sealed bubble; the
                     // fresh one starts from zero or the next round would skip
                     // its first N blocks when syncing to agentHistory.
@@ -7313,7 +7290,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 // 这种病理尾巴就绕过了空回复分类器：不提醒、不重试、不换模型，
                 // 整轮当成功结束。上游已改成一律算空。
                 // （真·交错思考后面会跟工具调用，toolEntries 那时已非空，不会误判。）
-                return r.assistantText.isEmpty && r.toolEntries.isEmpty
+                return !Self.hasVisibleAssistantText(r.assistantText) && r.toolEntries.isEmpty
                     && !r.isStreamInterrupted
                     && r.stopReason != .maxTokens
                     // A refusal (Anthropic safety classifier decline) is deterministic:
@@ -7645,7 +7622,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             // Must also update cachedMarkdown — the render path uses it when present,
             // so stale cachedMarkdown causes the final tokens to not display.
             // Guard msgIdx again — messages may have been mutated during streaming.
-            if !assistantText.isEmpty, msgIdx >= 0, msgIdx < messages.count,
+            if Self.hasVisibleAssistantText(assistantText), msgIdx >= 0, msgIdx < messages.count,
                let textBlockIdx = messages[msgIdx].blocks.indices.last(where: { messages[msgIdx].blocks[$0].kind == .text }),
                messages[msgIdx].blocks[textBlockIdx].content != assistantText {
                 // [DIAG-FINAL-1] Final text flush — this is the last chance to push
@@ -7660,14 +7637,14 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     cacheAttributedString: true,
                     requestScroll: true
                 )
-            } else if !assistantText.isEmpty, msgIdx >= 0, msgIdx < messages.count {
+            } else if Self.hasVisibleAssistantText(assistantText), msgIdx >= 0, msgIdx < messages.count {
                 // [DIAG-FINAL-2] Text already matches — no flush needed.
                 // But if the cell is visually empty despite content being set,
                 // it means SwiftUI/UIKit didn't re-render after the last @Published update.
                 let textBlockIdx = messages[msgIdx].blocks.indices.last(where: { messages[msgIdx].blocks[$0].kind == .text })
                 let blockContent = textBlockIdx.map { messages[msgIdx].blocks[$0].content } ?? "<no text block>"
                 logger.info("[StreamEnd] SKIP FLUSH — content already matches. text len=\(assistantText.count) blockContent len=\(blockContent.count) hasCachedAttr=\(textBlockIdx.map { messages[msgIdx].blocks[$0].cachedAttributedString != nil } ?? false) hasCachedMD=\(textBlockIdx.map { messages[msgIdx].blocks[$0].cachedMarkdown != nil } ?? false)")
-            } else if assistantText.isEmpty {
+            } else if !Self.hasVisibleAssistantText(assistantText) {
                 // [DIAG-FINAL-3] No assistant text at all — tool-only response.
                 logger.info("[StreamEnd] NO TEXT — tool-only response, nothing to flush")
             }
@@ -7800,7 +7777,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     // complete. Surface BOTH sub-cases now with a Resume entry, and
                     // distinguish the wording so a partial reply reads as truncated
                     // rather than empty.
-                    if assistantText.isEmpty {
+                    if !Self.hasVisibleAssistantText(assistantText) {
                         messages[msgIdx].error = AppLocalized("Response ended unexpectedly (no content received)")
                     } else {
                         messages[msgIdx].error = AppLocalized("The connection dropped — this reply may be incomplete. Tap Resume to continue.")
@@ -7822,7 +7799,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     logger.warning("Agent loop ended with stop_reason=refusal — model declined the request")
                     messages[msgIdx].error = AppLocalized("The model declined to respond to this request. Try rephrasing, or switch to a different model.")
                     canResume = true
-                } else if stopReason == .endTurn && assistantText.isEmpty {
+                } else if stopReason == .endTurn && !Self.hasVisibleAssistantText(assistantText) {
                     // [reasoning-only 12-03] 只有 reasoning、没有正文的轮：
                     // ChatStore 的空过滤会整行丢掉，用户看到的就是「不发消息
                     // 自己停」。单独报一句，不再当成正常完成。
@@ -7960,6 +7937,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     committedBlockCount = 0
                     self.committedBlockCount = 0
                     runMsgId = messages[msgIdx].id
+                    self.currentRunAssistantId = runMsgId
                     logger.info("[StickerFlip] injected drawer=\(flip) (flip #\(stickerFlipsThisRun))")
                     continue
                 }
@@ -7984,6 +7962,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     // [T-ios-inloop-compact-freeze] msgIdx now points at the fresh
                     // assistant message — retarget the stable anchor with it.
                     if msgIdx < messages.count { runMsgId = messages[msgIdx].id }
+                    self.currentRunAssistantId = runMsgId
                     canResume = false
                     turnUsage = TokenUsage()
                     // [voice-bubble-tool 2026-10-02] 排队消息开启的新一轮：同新 turn。
@@ -8283,6 +8262,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     // [T-ios-inloop-compact-freeze] Retarget the stable anchor
                     // alongside msgIdx (fresh assistant message for the new turn).
                     if msgIdx < messages.count { runMsgId = messages[msgIdx].id }
+                    self.currentRunAssistantId = runMsgId
                     canResume = false
                     turnUsage = TokenUsage()
                     // [voice-bubble-tool 2026-10-02] 排队消息开启的新一轮：同新 turn。
@@ -8319,7 +8299,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                         // 这一支被整个跳过：模型不补正文，用户只看到工具卡片
                         // 跑完就没了。结果还在，给她 Resume 继续。
                         messages[msgIdx].error = AppLocalized("The connection dropped after the tool ran — the result was saved but the model's reply is missing. Tap Resume to continue.")
-                    } else if assistantText.isEmpty {
+                    } else if !Self.hasVisibleAssistantText(assistantText) {
                         messages[msgIdx].error = AppLocalized("Response ended unexpectedly (no content received)")
                     } else {
                         messages[msgIdx].error = AppLocalized("The connection dropped — this reply may be incomplete. Tap Resume to continue.")

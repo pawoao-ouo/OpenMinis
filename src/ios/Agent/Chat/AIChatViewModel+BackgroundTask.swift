@@ -563,6 +563,17 @@ extension AIChatViewModel {
         streamingDraftLastFlushAt = nil
         pendingBackgroundAutoResume = false
         lastCaughtError = nil
+        lastSuppressedBackgroundError = nil
+        // [T-turn-scoped-suspension] A new turn must not inherit the previous
+        // turn's last text timestamp: zero output in this turn would otherwise
+        // be classified as a background suspension and its real error hidden.
+        lastStreamActivityAt = nil
+        currentRunAssistantId = nil
+        // [T-turn-scoped-suspension] A new turn must not inherit the previous
+        // turn's last text timestamp: zero output in this turn would otherwise
+        // be classified as a background suspension and its real error hidden.
+        lastStreamActivityAt = nil
+        currentRunAssistantId = nil
     }
 
     // MARK: - [T-bka-bg-resume] 第二道防线：挂起致死自动续写
@@ -581,6 +592,11 @@ extension AIChatViewModel {
         guard segmentEnd.timeIntervalSince(bgAt) >= 20 else { return false }
         guard let lastDelta = lastStreamActivityAt else { return false }
         if let fgAt = lastForegroundEntryAt, lastDelta > fgAt { return false }
+        // [T-turn-scoped-suspension] The activity stamp must belong to THIS
+        // turn. A stamp from the previous turn would classify a zero-output new
+        // turn as a suspension and hide its real error.
+        if let turnStart = lastTurnStartAt,
+           segmentEnd < turnStart || lastDelta < turnStart { return false }
         var code: Int?
         if let llm = error as? LLMError, case .networkError(let underlying) = llm {
             let ns = underlying as NSError
@@ -629,6 +645,8 @@ extension AIChatViewModel {
         lastStreamActivityAt = nil
         pendingBackgroundAutoResume = true
         canResume = true
+        lastSuppressedBackgroundError = (error as? LocalizedError)?.errorDescription
+            ?? error.localizedDescription
         if let last = messages.last(where: { $0.role == .assistant }) {
             last.error = nil
             last.wasInterrupted = true
@@ -701,6 +719,15 @@ extension AIChatViewModel {
         }
         guard canResume else {
             pendingBackgroundAutoResume = false
+            // [T-turn-scoped-suspension] Giving up on the auto-resume must not
+            // also hide the failure: put the real error (network code incl.)
+            // back on screen instead of dropping it silently.
+            let desc = lastSuppressedBackgroundError.map { Self.friendlyErrorMessage($0) }
+                ?? Self.friendlyErrorMessage(lastCaughtError.map { (($0 as? LocalizedError)?.errorDescription ?? String(describing: $0)) } ?? "")
+            if !desc.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                logger.warning("[BKA][Resume] canResume=false — restoring the original error to the user")
+                reportTurnFailure(desc)
+            }
             return
         }
         pendingBackgroundAutoResume = false

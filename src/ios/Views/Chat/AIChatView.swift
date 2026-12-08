@@ -2513,6 +2513,29 @@ struct AIChatView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
             Spacer()
+            // [T-error-banner-retry] The inline bubble has Retry; the banner
+            // was the only surfaced error without one. Only show it when a
+            // failed assistant row actually exists to retry.
+            if vm.messages.contains(where: { $0.role == .assistant && $0.error != nil }) {
+                Button {
+                    vm.errorMessage = nil
+                    vm.retry()
+                    vm.forceScrollToBottom.send()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.clockwise")
+                            .font(.caption.weight(.semibold))
+                        Text("Retry")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundStyle(ChatColors.primaryText)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(ChatColors.primaryText.opacity(0.12))
+                    .clipShape(Capsule())
+                }
+                .accessibilityLabel(Text("Retry"))
+            }
             Button { vm.errorMessage = nil } label: {
                 Image(systemName: "xmark")
                     .font(.caption)
