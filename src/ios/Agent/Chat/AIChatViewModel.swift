@@ -6097,7 +6097,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         endBackgroundProcessing()
     }
 
-    private func reportTurnFailure(_ displayDesc: String) {
+    func reportTurnFailure(_ displayDesc: String) {
         errorMessage = displayDesc
         // Prefer the row THIS run created. Never `last(where: assistant)`:
         // after a rebuild that can be the previous, completed reply.
