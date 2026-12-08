@@ -1,5 +1,6 @@
 import ActivityKit
 import AVFoundation
+import BackgroundTasks
 import Combine
 import CoreLocation
 import Foundation
