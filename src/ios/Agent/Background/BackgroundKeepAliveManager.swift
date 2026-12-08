@@ -44,7 +44,9 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
     var survivalTier: BackgroundSurvivalTier {
         let locationLeg = enhancedBackgroundEnabled
             && (locationAuthStatus == .authorizedAlways || locationAuthStatus == .authorizedWhenInUse)
-        let audioLeg = backgroundSpeakEnabled
+        // Audio is a keep-alive leg only when BOTH the master switch and
+        // Background Speak are on; Background Speak alone is just TTS.
+        let audioLeg = enhancedBackgroundEnabled && backgroundSpeakEnabled
         if locationLeg || audioLeg {
             return .extended(location: locationLeg, audio: audioLeg)
         }
@@ -95,15 +97,42 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         didSet { UserDefaults.standard.set(backgroundSpeakEnabled, forKey: "backgroundSpeakEnabled") }
     }
 
-    /// True only when the configuration can actually keep the app alive in the
-    /// background. The master switch alone is not enough: silent-audio
-    /// keep-alive (the mechanism that prevents background-task expiry) only
-    /// plays when Background Speak is also on (see `evaluateSilentAudio`).
-    /// So "master on but Background Speak off" still gets interrupted — and
-    /// must be treated as "enhanced background NOT effective" everywhere we
-    /// decide whether to count interruptions / surface the reminder banner.
-    var enhancedBackgroundEffective: Bool {
+    /// [T-bka-continued-setting] Settings › Background: "Prefer Continued
+    /// Background Processing (iOS 26+)". OFF by default. It is a SUPPLEMENT,
+    /// never the only leg: silent audio / location stay exactly as configured.
+    /// On iOS < 26 the switch is hidden and this value does nothing.
+    static let continuedPreferredKey = "continuedProcessingPreferred"
+    @Published var continuedProcessingPreferred: Bool =
+        (UserDefaults.standard.object(forKey: BackgroundKeepAliveManager.continuedPreferredKey) as? Bool) ?? false {
+        didSet {
+            UserDefaults.standard.set(continuedProcessingPreferred, forKey: Self.continuedPreferredKey)
+            logger.info("[BKA][Continued] preferred=\(continuedProcessingPreferred)")
+            evaluateContinuedProcessing(caller: "settingToggle")
+        }
+    }
+
+    /// [T-bka-audio-heartbeat] The user's INTENT to keep the app alive: master
+    /// switch + Background Speak (the silent-audio leg only plays when both are
+    /// on). This is what settings / hint copy must read — evaluating real audio
+    /// after returning to the foreground would always say "not effective"
+    /// because the keep-alive track stops on purpose there.
+    var enhancedBackgroundConfigured: Bool {
         enhancedBackgroundEnabled && backgroundSpeakEnabled
+    }
+
+    /// [T-bka-audio-heartbeat] Whether keep-alive is EFFECTIVE RIGHT NOW.
+    ///
+    /// Configuration alone is not evidence: a call / another app can take the
+    /// audio session, the engine can keep reporting `isRunning` while producing
+    /// no buffers, or a missed suspend/resume can leave the switch looking on
+    /// while the track is dead. While backgrounded with active sessions this is
+    /// true only when the engine is running, the player node is playing AND a
+    /// render heartbeat arrived within `renderHeartbeatFreshness`. Foreground /
+    /// idle is configuration, because audio is intentionally stopped there.
+    var enhancedBackgroundEffective: Bool {
+        guard enhancedBackgroundConfigured else { return false }
+        guard appIsInBackground && isActive else { return true }
+        return silentAudioIsPlaying
     }
 
     /// When enabled, posts local notifications when agent tasks start and complete.
@@ -227,6 +256,56 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
     private var silentPlayerNode: AVAudioPlayerNode?
     private var silentAudioActive = false
 
+    // [T-bka-audio-heartbeat] "Engine running" is not proof of life: AVAudioEngine
+    // can report isRunning while producing no buffers (phone-call teardown, a
+    // dead I/O unit). The tap below timestamps every real render callback; the
+    // 1 s watchdog treats a track with no render for `renderHeartbeatFreshness`
+    // as dead and rebuilds it. The lock is only touched on the audio render
+    // thread (write) and the main thread (read), never held across work.
+    nonisolated(unsafe) private var lastSilentAudioRenderAt: Date?
+    private var silentAudioStartedAt: Date?
+    nonisolated(unsafe) private let silentAudioHeartbeatLock = NSLock()
+    private static let renderHeartbeatFreshness: TimeInterval = 2.5
+    private var silentAudioTapInstalled = false
+    /// 1 s background watchdog; NOT the 5 s Live Activity timer — the 2026-10-09
+    /// kill left only ~28 s after the engine died, so 5 s was too coarse.
+    private var silentAudioWatchdogTimer: DispatchSourceTimer?
+    /// Last time iOS visibly disrupted audio (interruption began, route change,
+    /// engine config change, media services reset). Gives the route a moment to
+    /// settle before the watchdog tears the engine down and rebuilds it.
+    private var lastAudioDisruptionAt: Date?
+    /// After a failed restart while a call still owns the session, don't hammer
+    /// startSilentAudio every watchdog tick.
+    private var lastSilentAudioRestartAt: Date?
+
+    // MARK: - Continued processing (iOS 26+) [T-bka-continued-processing]
+    /// Running BGContinuedProcessingTask (iOS 26+), stored as Any so this
+    /// property needs no availability. It is a SUPPLEMENT: silent audio and
+    /// location remain the primary legs.
+    private var continuedTask: Any?
+    /// Submitted, not yet started.
+    private var continuedPendingId: String?
+    private var continuedProgressTimer: Timer?
+    /// Held open until setTaskCompleted; the BGTaskScheduler handler thread
+    /// waits on it so the launch handler doesn't return mid-task.
+    private var continuedHandlerHold: DispatchSemaphore?
+    /// This run's task could not be submitted / expired: don't ask again until
+    /// the next run (busy goes false → true).
+    private var continuedUnavailableThisRun = false
+    /// Submission was skipped only because the app wasn't foreground (iOS
+    /// refuses it there); ask again when the app becomes active.
+    private var continuedAwaitingForeground = false
+    /// Whether any chat session is busy (the "run" the task follows).
+    private var continuedBusy = false
+    /// One-shot callbacks for when the task ends while the run is still busy.
+    /// AIChatViewModel uses this to take a fresh finite task after ending its
+    /// expiring one (see its expiry handler's `.endOnly` branch).
+    private var continuedEndCallbacks: [() -> Void] = []
+    var continuedTaskRunning: Bool { continuedTask != nil }
+    func onContinuedTaskEndedMidRun(_ body: @escaping () -> Void) {
+        continuedEndCallbacks.append(body)
+    }
+
     /// [T-bg-keepalive-debounce] Pending debounced stop of silent audio. When
     /// the app receives a transient `foreground` signal (e.g. a call ending →
     /// Minis briefly foregrounds → immediately backgrounds again), stopping the
@@ -276,10 +355,13 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
     private var idleGraceTimer: DispatchSourceTimer?
     /// When the current idle grace was armed, for log/diagnostic elapsed times.
     private var idleGraceStartedAt: Date?
-    /// How long keep-alive survives after going idle. Distinct from — and much
-    /// longer than — `silentAudioStopDebounce` (1.5s), which covers a transient
-    /// foreground blip while sessions are STILL active. The two never overlap.
-    private static let idleGracePeriod: TimeInterval = 60.0
+    /// How long keep-alive survives after going idle. [T-bka-audio-dead-expiry]
+    /// Keep this SHORT — the task is "keep alive only while a run is active".
+    /// 2 s absorbs the session-set blip between queued turns without leaving a
+    /// silent audio engine (and its battery cost) running for a minute after the
+    /// last reply. The 1.5 s stop debounce covers foreground blips while still
+    /// active; the two never overlap.
+    private static let idleGracePeriod: TimeInterval = 2.0
 
     // MARK: - [BKA] Diagnostic snapshot state (read by CrashReporter)
 
@@ -293,8 +375,46 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
     private(set) var lastAudioInterruption: String = "none"
     private(set) var lastAudioInterruptionAt: Date?
 
-    /// True if the keep-alive engine is genuinely running right now.
-    var silentAudioIsPlaying: Bool { audioEngine?.isRunning ?? false }
+    /// True only if the keep-alive audio is genuinely rendering right now:
+    /// engine running + the player node playing + a render heartbeat within
+    /// 2.5 s (or a fresh start within the same grace). `engine.isRunning` alone
+    /// lied in the field — the 2026-10-09 kill logged a running engine with no
+    /// buffer production for 30 s.
+    var silentAudioIsPlaying: Bool {
+        guard let engine = audioEngine, engine.isRunning,
+              let player = silentPlayerNode, player.isPlaying else { return false }
+        return silentAudioHeartbeatIsFresh
+    }
+
+    /// Render heartbeat freshness, with a short start grace so a just-started
+    /// engine isn't declared dead before its first buffer arrives.
+    private var silentAudioHeartbeatIsFresh: Bool {
+        let now = Date()
+        if let started = silentAudioStartedAt,
+           now.timeIntervalSince(started) <= Self.renderHeartbeatFreshness {
+            return true
+        }
+        silentAudioHeartbeatLock.lock()
+        let last = lastSilentAudioRenderAt
+        silentAudioHeartbeatLock.unlock()
+        guard let last else { return false }
+        return now.timeIntervalSince(last) <= Self.renderHeartbeatFreshness
+    }
+
+    /// Called from the main-mixer tap on the audio render thread. Do not touch
+    /// @Published / main-actor state here.
+    nonisolated private func noteSilentAudioRender() {
+        silentAudioHeartbeatLock.lock()
+        lastSilentAudioRenderAt = Date()
+        silentAudioHeartbeatLock.unlock()
+    }
+
+    private func resetSilentAudioHeartbeat() {
+        silentAudioHeartbeatLock.lock()
+        lastSilentAudioRenderAt = nil
+        silentAudioHeartbeatLock.unlock()
+        silentAudioStartedAt = nil
+    }
     /// True if the shared audio session currently holds an active route.
     var audioSessionIsActive: Bool { silentAudioActive }
     /// True if a debounced stop is queued.
@@ -480,6 +600,11 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
                     // our own session/timer, and retracts any orphaned session
                     // left pinned in the Dynamic Island (force-kill / crash).
                     self.cleanupLocationStateOnForeground()
+                    // [T-bka-audio-heartbeat] Unconditional foreground re-assert:
+                    // TTS / recording / Together may have changed the category
+                    // while we were away; reapply the current intent's profile
+                    // (and drop the keep-alive intent) before evaluating audio.
+                    AudioSessionCoordinator.shared.reassertForForeground()
                     self.evaluateSilentAudio(caller: "willEnterForeground")
                 }
             }
@@ -499,6 +624,9 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
             .sink { [weak self] _ in
                 self?.logLifecycleSnapshot("Active")
                 self?.retractOrphanedLocationSession(caller: "didBecomeActive")
+                // [T-bka-continued-processing] A run started in the background
+                // could not be submitted there; ask again now that we're active.
+                self?.evaluateContinuedProcessing(caller: "didBecomeActive")
             }
             .store(in: &cancellables)
 
@@ -592,6 +720,7 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
                 case .began:
                     self.lastAudioInterruption = "began"
                     self.lastAudioInterruptionAt = Date()
+                    self.lastAudioDisruptionAt = Date()
                     let wasSuspended = (note.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt)
                         == AVAudioSession.InterruptionReason.appWasSuspended.rawValue
                     logger.info("[BKA][Interrupt] began — appWasSuspended=\(wasSuspended) wasPlaying=\(self.silentAudioIsPlaying)")
@@ -637,6 +766,40 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
                 self?.handleAudioSessionPossiblyReclaimed(source: "silenceSecondaryAudioHint", note: note)
             }
             .store(in: &cancellables)
+
+        // [T-bka-audio-heartbeat] The engine posts this when iOS changed its
+        // I/O under us — by the time it posts, the engine has already stopped.
+        // Wait for the route to settle, then verify the real heartbeat and
+        // rebuild if dead. This is the signal the 2026-10-09 sequence needed:
+        // the engine stopped after the call but `.ended` never arrived.
+        NotificationCenter.default.publisher(for: .AVAudioEngineConfigurationChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] note in
+                guard let self, let engine = note.object as? AVAudioEngine,
+                      engine === self.audioEngine else { return }
+                logger.info("[BKA][EngineConfigChange] keep-alive engine reconfigured — running=\(engine.isRunning) playing=\(self.silentPlayerNode?.isPlaying ?? false)")
+                self.lastAudioDisruptionAt = Date()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    self?.reviveSilentAudioIfDead(source: "engineConfigChange")
+                }
+            }
+            .store(in: &cancellables)
+
+        // [T-bka-audio-heartbeat] After a mediaservicesd crash/restart every
+        // audio object is invalid. Tear the old engine down and rebuild it;
+        // an old tap on the dead engine must never satisfy the heartbeat.
+        NotificationCenter.default.publisher(for: AVAudioSession.mediaServicesWereResetNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                logger.warning("[BKA][MediaReset] media services reset — rebuilding keep-alive audio")
+                self.lastAudioDisruptionAt = Date()
+                self.teardownSilentAudioEngine(reason: "mediaServicesWereReset")
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    self?.reviveSilentAudioIfDead(source: "mediaServicesWereReset")
+                }
+            }
+            .store(in: &cancellables)
     }
 
     /// [T-bg-keepalive-debounce] Common handler for route-change /
@@ -660,27 +823,108 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         let wantsKeepAlive = isActive && backgroundSpeakEnabled
             && appIsInBackground && silentAudioSuspendCount == 0 && sessionCount > 0
         guard wantsKeepAlive else { return }
+        lastAudioDisruptionAt = Date()
+        reviveSilentAudioIfDead(source: source)
+    }
 
-        // If we think audio is active but the engine isn't actually running, iOS
-        // pulled the session out from under us — tear down and restart.
-        let engineRunning = audioEngine?.isRunning ?? false
-        if silentAudioActive && !engineRunning {
-            logger.warning("[BKA][\(source)] silentAudioActive but engine NOT running — session reclaimed, restarting")
-            recordBKAEvent("Session reclaimed (\(source))")
-            silentPlayerNode?.stop()
-            audioEngine?.stop()
-            silentPlayerNode = nil
-            audioEngine = nil
-            silentAudioActive = false
+    /// [T-bka-audio-heartbeat] Make sure the keep-alive audio that should be
+    /// playing really is, and rebuild it when it is not.
+    ///
+    /// Called from the 1 s background watchdog, route changes / secondary-audio
+    /// hints, AVAudioEngineConfigurationChange and mediaServicesWereReset.
+    /// `SilentAudioWatchdog` decides from the REAL state (engine + player +
+    /// render heartbeat), not from our "we think it's on" flag.
+    ///
+    /// All engine control funnels through the main queue: notification sinks,
+    /// timers and evaluate all arrive there, and off-main callers hop over
+    /// before touching the engine. That serialization is what keeps a stale
+    /// activation retry from stopping a freshly rebuilt engine.
+    @discardableResult
+    func reviveSilentAudioIfDead(source: String) -> Bool {
+        if !Thread.isMainThread {
+            DispatchQueue.main.async { [weak self] in
+                self?.reviveSilentAudioIfDead(source: source)
+            }
+            return false
+        }
+        let sessionCount = SessionActivityTracker.shared.activeSessions.count
+        let wantsKeepAlive = isActive && backgroundSpeakEnabled
+            && appIsInBackground && silentAudioSuspendCount == 0 && sessionCount > 0
+        // Let a just-arrived route/config change settle before judging the
+        // engine; a watchdog tick 1 s later will act if it is still dead.
+        if let disruptedAt = lastAudioDisruptionAt,
+           Date().timeIntervalSince(disruptedAt) < 0.8 {
+            return false
+        }
+        switch SilentAudioWatchdog.decide(
+            wantsKeepAlive: wantsKeepAlive,
+            markedActive: silentAudioActive,
+            engineRunning: audioEngine?.isRunning ?? false,
+            playerPlaying: silentPlayerNode?.isPlaying ?? false,
+            heartbeatFresh: silentAudioHeartbeatIsFresh
+        ) {
+        case .none:
+            return false
+        case .restart:
+            // Don't rebuild more than once every 3 s while a call keeps
+            // killing the I/O unit; the next tick will try again.
+            if let lastTry = lastSilentAudioRestartAt,
+               Date().timeIntervalSince(lastTry) < 3 {
+                return false
+            }
+            lastSilentAudioRestartAt = Date()
+            logger.warning("[BKA][\(source)] keep-alive audio is DEAD (engine=\(self.audioEngine?.isRunning ?? false) player=\(self.silentPlayerNode?.isPlaying ?? false) heartbeat=\(self.silentAudioHeartbeatIsFresh)) — rebuilding")
+            recordBKAEvent("Audio dead (\(source))")
+            teardownSilentAudioEngine(reason: "\(source) reclaim")
             cancelPendingSilentAudioStop(reason: "\(source) reclaim")
+            cancelPendingActivationRetry()
             startSilentAudio(reason: "\(source)Reclaim")
-        } else if !silentAudioActive {
-            // Should be playing but isn't — re-evaluate (also covers a stale
-            // pending stop from a prior foreground blip).
-            logger.info("[BKA][\(source)] keep-alive wanted but not playing — re-evaluating")
+            return true
+        case .evaluate:
+            logger.info("[BKA][\(source)] keep-alive wanted but never started — evaluating")
             cancelPendingSilentAudioStop(reason: "\(source) not playing")
             evaluateSilentAudio(caller: source)
+            return true
         }
+    }
+
+    /// [T-bka-audio-heartbeat] Single teardown point for a keep-alive engine
+    /// that is dead or being replaced. Removes the render tap, stops the
+    /// watchdog, and clears the heartbeat so a stale engine's tap can't make
+    /// the next incarnation look healthy.
+    private func teardownSilentAudioEngine(reason: String) {
+        stopSilentAudioWatchdog()
+        if silentAudioTapInstalled {
+            silentPlayerNode?.removeTap(onBus: 0)
+            silentAudioTapInstalled = false
+        }
+        silentPlayerNode?.stop()
+        audioEngine?.stop()
+        silentPlayerNode = nil
+        audioEngine = nil
+        silentAudioActive = false
+        resetSilentAudioHeartbeat()
+        logger.info("[BKA][Teardown] \(reason)")
+    }
+
+    /// [T-bka-audio-heartbeat] 1 s watchdog while the silent track is supposed
+    /// to be running. Only ticks in the background; the 5 s Live Activity timer
+    /// is unrelated and too coarse for the 2026-10-09 kill (28 s to expiry).
+    private func startSilentAudioWatchdog() {
+        stopSilentAudioWatchdog()
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        timer.schedule(deadline: .now() + 1.0, repeating: 1.0)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.appIsInBackground else { return }
+            self.reviveSilentAudioIfDead(source: "watchdog")
+        }
+        timer.resume()
+        silentAudioWatchdogTimer = timer
+    }
+
+    private func stopSilentAudioWatchdog() {
+        silentAudioWatchdogTimer?.cancel()
+        silentAudioWatchdogTimer = nil
     }
 
     /// Force-reset silent audio state after an AVAudioSession interruption
@@ -694,12 +938,9 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         // believe `silentAudioActive == true`, which would block
         // `evaluateSilentAudio` from restarting it. Tear down the stale engine
         // unconditionally so evaluate can cleanly re-start.
+        lastAudioDisruptionAt = Date()
         if silentAudioActive {
-            silentPlayerNode?.stop()
-            audioEngine?.stop()
-            silentPlayerNode = nil
-            audioEngine = nil
-            silentAudioActive = false
+            teardownSilentAudioEngine(reason: "interruptionEnded")
         }
         // [T-bg-keepalive-debounce] An interruption ending mid-task (e.g. a
         // WeChat/phone call finishing while a background agent task is still
@@ -813,6 +1054,14 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         let keepAliveSessions = sessions.union(scheduled)
         let shouldBeActive = (!keepAliveSessions.isEmpty || relayNeeded) && enabled
         let sessionList = sessions.prefix(5).joined(separator: ",")
+        // [T-bka-continued-processing] The continued task follows a RUN, not
+        // `isActive` (it is also the keep-alive when Enhanced Background is off).
+        let busy = !sessions.isEmpty
+        if busy != continuedBusy {
+            continuedBusy = busy
+            if !busy { continuedAwaitingForeground = false }
+            if busy { continuedUnavailableThisRun = false }
+        }
         // [T-ios-log-noise-reduction] INFO→DEBUG: reevaluate runs on every
         // session-set / toggle change and was ~482 lines/day even when nothing
         // transitioned. The actual state CHANGES (Activating / Deactivating
@@ -848,6 +1097,7 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
             // when the user taps it and Minis foregrounds.
             Task { await AgentLiveActivityManager.shared.finishActivity() }
         }
+        evaluateContinuedProcessing(caller: "reevaluate")
     }
 
     // MARK: - App Icon Badge
@@ -1388,7 +1638,13 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
     }
 
     private func startSilentAudio(reason: String = "evaluate") {
-        guard !silentAudioActive else { return }
+        // Idempotent ensure: really playing means there is nothing to do.
+        if silentAudioIsPlaying { return }
+        // Marked active but dead (stale engine) — tear the corpse down first, or
+        // the guard below would block the rebuild forever.
+        if silentAudioActive {
+            teardownSilentAudioEngine(reason: "startSilentAudio stale")
+        }
         // Starting up means we definitely don't want any queued stop to fire.
         cancelPendingSilentAudioStop(reason: "startSilentAudio")
         cancelIdleGrace(reason: "startSilentAudio")
@@ -1445,6 +1701,17 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         engine.connect(player, to: engine.mainMixerNode, format: format)
         engine.mainMixerNode.outputVolume = 0.001
 
+        // [T-bka-audio-heartbeat] The tap is the proof of life: it fires on the
+        // render thread only while the engine is actually producing buffers.
+        // The watchdog reads this timestamp; an engine that reports isRunning
+        // without rendering will go stale and be rebuilt.
+        player.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] _, _ in
+            self?.noteSilentAudioRender()
+        }
+        silentAudioTapInstalled = true
+        resetSilentAudioHeartbeat()
+        silentAudioStartedAt = Date()
+
         do {
             try engine.start()
             player.scheduleBuffer(buffer, at: nil, options: .loops)
@@ -1453,10 +1720,16 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
             silentPlayerNode = player
             silentAudioActive = true
             silentAudioActivationRetries = 0
+            startSilentAudioWatchdog()
             startAudioUpdateTimer()
-            logger.info("[BKA][Start] engine running — silent audio keep-alive ACTIVE")
+            logger.info("[BKA][Start] engine running — silent audio keep-alive ACTIVE (watchdog 1s, heartbeat \(Int(Self.renderHeartbeatFreshness))s)")
         } catch {
             logger.error("[BKA][Start] engine.start() FAILED: \(error.localizedDescription)")
+            if silentAudioTapInstalled {
+                player.removeTap(onBus: 0)
+                silentAudioTapInstalled = false
+            }
+            resetSilentAudioHeartbeat()
             // [R3-094] Pair off the begin(.backgroundKeepAlive) above, the
             // same way the buffer-creation failure path in this function
             // already does: the retry below re-begins on its next attempt,
@@ -1576,7 +1849,9 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         // makes this a no-op rather than re-entrancy.
         cancelIdleGrace(reason: "stopSilentAudio called")
         silentAudioActivationRetries = 0
+        stopSilentAudioWatchdog()
         guard silentAudioActive else {
+            resetSilentAudioHeartbeat()
             // [R3-094] The engine isn't running, but a begin(.backgroundKeepAlive)
             // may still be outstanding from a start attempt whose engine never
             // came up (start failure / retry sequence). Pair it off here —
@@ -1594,11 +1869,7 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         logger.info("[BKA][Stop] reason=\(reason) sessions=\(sessions)")
         recordBKAEvent("Stop(reason=\(reason))")
         stopAudioUpdateTimer()
-        silentPlayerNode?.stop()
-        audioEngine?.stop()
-        silentPlayerNode = nil
-        audioEngine = nil
-        silentAudioActive = false
+        teardownSilentAudioEngine(reason: "stop(\(reason))")
         // End the keep-alive intent — the coordinator re-applies the next-highest
         // intent's profile (reply TTS / capture) or deactivates the session,
         // letting other apps resume. (No direct setActive here anymore.)
@@ -1741,6 +2012,197 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
             logger.info("[BackgroundKeepAlive] audioUpdateTimer stopped — fgTimer resumed")
         }
     }
+
+    // MARK: - Continued processing (iOS 26+) [T-bka-continued-processing]
+
+    private func continuedCardText() -> (title: String, subtitle: String) {
+        let n = max(1, SessionActivityTracker.shared.activeSessions.count)
+        let title = AppLocalized("Minis is Processing…")
+        let subtitle = n == 1
+            ? AppLocalized("1 session running, please don't stop")
+            : String(format: AppLocalized("%lld sessions running, please don't stop"), n)
+        return (title, subtitle)
+    }
+
+    /// Submit / keep / finish the iOS 26 continued-processing task. It is a
+    /// SUPPLEMENT: silent audio and location remain untouched; this only adds
+    /// another assertion while the user opted in and a run is active.
+    func evaluateContinuedProcessing(caller: String) {
+        guard #available(iOS 26.0, *) else { return }
+        if ProcessInfo.processInfo.isiOSAppOnMac || ProcessInfo.processInfo.isMacCatalystApp { return }
+        // Master switch OFF means "really no keep-alive": the continued task is
+        // a SUPPLEMENT to the existing legs, never a way to bypass the switch.
+        guard enhancedBackgroundEnabled, continuedProcessingPreferred, continuedBusy else {
+            finishContinuedTask(success: true, reason: "\(caller) not wanted")
+            return
+        }
+        guard continuedTask == nil, continuedPendingId == nil,
+              !continuedUnavailableThisRun else { return }
+        guard UIApplication.shared.applicationState == .active else {
+            if !continuedAwaitingForeground {
+                logger.info("[BKA][Continued] not submitted (caller=\(caller)) — app not active; retry on foreground")
+            }
+            continuedAwaitingForeground = true
+            return
+        }
+        continuedAwaitingForeground = false
+        submitContinuedTask(caller: caller)
+    }
+
+    @available(iOS 26.0, *)
+    private func submitContinuedTask(caller: String) {
+        // A fresh identifier per request: registering the same id twice kills
+        // the app. The Info.plist permits `com.openminis.clone.continued.*`.
+        let id = "com.openminis.clone.continued." + UUID().uuidString.prefix(8)
+        let registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: id, using: nil) { [weak self] task in
+            guard let task = task as? BGContinuedProcessingTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            task.expirationHandler = {
+                NSLog("[BKA][Continued] expiration handler id=%@", id)
+                Task { @MainActor [weak self] in self?.continuedTaskExpired(id: id) }
+            }
+            let hold = DispatchSemaphore(value: 0)
+            Task { @MainActor [weak self] in
+                self?.continuedTaskStarted(task, id: id, hold: hold)
+            }
+            // Keep the launch handler alive for the duration of the task.
+            hold.wait()
+        }
+        guard registered else {
+            logger.warning("[BKA][Continued] register FAILED id=\(id) — check BGTaskSchedulerPermittedIdentifiers")
+            continuedUnavailableThisRun = true
+            return
+        }
+        let card = continuedCardText()
+        let request = BGContinuedProcessingTaskRequest(identifier: id, title: card.title, subtitle: card.subtitle)
+        request.strategy = .fail
+        do {
+            try BGTaskScheduler.shared.submit(request)
+            continuedPendingId = id
+            logger.info("[BKA][Continued] submitted id=\(id) caller=\(caller)")
+        } catch {
+            let ns = error as NSError
+            logger.warning("[BKA][Continued] submit FAILED id=\(id): \(ns.domain) \(ns.code) \(ns.localizedDescription) — legacy legs cover this run")
+            continuedUnavailableThisRun = true
+        }
+    }
+
+    @available(iOS 26.0, *)
+    private func continuedTaskStarted(_ task: BGContinuedProcessingTask, id: String, hold: DispatchSemaphore) {
+        guard continuedPendingId == id, continuedBusy else {
+            logger.info("[BKA][Continued] \(id) started after run ended — completing at once")
+            task.setTaskCompleted(success: true)
+            hold.signal()
+            return
+        }
+        continuedPendingId = nil
+        continuedTask = task
+        continuedHandlerHold = hold
+        task.progress.totalUnitCount = 100
+        task.progress.completedUnitCount = 0
+        logger.info("[BKA][Continued] STARTED id=\(id) appState=\(UIApplication.shared.applicationState.rawValue)")
+        continuedProgressTimer?.invalidate()
+        continuedProgressTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.tickContinuedProgress() }
+        }
+        RunLoop.current.add(continuedProgressTimer!, forMode: .common)
+    }
+
+    @available(iOS 26.0, *)
+    private func tickContinuedProgress() {
+        guard let task = continuedTask as? BGContinuedProcessingTask else { return }
+        let p = task.progress
+        // Unknown length: keep moving without ever reaching the end.
+        if p.totalUnitCount - p.completedUnitCount < 10 { p.totalUnitCount += 100 }
+        p.completedUnitCount += 1
+        let card = continuedCardText()
+        task.updateTitle(card.title, subtitle: card.subtitle)
+        if p.completedUnitCount % 5 == 0 {
+            logger.info("[BKA][Continued] tick \(p.completedUnitCount)/\(p.totalUnitCount) appState=\(UIApplication.shared.applicationState.rawValue) bgRemaining=\(Int(min(UIApplication.shared.backgroundTimeRemaining, 99999)))")
+        }
+    }
+
+    private func continuedTaskExpired(id: String) {
+        logger.warning("[BKA][Continued] EXPIRED id=\(id) (system expiry or Stop on the card)")
+        continuedUnavailableThisRun = true
+        finishContinuedTask(success: false, reason: "expired")
+    }
+
+    /// Finish the continued task (run ended / option turned off / expired) and
+    /// run the one-shot callbacks that let AIChatViewModel take a fresh finite
+    /// background task if the run is still going.
+    func finishContinuedTask(success: Bool, reason: String) {
+        continuedProgressTimer?.invalidate()
+        continuedProgressTimer = nil
+        continuedPendingId = nil
+        let callbacks = continuedEndCallbacks
+        continuedEndCallbacks = []
+        guard #available(iOS 26.0, *), let task = continuedTask as? BGContinuedProcessingTask else { return }
+        continuedTask = nil
+        task.progress.completedUnitCount = task.progress.totalUnitCount
+        task.setTaskCompleted(success: success)
+        continuedHandlerHold?.signal()
+        continuedHandlerHold = nil
+        logger.info("[BKA][Continued] COMPLETED success=\(success) reason=\(reason) busy=\(continuedBusy) callbacks=\(callbacks.count)")
+        if continuedBusy { callbacks.forEach { $0() } }
+    }
+
+}
+
+// MARK: - Silent-audio watchdog / finite-task expiry policy
+
+/// [T-bka-audio-heartbeat] What to do about the keep-alive audio right now.
+///
+/// Decision inputs are the REAL state, not just our "we started it" flag:
+/// - engine.isRunning alone is not enough (it can run without producing buffers);
+/// - playerNode.isPlaying proves the node was told to play;
+/// - heartbeatFresh proves the render thread actually delivered a buffer in the
+///   last 2.5 s.
+enum SilentAudioWatchdog {
+    enum Action: Equatable {
+        /// Nothing to do: not wanted, or really rendering.
+        case none
+        /// Marked active but the engine/player/heartbeat says dead: rebuild it.
+        case restart
+        /// Wanted but never started: run the normal evaluation.
+        case evaluate
+    }
+
+    static func decide(wantsKeepAlive: Bool, markedActive: Bool,
+                       engineRunning: Bool, playerPlaying: Bool,
+                       heartbeatFresh: Bool) -> Action {
+        guard wantsKeepAlive else { return .none }
+        if markedActive {
+            let reallyPlaying = engineRunning && playerPlaying && heartbeatFresh
+            return reallyPlaying ? .none : .restart
+        }
+        return .evaluate
+    }
+}
+
+/// [T-bka-audio-dead-expiry] What the finite UIKit background task's expiry
+/// handler does. Re-arming while the setting is on but the audio is dead is the
+/// exact 2026-10-09 kill: the app gets a task with only the seconds that were
+/// left, and RunningBoard terminates it for an assertion it cannot end.
+enum BGTaskExpiryPolicy {
+    enum Action: Equatable {
+        /// A continued-processing task holds the app: end this task, keep running.
+        case endOnly
+        /// Keep-alive audio is REALLY playing: take a fresh task, keep running.
+        case rearm
+        /// Nothing holds the app: suspend the loop, end the task, resume in the
+        /// foreground. The only safe answer when the time is nearly gone.
+        case suspend
+    }
+
+    static func decide(continuedTaskRunning: Bool, keepAliveConfigured: Bool,
+                       silentAudioPlaying: Bool) -> Action {
+        if continuedTaskRunning { return .endOnly }
+        if keepAliveConfigured && silentAudioPlaying { return .rearm }
+        return .suspend
+    }
 }
 
 // MARK: - Background Interruption Tracker
@@ -1815,7 +2277,7 @@ final class BackgroundInterruptionTracker: ObservableObject {
     /// surfaces the banner once the running count reaches `remindInterval`.
     func checkOnForeground() {
         guard wasInterrupted,
-              !BackgroundKeepAliveManager.shared.enhancedBackgroundEffective else {
+              !BackgroundKeepAliveManager.shared.enhancedBackgroundConfigured else {
             wasInterrupted = false
             return
         }

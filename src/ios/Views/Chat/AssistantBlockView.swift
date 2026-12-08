@@ -1109,7 +1109,7 @@ struct ToolCapsuleView: View {
     /// suspended AND enhanced background isn't already effective (nothing to
     /// suggest if it's on). Mirrors the BackgroundInterruptionTracker gate.
     private var showBgSuspendedHint: Bool {
-        block.wasBackgroundSuspended && !keepAlive.enhancedBackgroundEffective
+        block.wasBackgroundSuspended && !keepAlive.enhancedBackgroundConfigured
     }
     /// [T-ios-retry-hide-when-processing] Used to suppress the "Re-run From
     /// Here" long-press menu item while the agent loop is busy — tapping it

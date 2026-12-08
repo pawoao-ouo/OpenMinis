@@ -107,6 +107,9 @@ struct AgentMessage: @unchecked Sendable {
     /// Placeholder tool_results must NOT be injected for interrupted messages, because
     /// sending a tool_result for a tool_use with empty input causes API 400 errors.
     var isInterrupted: Bool = false
+    /// [T-bka-interrupted-draft] Interruption was caused by backgrounding
+    /// (flushed draft), not a real network outage. Auto-resume candidate.
+    var interruptedByBackground: Bool = false
     /// Opaque reasoning content from thinking models (e.g. Kimi, DeepSeek, QwQ).
     /// Must be echoed back on assistant messages for multi-turn conversations.
     var reasoningContent: String?

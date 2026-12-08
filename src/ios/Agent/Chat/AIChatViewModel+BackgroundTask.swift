@@ -29,11 +29,38 @@ extension AIChatViewModel {
             // `delay:` tool waits (and any in-flight command) even though the
             // app was in no danger of termination. Instead, just re-arm a fresh
             // finite task to reset the clock and let the agent loop continue.
-            if BackgroundKeepAliveManager.shared.enhancedBackgroundEffective {
-                logger.info("[Background] Finite task expiring but silent-audio keep-alive is active — re-arming, NOT cancelling")
-                // End only the expiring task id (no completion notification),
-                // then immediately request a new one. Order matters: capture the
-                // old id, invalidate, re-begin.
+            // [T-bka-audio-dead-expiry] The setting is intent, not evidence.
+            // Re-arm only while the silent audio is REALLY rendering; an app
+            // that re-arms with seconds left on a dead track is killed by
+            // RunningBoard (2026-10-09). A continued task holding the app gets
+            // its finite task ended without stopping the loop.
+            let keepAlive = BackgroundKeepAliveManager.shared
+            self.didHandleBackgroundExpiryDecision = true
+            let expiryAction = BGTaskExpiryPolicy.decide(
+                continuedTaskRunning: keepAlive.continuedTaskRunning,
+                keepAliveConfigured: keepAlive.enhancedBackgroundConfigured,
+                silentAudioPlaying: keepAlive.silentAudioIsPlaying)
+            if expiryAction == .endOnly {
+                logger.info("[Background] Finite task expiring while a continued-processing task holds the app — ending it, loop keeps running")
+                let expiringId = self.backgroundTaskID
+                self.backgroundTaskID = .invalid
+                if expiringId != .invalid {
+                    UIApplication.shared.endBackgroundTask(expiringId)
+                    AIChatViewModel.noteBackgroundTaskEnded()
+                }
+                // If the continued task ends first, take a fresh finite task so
+                // this expiry path runs again instead of the app being frozen.
+                let sid = self.sessionId
+                keepAlive.onContinuedTaskEndedMidRun { [weak self] in
+                    guard let self, let sid,
+                          SessionActivityTracker.shared.activeSessions.contains(sid) else { return }
+                    logger.info("[Background] Continued task ended mid-run — taking a fresh finite task")
+                    self.beginBackgroundProcessing()
+                }
+                return
+            }
+            if expiryAction == .rearm {
+                logger.info("[Background] Finite task expiring but silent audio is REALLY playing — re-arming, NOT cancelling")
                 let expiringId = self.backgroundTaskID
                 self.backgroundTaskID = .invalid
                 if expiringId != .invalid {
@@ -43,13 +70,15 @@ extension AIChatViewModel {
                 self.beginBackgroundProcessing()
                 return
             }
-            // No keep-alive backing us — the system really will terminate the
-            // app. Suspend instead of cancelling: kill the running shell command
-            // so the OS doesn't terminate us, but keep the Task alive so we can
-            // resume when foregrounded.
-            logger.warning("[Background] Task expiring (no keep-alive) — suspending agent loop")
+            let audioLost = keepAlive.enhancedBackgroundConfigured
+            if audioLost {
+                logger.warning("[Background] Task expiring and keep-alive audio is NOT playing (interrupted and not restored) — suspending agent loop instead of re-arming")
+                keepAlive.reviveSilentAudioIfDead(source: "bgTaskExpiry")
+            } else {
+                logger.warning("[Background] Task expiring (no keep-alive) — suspending agent loop")
+            }
             self.backgroundSuspended = true
-            if !BackgroundKeepAliveManager.shared.enhancedBackgroundEffective {
+            if !keepAlive.enhancedBackgroundConfigured || audioLost {
                 BackgroundInterruptionTracker.shared.recordInterruption()
                 // [T-session-paused-badge-active-false-positive] The PAUSED badge
                 // is now driven solely by `canResume` (see AIChatViewModel's
@@ -75,6 +104,11 @@ extension AIChatViewModel {
                     }
                 }
             }
+            // [T-bka-interrupted-draft] Flush the partial reply before the
+            // loop parks; this is what makes the second-line resume possible.
+            Task { @MainActor [weak self] in
+                await self?.flushStreamingDraft(reason: "bgTaskExpiry", force: true)
+            }
             self.stopCurrentCommand()
             // Must end the background task to avoid termination.
             self.endBackgroundProcessing()
@@ -85,6 +119,7 @@ extension AIChatViewModel {
         // counter exists to remove.
         if backgroundTaskID != .invalid {
             AIChatViewModel.noteBackgroundTaskBegan()
+            didHandleBackgroundExpiryDecision = false
         } else {
             logger.warning("[BKA][BGTask] beginBackgroundTask REFUSED (.invalid) — no OS grant held")
         }
@@ -93,6 +128,10 @@ extension AIChatViewModel {
     }
 
     func endBackgroundProcessing() {
+        // [T-bka-bg-resume] Classify a network failure BEFORE the completion
+        // notification / unread badge read `error`: a background suspension is
+        // not shown to the user, it is resumed automatically on foreground.
+        suppressBackgroundKillIfNeeded()
         // [T-ios-session-unread-badge / T-ios-unread-dot-reappears] Mark unread
         // when this session finished off-screen and produced NEW content. The
         // red dot means "this session finished and you haven't opened it yet".
@@ -309,6 +348,13 @@ extension AIChatViewModel {
                 return
             }
             let remainingStr = String(format: "%.1fs", remaining)
+            // [T-bka-audio-dead-expiry] Act at <10 s instead of waiting for the
+            // expiry handler: revive the audio and re-arm while there is still
+            // time, or suspend cleanly when nothing really holds the app.
+            if remaining < 10, !self.didHandleBackgroundExpiryDecision {
+                self.didHandleBackgroundExpiryDecision = true
+                self.handleBackgroundTimeLow(remaining: remaining)
+            }
             let status = self.backgroundToolStatusSummary()
             // Escalate to WARN once we're inside the last 15s — past this
             // point iOS is liable to suspend the process at any moment, so
@@ -328,6 +374,78 @@ extension AIChatViewModel {
     func stopBackgroundStatusTimer() {
         backgroundStatusTimer?.invalidate()
         backgroundStatusTimer = nil
+    }
+
+    /// [T-bka-audio-dead-expiry] Called once per finite task when
+    /// `backgroundTimeRemaining` drops under 10 s. This is deliberately BEFORE
+    /// the expiry handler: it gives the silent audio a chance to revive and the
+    /// task a chance to re-arm while the grant still has time, and it lets a
+    /// dead-audio run suspend cleanly instead of being killed while holding an
+    /// assertion it cannot end.
+    func handleBackgroundTimeLow(remaining: TimeInterval) {
+        guard UIApplication.shared.applicationState != .active else { return }
+        let keepAlive = BackgroundKeepAliveManager.shared
+        let action = BGTaskExpiryPolicy.decide(
+            continuedTaskRunning: keepAlive.continuedTaskRunning,
+            keepAliveConfigured: keepAlive.enhancedBackgroundConfigured,
+            silentAudioPlaying: keepAlive.silentAudioIsPlaying)
+        logger.warning("[BKA][BGTask] Low background time remaining=\(String(format: "%.1f", remaining))s sessions=\(SessionActivityTracker.shared.activeSessions.count) audio=\(keepAlive.silentAudioIsPlaying) action=\(action)")
+
+        switch action {
+        case .rearm:
+            let expiringId = backgroundTaskID
+            backgroundTaskID = .invalid
+            if expiringId != .invalid {
+                UIApplication.shared.endBackgroundTask(expiringId)
+                AIChatViewModel.noteBackgroundTaskEnded()
+            }
+            // beginBackgroundProcessing resets didHandleBackgroundExpiryDecision
+            // and starts a fresh status timer.
+            beginBackgroundProcessing()
+        case .endOnly:
+            let expiringId = backgroundTaskID
+            backgroundTaskID = .invalid
+            if expiringId != .invalid {
+                UIApplication.shared.endBackgroundTask(expiringId)
+                AIChatViewModel.noteBackgroundTaskEnded()
+            }
+            let sid = sessionId
+            keepAlive.onContinuedTaskEndedMidRun { [weak self] in
+                guard let self, let sid,
+                      SessionActivityTracker.shared.activeSessions.contains(sid) else { return }
+                logger.info("[Background] Continued task ended mid-run — taking a fresh finite task")
+                self.beginBackgroundProcessing()
+            }
+        case .suspend:
+            let audioLost = keepAlive.enhancedBackgroundConfigured
+            if audioLost {
+                logger.warning("[BKA][BGTask] Low time and keep-alive audio is NOT playing — suspending instead of re-arming")
+                keepAlive.reviveSilentAudioIfDead(source: "bgTaskLowTime")
+            }
+            backgroundSuspended = true
+            if !keepAlive.enhancedBackgroundConfigured || audioLost {
+                BackgroundInterruptionTracker.shared.recordInterruption()
+                // Same stamp as the expiry handler: only in-flight tool blocks
+                // that the OS is about to suspend get the yellow hint.
+                for msg in messages where msg.role == .assistant {
+                    for block in msg.blocks {
+                        switch block.toolStatus {
+                        case .streaming, .running:
+                            block.wasBackgroundSuspended = true
+                        default:
+                            break
+                        }
+                    }
+                }
+            }
+            // [T-bka-interrupted-draft] Same last-moment flush as the expiry
+            // handler, but 10 s earlier while we still have CPU to write.
+            Task { @MainActor [weak self] in
+                await self?.flushStreamingDraft(reason: "bgTaskLowTime", force: true)
+            }
+            stopCurrentCommand()
+            endBackgroundProcessing()
+        }
     }
 
     /// Builds a one-line summary of current tool execution state for background logging.
@@ -435,6 +553,247 @@ extension AIChatViewModel {
             SessionActivityTracker.shared.updateToolInfo(sessionId: sid, toolName: toolName, toolStatus: desc)
         }
         return summary
+    }
+
+    /// [T-bka-interrupted-draft] A new turn must never finalize the previous
+    /// turn's draft row. Clears the in-memory link only; the old row stays in
+    /// the DB flagged interrupted (Resume-able) until the user retries/deletes.
+    func resetStreamingDraftState() {
+        streamingDraftRowId = nil
+        streamingDraftLastFlushAt = nil
+        pendingBackgroundAutoResume = false
+        lastCaughtError = nil
+    }
+
+    // MARK: - [T-bka-bg-resume] 第二道防线：挂起致死自动续写
+
+    /// True only when the failure looks like iOS suspended the process (not a
+    /// real network outage): the background segment lasted beyond the normal
+    /// ~30 s grace, the stream had produced content before/within it, no content
+    /// arrived after returning, and the underlying error is the connection
+    /// lost / not-connected / timeout family (-1005 / -1009 / -1001).
+    func isBackgroundSuspensionError(_ error: Error) -> Bool {
+        guard let bgAt = lastBackgroundEntryAt else { return false }
+        let segmentEnd: Date = {
+            if let fg = lastForegroundEntryAt, fg > bgAt { return fg }
+            return Date()  // still backgrounded: the segment is ongoing
+        }()
+        guard segmentEnd.timeIntervalSince(bgAt) >= 20 else { return false }
+        guard let lastDelta = lastStreamActivityAt else { return false }
+        if let fgAt = lastForegroundEntryAt, lastDelta > fgAt { return false }
+        var code: Int?
+        if let llm = error as? LLMError, case .networkError(let underlying) = llm {
+            let ns = underlying as NSError
+            if ns.domain == NSURLErrorDomain { code = ns.code }
+        } else {
+            let ns = error as NSError
+            if ns.domain == NSURLErrorDomain { code = ns.code }
+        }
+        guard let code else { return false }
+        return code == URLError.Code.networkConnectionLost.rawValue
+            || code == URLError.Code.notConnectedToInternet.rawValue
+            || code == URLError.Code.timedOut.rawValue
+    }
+
+    /// Called once at the turn epilogue. If the turn died from a background
+    /// suspension, hide the network error the user should never see, mark the
+    /// partial reply resumable, and queue the automatic continuation.
+    func suppressBackgroundKillIfNeeded() {
+        guard let error = lastCaughtError else { return }
+        lastCaughtError = nil
+        guard isBackgroundSuspensionError(error) else { return }
+        // [T-bka-bg-resume] Never auto-continue through a half-executed tool:
+        // a side-effecting shell/file/browser call must not be re-run by a
+        // resume. Leave it for the user's explicit Resume, which goes through
+        // the normal stop/cancel cleanup.
+        if let last = messages.last(where: { $0.role == .assistant }),
+           last.blocks.contains(where: { block in
+               guard let status = block.toolStatus else { return false }
+               if case .running = status { return true }
+               if case .streaming = status { return true }
+               return false
+           }) {
+            logger.warning("[BKA][Resume] background kill left a running tool — NOT auto-resuming")
+            return
+        }
+
+        pendingBackgroundAutoResume = true
+        canResume = true
+        if let last = messages.last(where: { $0.role == .assistant }) {
+            last.error = nil
+            last.wasInterrupted = true
+            last.interruptedByBackground = true
+            // [T-bka-bg-resume] Feed the visible partial text back into the
+            // model context as the assistant's in-progress answer. resume()
+            // then injects "Continue" and the model truly continues instead of
+            // starting over; final persistence only carries the NEW blocks, so
+            // the DB doesn't duplicate the partial text.
+            var partialParts: [AgentContentPart] = []
+            var reasoning: String?
+            // Only blocks from the current iteration; earlier ones are already
+            // in agentHistory and would otherwise be duplicated by the resume.
+            let resumeStart = min(max(committedBlockCount, 0), last.blocks.count)
+            for block in last.blocks[resumeStart...] {
+                switch block.kind {
+                case .text:
+                    if !block.content.isEmpty { partialParts.append(.text(block.content)) }
+                case .thinking:
+                    if reasoning == nil, !block.content.isEmpty { reasoning = block.content }
+                default:
+                    break
+                }
+            }
+            if !partialParts.isEmpty {
+                var partial = AgentMessage(role: .assistant, parts: partialParts)
+                partial.isInterrupted = true
+                partial.interruptedByBackground = true
+                partial.reasoningContent = reasoning
+                partial.dbMessageId = streamingDraftRowId
+                agentHistory.append(partial)
+            }
+            // The draft row is the interrupted prefix; the continuation must
+            // append a NEW row. Finalizing the old row here would overwrite the
+            // partial text with only the continuation.
+            streamingDraftRowId = nil
+        }
+        errorMessage = nil
+        logger.warning("[BKA][Resume] background-suspension network error classified — suppressing error, queuing auto-resume: \(error.localizedDescription)")
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            // Undo any error_info the failure epilogue may have written.
+            await self.persistErrorInfo(nil)
+        }
+        scheduleAutoResumeIfActive()
+    }
+
+    /// Queued auto-resume only fires when the app is actually active. If it
+    /// failed while still backgrounded, the didBecomeActive observer calls this.
+    func scheduleAutoResumeIfActive() {
+        guard pendingBackgroundAutoResume, !pendingAutoResumeScheduled else { return }
+        guard UIApplication.shared.applicationState == .active else { return }
+        pendingAutoResumeScheduled = true
+        Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard let self else { return }
+            self.pendingAutoResumeScheduled = false
+            self.attemptBackgroundAutoResume()
+        }
+    }
+
+    func attemptBackgroundAutoResume() {
+        guard pendingBackgroundAutoResume,
+              UIApplication.shared.applicationState == .active else { return }
+        // Still processing means the turn did not die — a queued resume would
+        // fight a live stream. Drop it instead of retrying forever.
+        guard !isProcessing else {
+            pendingBackgroundAutoResume = false
+            return
+        }
+        guard canResume else {
+            pendingBackgroundAutoResume = false
+            return
+        }
+        pendingBackgroundAutoResume = false
+        logger.info("[BKA][Resume] auto-resuming the background-interrupted turn")
+        resume()
+    }
+
+    // MARK: - [T-bka-interrupted-draft] 增量落盘
+
+    /// Called from the text-delta path (MainActor) while a reply streams.
+    /// At most one flush every ~2 s; the actual DB write hops to ChatStore.
+    func scheduleStreamingDraftFlush() {
+        guard isProcessing, sessionId != nil else { return }
+        guard !streamingDraftInFlight else { return }
+        let now = Date()
+        if let last = streamingDraftLastFlushAt, now.timeIntervalSince(last) < 2.0 { return }
+        streamingDraftLastFlushAt = now
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await self.flushStreamingDraft(reason: "periodic", force: false)
+        }
+    }
+
+    /// Persist the visible text of the in-flight assistant reply as an
+    /// interrupted draft row. First call INSERTs once, later calls UPDATE that
+    /// row in place; final persist reuses the same row (no duplicate bubble).
+    ///
+    /// `force` is used on background entry / expiry / stream failure, where the
+    /// throttle must not delay the write. Tool calls are NOT persisted here:
+    /// a partial tool_use with an incomplete JSON input would poison the next
+    /// request; leaving it out makes the draft a plain text continuation.
+    func flushStreamingDraft(reason: String, force: Bool) async {
+        // Deliberately NOT guarded on isProcessing: the expiry/background tasks
+        // may run one tick after the loop parked, and that last write is exactly
+        // the one that makes the interrupted row recoverable.
+        guard let sid = sessionId, !sid.isEmpty else { return }
+        guard !streamingDraftInFlight else { return }
+        let now = Date()
+        if !force, let last = streamingDraftLastFlushAt, now.timeIntervalSince(last) < 2.0 { return }
+        guard let msgIdx = messages.lastIndex(where: { $0.role == .assistant && $0.error == nil }),
+              msgIdx < messages.count else { return }
+        let msg = messages[msgIdx]
+        var parts: [ContentPart] = []
+        var reasoning: String?
+        // Only the CURRENT iteration's blocks: blocks before committedBlockCount
+        // belong to an earlier assistant row that was already persisted. Writing
+        // them again would duplicate those paragraphs on reload (merge chain).
+        let draftStart = min(max(committedBlockCount, 0), msg.blocks.count)
+        for block in msg.blocks[draftStart...] {
+            switch block.kind {
+            case .text:
+                if !block.content.isEmpty { parts.append(.text(block.content)) }
+            case .thinking:
+                if reasoning == nil, !block.content.isEmpty { reasoning = block.content }
+            default:
+                break
+            }
+        }
+        guard !parts.isEmpty else { return }
+
+        streamingDraftInFlight = true
+        streamingDraftLastFlushAt = now
+        defer { streamingDraftInFlight = false }
+        // 2 = background-caused: the second-line auto-resume treats this as a
+        // suspension candidate, not a real network loss.
+        let interrupted = UIApplication.shared.applicationState == .active ? 1 : 2
+
+        if let draftId = streamingDraftRowId {
+            await ChatStore.shared.updateMessageDraft(
+                messageId: draftId, parts: parts,
+                reasoningContent: reasoning, interrupted: interrupted)
+            logger.debug("[DraftFlush] updated id=\(draftId.prefix(8)) parts=\(parts.count) reason=\(reason) interrupted=\(interrupted)")
+            return
+        }
+
+        var partial = AgentMessage(role: .assistant, parts: parts)
+        partial.isInterrupted = true
+        partial.interruptedByBackground = (interrupted == 2)
+        partial.reasoningContent = reasoning
+        guard let raw = await buildRawMessage(partial) else {
+            logger.error("[DraftFlush] buildRawMessage failed reason=\(reason)")
+            return
+        }
+        let inserted = await ChatStore.shared.appendMessage(raw)
+        guard inserted > 0 else {
+            logger.error("[DraftFlush] append failed reason=\(reason)")
+            return
+        }
+        streamingDraftRowId = raw.id
+        // The draft is a real new row: keep the external-change baseline in
+        // sync so this write isn't mistaken for a DB change from another device.
+        lastKnownDbSortOrder += 1
+        lastKnownDbCount += 1
+        // Do NOT stamp agentHistory here: the streaming reply's AgentMessage is
+        // appended only at the end of the iteration, so "last assistant" is a
+        // previous turn. The next assistant persist is the one that owns this
+        // draft; persistAgentMessage finalizes this row then.
+        if msgIdx < messages.count {
+            messages[msgIdx].dbRowId = raw.id
+            messages[msgIdx].wasInterrupted = true
+            messages[msgIdx].interruptedByBackground = (interrupted == 2)
+        }
+        logger.info("[DraftFlush] INSERTED id=\(raw.id.prefix(8)) parts=\(parts.count) reason=\(reason) interrupted=\(interrupted)")
     }
 
     /// Called from the agent loop after a tool result is collected.

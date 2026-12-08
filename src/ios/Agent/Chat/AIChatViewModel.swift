@@ -150,7 +150,41 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main
         ) { [weak self] _ in
             guard let self else { return }
-            Task { @MainActor in self.markLongBackgroundBrowserTasks() }
+            Task { @MainActor in
+                self.lastForegroundEntryAt = Date()
+                self.markLongBackgroundBrowserTasks()
+            }
+        }
+
+        // [T-bka-audio-dead-expiry] Hold a finite background task for the WHOLE
+        // background period while this turn is processing; it gives the silent
+        // audio watchdog time to revive before iOS suspends us. Idempotent:
+        // beginBackgroundProcessing no-ops when a grant is already held.
+        backgroundLifecycleObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.lastBackgroundEntryAt = Date()
+                if self.isProcessing {
+                    self.beginBackgroundProcessing()
+                    // [T-bka-interrupted-draft] Last reliable moment before the
+                    // process may be suspended: write the partial reply down.
+                    await self.flushStreamingDraft(reason: "didEnterBackground", force: true)
+                }
+            }
+        }
+
+        // [T-bka-bg-resume] A failure classified while still backgrounded is
+        // resumed here, once the app is genuinely active again.
+        autoResumeObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                guard let self else { return }
+                self.lastForegroundEntryAt = Date()
+                self.scheduleAutoResumeIfActive()
+            }
         }
 
         // [T-ios-bg-blocks-lost] On foreground return, replay the deferred
@@ -471,7 +505,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     func markLongBackgroundBrowserTasks() {
         defer { bgHintBackgroundEntryDate = nil }
         guard let _ = bgHintBackgroundEntryDate else { return }
-        guard !BackgroundKeepAliveManager.shared.enhancedBackgroundEffective else { return }
+        guard !BackgroundKeepAliveManager.shared.enhancedBackgroundConfigured else { return }
         let now = Date()
         for msg in messages where msg.role == .assistant {
             for block in msg.blocks {
@@ -2660,8 +2694,36 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// Timeout task for mid-action takeover (5 minutes).
     var takeoverTimeoutTask: Task<Void, Never>?
     var foregroundObserver: NSObjectProtocol?
+    /// [T-bka-bg-resume] Keeps a finite background task held for the whole
+    /// background period while a turn is processing (the task may have been
+    /// consumed/ended earlier), and records the background/foreground edges the
+    /// second-line auto-resume classifier needs.
+    var backgroundLifecycleObserver: NSObjectProtocol?
+    var autoResumeObserver: NSObjectProtocol?
+    var lastBackgroundEntryAt: Date?
+    var lastForegroundEntryAt: Date?
+    /// Last time the current stream produced text (wall clock), used to tell a
+    /// background kill from a real network outage.
+    var lastStreamActivityAt: Date?
     /// Timer that logs tool execution status while the app is backgrounded.
     var backgroundStatusTimer: Timer?
+    /// [T-bka-audio-dead-expiry] One proactive low-background-time decision per
+    /// finite task. Reset when a fresh task is actually acquired.
+    var didHandleBackgroundExpiryDecision = false
+    /// [T-bka-interrupted-draft] DB row of the in-flight assistant draft, if we
+    /// have flushed one. Final persist updates this row instead of appending a
+    /// duplicate; a process kill leaves a recoverable interrupted row.
+    var streamingDraftRowId: String?
+    var streamingDraftLastFlushAt: Date?
+    var streamingDraftInFlight = false
+    /// [T-bka-bg-resume] A background-caused network failure was classified as
+    /// a suspension kill; resume automatically on the next active tick instead
+    /// of showing the network error.
+    var pendingBackgroundAutoResume = false
+    var pendingAutoResumeScheduled = false
+    /// [T-bka-bg-resume] The error thrown by the most recent outer catch, kept
+    /// only long enough for the turn epilogue to classify it. Never surfaced.
+    var lastCaughtError: Error?
     // [P1-1] 数字在 ISHCommandLimits，别在这里另开一个
     let defaultCommandTimeout: TimeInterval = ISHCommandLimits.defaultTimeout
     /// PID of the currently running shell command (0 = none).
@@ -2741,6 +2803,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     ///   consumes them as before.
     func send(overrideText: String? = nil) {
         settlePendingStop(before: "send")  // [T-stop-cleanup-before-new-turn]
+        resetStreamingDraftState()  // [T-bka-interrupted-draft] new turn, new draft
         // [T-stop-sibling-subagent] The user's own new message re-opens
         // delivery: sub agents muted by their Stop may report again. A
         // programmatic turn (a callback, a scheduled fire) must NOT reopen it —
@@ -3452,6 +3515,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 self.finishStoppedTurn()
             } catch {
                 let rawDesc = String(describing: error)
+                self.lastCaughtError = error  // [T-bka-bg-resume] classified at epilogue
                 logger.error("Agent loop error: \(rawDesc)")
                 if let llmErr = error as? LLMError {
                     logger.error("Agent loop LLMError detail: \(llmErr.errorDescription ?? "nil")")
@@ -3542,6 +3606,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// keeping all previously completed tool blocks and conversation history).
     func retry() {
         settlePendingStop(before: "retry")  // [T-stop-cleanup-before-new-turn]
+        resetStreamingDraftState()  // [T-bka-interrupted-draft]
         guard !isProcessing else { return }
         // [askuser-bubble] The retried row is the last REAL message, not a UI-only
         // Q&A bubble sitting after it. (Assign first, then guard: a trailing closure
@@ -3726,6 +3791,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 self.finishStoppedTurn()
             } catch {
                 let rawDesc = String(describing: error)
+                self.lastCaughtError = error  // [T-bka-bg-resume] classified at epilogue
                 logger.error("Agent loop error (retry): \(rawDesc)")
                 if let llmErr = error as? LLMError {
                     logger.error("Agent loop LLMError detail: \(llmErr.errorDescription ?? "nil")")
@@ -3774,6 +3840,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// into agentHistory so the model knows to pick up where it left off.
     func resume() {
         settlePendingStop(before: "resume")  // [T-stop-cleanup-before-new-turn]
+        resetStreamingDraftState()  // [T-bka-interrupted-draft]
         guard !isProcessing, canResume else { return }
         // [T-ios-orphan-user-tail GH#262/#263] A tail of "user turn with no
         // reply at all" has no assistant row to resume INTO — the reply never
@@ -3886,6 +3953,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 self.finishStoppedTurn()
             } catch {
                 let rawDesc = String(describing: error)
+                self.lastCaughtError = error  // [T-bka-bg-resume] classified at epilogue
                 logger.error("Agent loop error (resume): \(rawDesc)")
                 if let llmErr = error as? LLMError {
                     logger.error("Agent loop LLMError detail: \(llmErr.errorDescription ?? "nil")")
@@ -3952,6 +4020,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// message", which is what the user is actually asking for.
     private func resumeUnansweredUserTurn() {
         settlePendingStop(before: "resumeUnansweredUserTurn")  // [T-stop-cleanup-before-new-turn]
+        resetStreamingDraftState()  // [T-bka-interrupted-draft]
         guard let lastUser = messages.last, lastUser.role == .user else { return }
         logger.info("[OrphanTail] resume on unanswered user turn — requesting a fresh reply session=\(self.sessionId ?? "nil") history=\(self.agentHistory.count)")
 
@@ -4010,6 +4079,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 self.finishStoppedTurn()
             } catch {
                 let rawDesc = String(describing: error)
+                self.lastCaughtError = error  // [T-bka-bg-resume] classified at epilogue
                 logger.error("Agent loop error (orphan-tail resume): \(rawDesc)")
                 if self.turnWasStopped {
                     self.finishStoppedTurn()
@@ -4080,6 +4150,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
 
     func retryFromMessage(_ messageId: UUID, replacementAttachments: [InputAttachment]? = nil) {
         settlePendingStop(before: "retryFromMessage")  // [T-stop-cleanup-before-new-turn]
+        resetStreamingDraftState()  // [T-bka-interrupted-draft]
         guard !isProcessing else { return }
         // [T-ios-retry-keyboard] Re-running from an existing user message is a
         // retry, not a new send.
@@ -4862,6 +4933,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 self.finishStoppedTurn()
             } catch {
                 let rawDesc = String(describing: error)
+                self.lastCaughtError = error  // [T-bka-bg-resume] classified at epilogue
                 logger.error("Agent loop error (\(label)): \(rawDesc)")
                 if let llmErr = error as? LLMError {
                     logger.error("Agent loop LLMError detail: \(llmErr.errorDescription ?? "nil")")
@@ -5291,6 +5363,9 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     }
 
     func cancel() {
+        // [T-bka-bg-resume] A user Stop outranks any queued auto-resume.
+        pendingBackgroundAutoResume = false
+        lastCaughtError = nil
         let lastBlocks = (messages.last?.role == .assistant) ? messages.last!.blocks.count : -1
         let lastRole = messages.last.map { $0.role == .assistant ? "assistant" : "user" } ?? "nil"
         logger.info("⏹️ cancel() START session=\(self.sessionId ?? "nil") isProcessing=\(self.isProcessing) lastRole=\(lastRole) lastBlocks=\(lastBlocks) currentTask=\(self.currentTask != nil)")
@@ -5546,6 +5621,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 break
             } catch {
                 let rawDesc = String(describing: error)
+                self.lastCaughtError = error  // [T-bka-bg-resume] classified at epilogue
                 logger.error("Agent loop (queued-drain) error: \(rawDesc)")
                 if self.turnWasStopped {
                     self.finishStoppedTurn()

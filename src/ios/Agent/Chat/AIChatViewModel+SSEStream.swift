@@ -647,6 +647,11 @@ extension AIChatViewModel {
                                 cacheAttributedString: false,
                                 requestScroll: true
                             )
+                            // [T-bka-interrupted-draft] Remember when the stream
+                            // last produced text and flush a recoverable draft
+                            // every ~2 s. Background/expiry forces one too.
+                            self.lastStreamActivityAt = now
+                            self.scheduleStreamingDraftFlush()
                         }
                     }
                 }
