@@ -2568,7 +2568,8 @@ actor ChatStore {
     /// NULL 归默认人设），只读，不动任何会话。
     func sessionCount(forPersonaId personaId: String) -> Int {
         var stmt: OpaquePointer?
-        let sql = "SELECT COUNT(*) FROM sessions WHERE persona_id IS ?1 OR (persona_id IS NULL AND ?2 = '\(PersonaStore.defaultPersonaID)')"
+        // 与 deleteSessions 对齐：它跳过 id 为空的坏行，这里也不把坏行算进条数。
+        let sql = "SELECT COUNT(*) FROM sessions WHERE (persona_id IS ?1 OR (persona_id IS NULL AND ?2 = '\(PersonaStore.defaultPersonaID)')) AND id IS NOT NULL AND id <> ''"
         var count = 0
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             sqlite3_bind_text(stmt, 1, (personaId as NSString).utf8String, -1, nil)
