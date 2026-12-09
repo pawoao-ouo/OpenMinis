@@ -34,19 +34,20 @@ struct EnhancedBackgroundSettingsView: View {
             // instead of leaving the switch looking healthy.
             if #available(iOS 26.0, *) {
                 Section {
-                    Toggle("Prefer Continued Background Processing (iOS 26+)", isOn: $keepAlive.continuedProcessingPreferred)
-                    if keepAlive.continuedProcessingPreferred {
-                        HStack {
-                            Text("Status")
-                            Spacer()
-                            Text(keepAlive.continuedLegStatusText)
-                                .foregroundColor(keepAlive.continuedLegStatusIsFailure
-                                                 ? .red
-                                                 : (keepAlive.continuedLegStatusIsActive ? .green : .secondary))
-                        }
+                    // [redo-948 #2] 这条腿已停用（标识符写死前缀，重签改 bundle id
+                    // 的安装包注册必失败）。开关置灰、状态如实写不可用，不装作
+                    // 还能用。保活主力是下面的静音音频 + 定位，不受影响。
+                    Toggle("Prefer Continued Background Processing (iOS 26+)",
+                           isOn: .constant(false))
+                        .disabled(true)
+                    HStack {
+                        Text("Status")
+                        Spacer()
+                        Text(keepAlive.continuedLegStatusText)
+                            .foregroundColor(.secondary)
                     }
                 } footer: {
-                    Text("Shows a Minis task status card so iOS keeps the run going in the background. This is extra; background audio and location stay on as configured.")
+                    Text("This leg is turned off in this build. Background audio and location keep-alive below stay in effect.")
                 }
             }
 

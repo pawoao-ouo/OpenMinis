@@ -342,11 +342,16 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         case starting
         case active
         case failed(String)
+        /// [redo-948 #2] 这条腿已停用：on-device bundle id 不是它写死前缀的
+        /// 构建（重签改 id 的安装包）注册永远不会成功，如实报「不可用」。
+        case unavailable
     }
     @Published private(set) var continuedLegStatus: ContinuedLegStatus = .off
     var continuedLegStatusIsFailure: Bool {
-        if case .failed = continuedLegStatus { return true }
-        return false
+        switch continuedLegStatus {
+        case .failed, .unavailable: return true
+        default: return false
+        }
     }
     var continuedLegStatusIsActive: Bool {
         if case .active = continuedLegStatus { return true }
@@ -360,6 +365,8 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         case .active: return AppLocalized("Active")
         case .failed(let reason):
             return String(format: AppLocalized("Not active — %@"), reason)
+        case .unavailable:
+            return AppLocalized("Not available in this build")
         }
     }
 
@@ -2085,6 +2092,28 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
     /// SUPPLEMENT: silent audio and location remain untouched; this only adds
     /// another assertion while the user opted in and a run is active.
     func evaluateContinuedProcessing(caller: String) {
+        // [redo-948 #2] 这条腿停用。register 的标识符必须字面出现在 Info.plist 的
+        // BGTaskSchedulerPermittedIdentifiers 里，而那里写死的是
+        // com.openminis.clone.continued.*；重签换 bundle id 的安装包上
+        // register 必失败，旧实现还按「失败」继续读写 App 内状态。
+        // 与其留着一条永远起不来的腿，不如直接关掉：
+        // 静音音频 + 定位本来就是保活主力，设置页对这条腿如实显示不可用。
+        // 删的是这条腿的启用，不是删功能充数。
+        // finishContinuedTask 会把状态写成 off/failed，所以顺序是「先收尾、
+        // 再钉成不可用」，不然状态又被覆盖成 off。
+        finishContinuedTask(success: true, reason: "\(caller) leg disabled")
+        continuedLegStatus = .unavailable
+        guard !continuedUnavailableThisRun else { return }
+        // 本进程只打这一行，不重复刷。
+        continuedUnavailableThisRun = true
+        logger.info("[BKA][Continued] leg disabled — not registering or submitting (caller=\(caller))")
+    }
+
+    /// 旧实现留档：停用前的完整逻辑原样留在下面，不参与编译路径。
+    /// 以后要恢复必须同时做到两件事——Info.plist 能登记运行时拼出的标识符、
+    /// 且 register 失败绝不影响 App 状态。
+    @available(*, deprecated, message: "leg disabled; kept for reference")
+    private func unusedLegacyEvaluateContinuedProcessing(caller: String) {
         guard #available(iOS 26.0, *) else { return }
         if ProcessInfo.processInfo.isiOSAppOnMac || ProcessInfo.processInfo.isMacCatalystApp { return }
         // Master switch OFF means "really no keep-alive": the continued task is
