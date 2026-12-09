@@ -27,29 +27,6 @@ struct EnhancedBackgroundSettingsView: View {
                     .focusHighlight(shouldFocus("enhancedBackgroundExecution", current: keepAlive.enhancedBackgroundEnabled))
             }
 
-            // [T-bka-continued-setting] iOS 26+ only. An opt-in SUPPLEMENT, not
-            // the only leg: the silent-audio / location keep-alive stays exactly
-            // as configured. With no manual choice it follows the master
-            // switch; the status row below makes a silent submit failure visible
-            // instead of leaving the switch looking healthy.
-            if #available(iOS 26.0, *) {
-                Section {
-                    Toggle("Prefer Continued Background Processing (iOS 26+)", isOn: $keepAlive.continuedProcessingPreferred)
-                    if keepAlive.continuedProcessingPreferred {
-                        HStack {
-                            Text("Status")
-                            Spacer()
-                            Text(keepAlive.continuedLegStatusText)
-                                .foregroundColor(keepAlive.continuedLegStatusIsFailure
-                                                 ? .red
-                                                 : (keepAlive.continuedLegStatusIsActive ? .green : .secondary))
-                        }
-                    }
-                } footer: {
-                    Text("Shows a Minis task status card so iOS keeps the run going in the background. This is extra; background audio and location stay on as configured.")
-                }
-            }
-
             // [T-ipad16-liveactivity-restore-crash] Hidden on devices where
             // Live Activities don't exist (iPad < iPadOS 17, iOS-on-Mac,
             // failed runtime probe) — the switch would do nothing there, and
@@ -150,14 +127,6 @@ struct EnhancedBackgroundSettingsView: View {
                             keepAlive.requestLocationPermission()
                         }
                     }
-            } footer: {
-                // [T-bka-audio-dead-expiry] Never pretend location is a working
-                // leg when permission was never granted: say the app is on the
-                // audio leg alone, and why.
-                if keepAlive.locationTrackingEnabled,
-                   keepAlive.locationAuthStatus == .denied || keepAlive.locationAuthStatus == .restricted {
-                    Text("Location permission is not granted, so location keep-alive is off. The app falls back to the background-audio leg alone; allow Location access in Settings to get both legs.")
-                }
             }
 
             Section {

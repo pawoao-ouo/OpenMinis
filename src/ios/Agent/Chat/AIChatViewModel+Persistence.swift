@@ -1029,10 +1029,7 @@ extension AIChatViewModel {
             let hasToolUse = lastEntry.parts.contains {
                 if case .toolUse = $0 { return true }; return false
             }
-            // [T-bka-interrupted-draft] A flushed mid-stream draft is an
-            // assistant row with no toolUse but `isInterrupted=true`. Without
-            // this it looked like a finished reply and Resume was unavailable.
-            isInterrupted = hasToolUse || lastEntry.isInterrupted
+            isInterrupted = hasToolUse
         } else {
             isInterrupted = false
         }
@@ -1702,8 +1699,6 @@ extension AIChatViewModel {
             reasoningContent: reasoningContent ?? msg.reasoningContent,
             streamInterruptCount: streamInterruptCount
         )
-        // [T-bka-interrupted-draft] 0 complete / 1 generic / 2 background-caused.
-        raw.interrupted = msg.isInterrupted ? (msg.interruptedByBackground ? 2 : 1) : 0
         // [T-token-attribution-snapshot] Resolved from the entry the caller
         // says served this turn — the provider TYPE is stored as its rawValue
         // so grouping never depends on a localized display string.
@@ -2170,21 +2165,6 @@ extension AIChatViewModel {
             return nil
         }
         logger.info("[Persist] built raw.sid=\(raw.sessionId.prefix(8)) raw.id=\(raw.id.prefix(8)) role=\(raw.role.rawValue)")
-        // [T-bka-interrupted-draft] This turn was already flushed as a draft:
-        // turn THAT row into the final message instead of inserting a duplicate.
-        // The row id (and sort_order) stays, so the assistant reply remains
-        // before any queued user row and a reload never sees two answers.
-        if msg.role == .assistant, let draftId = streamingDraftRowId {
-            await ChatStore.shared.finalizeMessageDraft(
-                messageId: draftId, parts: raw.parts,
-                reasoningContent: raw.reasoningContent,
-                streamInterruptCount: streamInterruptCount,
-                tokenUsage: raw.tokenUsage, errorInfo: raw.errorInfo,
-                interrupted: raw.interrupted ?? 0)
-            streamingDraftRowId = nil
-            logger.info("[DraftFlush] finalized draft id=\(draftId.prefix(8)) role=assistant")
-            return draftId
-        }
         // [batch2 / W1A-02] appendMessage returns the number of rows that
         // actually landed; 0 means the write failed (disk full, degraded DB,
         // rolled-back batch). Never report success for a message that isn't in.

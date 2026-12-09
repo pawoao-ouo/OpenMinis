@@ -2703,8 +2703,24 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     var lastBackgroundEntryAt: Date?
     var lastForegroundEntryAt: Date?
     /// Last time the current stream produced text (wall clock), used to tell a
-    /// background kill from a real network outage.
+    /// background kill from a real network outage. Cleared at every turn start:
+    /// a timestamp left over from the previous turn made a zero-output new turn
+    /// look like a background suspension and silently swallowed its real error.
     var lastStreamActivityAt: Date?
+    /// [redo-948 #11] 当前 agent 轮的单调编号。新轮开跑就 +1；旧任务在新一轮
+    /// 开始之后才抛错/取消时，凭它认出自己已过期，不许消费新一轮的 Stop 标志。
+    var runGeneration: UInt64 = 0
+    /// [redo-948 #7] 本轮流式回复那条 assistant 行的稳定 id。草稿 flush 按它
+    /// 认行，不再取「最后一条没挂错的 assistant」——那条可能是上一轮。
+    var currentRunAssistantId: UUID?
+    func beginAgentRun() -> UInt64 {
+        runGeneration &+= 1
+        // [redo-948 #7/#8] 新轮清身份与活动时间：上一轮的行 id / 时间戳
+        // 不能留给这一轮的草稿 flush 和挂起分类去用。
+        currentRunAssistantId = nil
+        lastStreamActivityAt = nil
+        return runGeneration
+    }
     /// Timer that logs tool execution status while the app is backgrounded.
     var backgroundStatusTimer: Timer?
     /// [T-bka-audio-dead-expiry] One proactive low-background-time decision per
@@ -3508,12 +3524,15 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             }
             defer { concurrency.releaseSlot(sessionId: sid) }
 
+            let runToken = self.beginAgentRun()
             do {
                 try await self.runAgentLoop()
             } catch is CancellationError {
+                guard self.runGeneration == runToken else { return }  // [redo-948 #11]
                 logger.info("Agent loop cancelled")
                 self.finishStoppedTurn()
             } catch {
+                guard self.runGeneration == runToken else { return }  // [redo-948 #11]
                 let rawDesc = String(describing: error)
                 self.lastCaughtError = error  // [T-bka-bg-resume] classified at epilogue
                 logger.error("Agent loop error: \(rawDesc)")
@@ -3604,17 +3623,20 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
 
     /// Retry the next agent loop iteration (continue from where the error occurred,
     /// keeping all previously completed tool blocks and conversation history).
-    func retry() {
+    @discardableResult
+    func retry() -> Bool {
+        // [T-banner-retry-target] 先判定「真能接手」再动任何状态：生成中、
+        // 或最后一条不是 assistant，都直接返回 false。以前先 settle/reset
+        // 再 guard，生成中点一下会把正在流式的草稿状态清掉，然后静默返回。
+        guard !isProcessing else { return false }
+        guard let preIdx = messages.lastIndex(where: { !$0.isQABubble }),
+              messages[preIdx].role == .assistant else { return false }
         settlePendingStop(before: "retry")  // [T-stop-cleanup-before-new-turn]
         resetStreamingDraftState()  // [T-bka-interrupted-draft]
-        guard !isProcessing else { return }
-        // [askuser-bubble] The retried row is the last REAL message, not a UI-only
-        // Q&A bubble sitting after it. (Assign first, then guard: a trailing closure
-        // is not allowed in a guard condition.)
-        let lastIdx = messages.lastIndex(where: { !$0.isQABubble })
-        guard let lastIdx else { return }
+        // 清理之后按同一口径重新定位：这才是真正要重试的那一行。
+        guard let lastIdx = messages.lastIndex(where: { !$0.isQABubble }) else { return false }
         let lastMsg = messages[lastIdx]
-        guard lastMsg.role == .assistant else { return }
+        guard lastMsg.role == .assistant else { return false }
 
         // [T-ios-retry-keyboard] This turn exists because the user re-sent an
         // old failure, so its completion must not be treated as "a reply
@@ -3784,12 +3806,15 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             }
             defer { concurrency.releaseSlot(sessionId: retrySid) }
 
+            let runToken = self.beginAgentRun()
             do {
                 try await self.runAgentLoop(resumingAt: existingMsgIdx, committedBlocks: existingBlockCount)
             } catch is CancellationError {
+                guard self.runGeneration == runToken else { return }  // [redo-948 #11] 过期轮次不碰 Stop
                 logger.info("Agent loop cancelled (retry)")
                 self.finishStoppedTurn()
             } catch {
+                guard self.runGeneration == runToken else { return }  // [redo-948 #11] 过期轮次不碰 Stop
                 let rawDesc = String(describing: error)
                 self.lastCaughtError = error  // [T-bka-bg-resume] classified at epilogue
                 logger.error("Agent loop error (retry): \(rawDesc)")
@@ -3834,6 +3859,8 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             self.isProcessing = false
             self.endBackgroundProcessing()
         }
+        // [T-banner-retry-target] 行选好了、状态清了、任务起来了：才算真接手。
+        return true
     }
 
     /// Resume an interrupted agent loop. Injects a "Continue" user message
@@ -3946,12 +3973,15 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             }
             defer { concurrency.releaseSlot(sessionId: resumeSid) }
 
+            let runToken = self.beginAgentRun()
             do {
                 try await self.runAgentLoop(resumingAt: existingMsgIdx, committedBlocks: existingBlockCount)
             } catch is CancellationError {
+                guard self.runGeneration == runToken else { return }  // [redo-948 #11]
                 logger.info("Agent loop cancelled (resume)")
                 self.finishStoppedTurn()
             } catch {
+                guard self.runGeneration == runToken else { return }  // [redo-948 #11]
                 let rawDesc = String(describing: error)
                 self.lastCaughtError = error  // [T-bka-bg-resume] classified at epilogue
                 logger.error("Agent loop error (resume): \(rawDesc)")
@@ -4072,12 +4102,15 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             }
             defer { concurrency.releaseSlot(sessionId: sid) }
 
+            let runToken = self.beginAgentRun()
             do {
                 try await self.runAgentLoop()
             } catch is CancellationError {
+                guard self.runGeneration == runToken else { return }  // [redo-948 #11]
                 logger.info("Agent loop cancelled (orphan-tail resume)")
                 self.finishStoppedTurn()
             } catch {
+                guard self.runGeneration == runToken else { return }  // [redo-948 #11]
                 let rawDesc = String(describing: error)
                 self.lastCaughtError = error  // [T-bka-bg-resume] classified at epilogue
                 logger.error("Agent loop error (orphan-tail resume): \(rawDesc)")
@@ -4926,12 +4959,15 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             }
             defer { concurrency.releaseSlot(sessionId: retryFromSid) }
 
+            let rerunToken = self.beginAgentRun()
             do {
                 try await self.runAgentLoop(resumingAt: effectiveResumeAt, committedBlocks: effectiveResumeBlocks)
             } catch is CancellationError {
+                guard self.runGeneration == rerunToken else { return }  // [redo-948 #11]
                 logger.info("Agent loop cancelled (\(label))")
                 self.finishStoppedTurn()
             } catch {
+                guard self.runGeneration == rerunToken else { return }  // [redo-948 #11]
                 let rawDesc = String(describing: error)
                 self.lastCaughtError = error  // [T-bka-bg-resume] classified at epilogue
                 logger.error("Agent loop error (\(label)): \(rawDesc)")
@@ -5611,15 +5647,18 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             await self.appendQueuedPromptsAsOwnTurns(queued, uploadsDir: uploadsDir, nowStr: nowStr)
             self.scrollToBottomSignal.send()
 
+            let drainToken = self.beginAgentRun()
             do {
                 try await self.runAgentLoop()
             } catch is CancellationError {
+                guard self.runGeneration == drainToken else { break }  // [redo-948 #11]
                 logger.info("Agent loop (queued-drain) cancelled")
                 self.finishStoppedTurn()
                 // Don't consume remaining queue items — cancel() already took
                 // the queue back (messages removed, last text returned).
                 break
             } catch {
+                guard self.runGeneration == drainToken else { break }  // [redo-948 #11]
                 let rawDesc = String(describing: error)
                 self.lastCaughtError = error  // [T-bka-bg-resume] classified at epilogue
                 logger.error("Agent loop (queued-drain) error: \(rawDesc)")
@@ -6746,6 +6785,9 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         // before touching `messages[msgIdx]`; if the message is gone we
         // bail out cleanly instead of crashing with Index out of range.
         var runMsgId: UUID = msgIdx < messages.count ? messages[msgIdx].id : UUID()
+        // [redo-948 #7] 记下本轮那条 assistant 行：草稿 flush 只认它，不再靠
+        // 「最后一条没挂错的 assistant」猜——那条可能是上一轮。
+        currentRunAssistantId = runMsgId
         // [stuck-awaiting-flag] A throw anywhere below skips the clearing tail
         // (messages[msgIdx].isAwaitingModelResponse = false), leaving the dead
         // message's typing indicator on forever. Clear on every exit, using the
@@ -6981,6 +7023,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     AppLogger(category: "BlocksLost").warning("[BlocksLost] LOOP-REBIND msgIdx \(msgIdx)→\(lastIdx) — streaming message instance gone, adopting trailing assistant (count=\(messages.count))")
                     msgIdx = lastIdx
                     runMsgId = messages[lastIdx].id
+                    self.currentRunAssistantId = runMsgId  // [redo-948 #7] 行被重建过，flush 认的新身份
                     committedBlockCount = messages[lastIdx].blocks.count
                     self.committedBlockCount = committedBlockCount
                 } else {
@@ -6991,6 +7034,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     messages.append(ChatMessage(role: .assistant, content: "", blocks: []))
                     msgIdx = messages.count - 1
                     runMsgId = messages[msgIdx].id
+                    self.currentRunAssistantId = runMsgId  // [redo-948 #7] 追加了新行，flush 认它
                     committedBlockCount = 0
                     self.committedBlockCount = 0
                 }
@@ -7078,6 +7122,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     messages.append(fresh)
                     msgIdx = messages.count - 1
                     runMsgId = fresh.id
+                    self.currentRunAssistantId = runMsgId  // [redo-948 #7] 密封后新行，flush 认它
                     // Blocks already committed belong to the sealed bubble; the
                     // fresh one starts from zero or the next round would skip
                     // its first N blocks when syncing to agentHistory.
@@ -7960,6 +8005,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     committedBlockCount = 0
                     self.committedBlockCount = 0
                     runMsgId = messages[msgIdx].id
+                    self.currentRunAssistantId = runMsgId  // [redo-948 #7]
                     logger.info("[StickerFlip] injected drawer=\(flip) (flip #\(stickerFlipsThisRun))")
                     continue
                 }
@@ -7983,7 +8029,10 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                     // usage for the fresh assistant message.
                     // [T-ios-inloop-compact-freeze] msgIdx now points at the fresh
                     // assistant message — retarget the stable anchor with it.
-                    if msgIdx < messages.count { runMsgId = messages[msgIdx].id }
+                    if msgIdx < messages.count {
+                        runMsgId = messages[msgIdx].id
+                        self.currentRunAssistantId = runMsgId  // [redo-948 #7]
+                    }
                     canResume = false
                     turnUsage = TokenUsage()
                     // [voice-bubble-tool 2026-10-02] 排队消息开启的新一轮：同新 turn。
@@ -8282,7 +8331,10 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
                 ) {
                     // [T-ios-inloop-compact-freeze] Retarget the stable anchor
                     // alongside msgIdx (fresh assistant message for the new turn).
-                    if msgIdx < messages.count { runMsgId = messages[msgIdx].id }
+                    if msgIdx < messages.count {
+                        runMsgId = messages[msgIdx].id
+                        self.currentRunAssistantId = runMsgId  // [redo-948 #7]
+                    }
                     canResume = false
                     turnUsage = TokenUsage()
                     // [voice-bubble-tool 2026-10-02] 排队消息开启的新一轮：同新 turn。

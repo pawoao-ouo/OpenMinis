@@ -46,13 +46,6 @@ final class ChatMessage: Identifiable, ObservableObject {
     /// Number of mid-stream auto-retries that completed successfully before this turn finished.
     /// Shown as a small badge in the UI. Reset to 0 when the user manually retries.
     @Published var streamInterruptCount: Int = 0
-    /// [T-bka-interrupted-draft] This assistant row was flushed mid-stream and
-    /// never completed (app suspended / process lost). Reload keeps the partial
-    /// text and offers Resume instead of silently dropping it.
-    @Published var wasInterrupted = false
-    /// The interruption was caused by going to the background (stronger signal
-    /// for the second-line auto-resume than a generic network drop).
-    @Published var interruptedByBackground = false
     /// Accumulated token usage for this assistant turn.
     @Published var usage: TokenUsage?
     /// Structured metadata for user-attached files (images & documents).

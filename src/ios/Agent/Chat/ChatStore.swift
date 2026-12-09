@@ -366,10 +366,6 @@ struct RawMessage: Identifiable, Codable, Hashable {
     /// Number of mid-stream auto-retries that occurred before this message completed successfully.
     /// 0 means no interruption. Persisted to DB for display after session reload.
     var streamInterruptCount: Int = 0
-    /// [T-bka-interrupted-draft] 0/nil = complete; 1 = interrupted mid-stream;
-    /// 2 = interrupted while the app was backgrounded (second-line auto-resume
-    /// candidate). Optional so older backup JSON without the key still decodes.
-    var interrupted: Int? = nil
     /// Database sort_order value. Populated during loadMessages, used for compact boundary tracking.
     var sortOrder: Int = 0
     /// [T-error-persist-ios] Device-local error string for a failed assistant
@@ -649,8 +645,7 @@ actor ChatStore {
                 parts_json  TEXT NOT NULL,
                 created_at  REAL NOT NULL,
                 token_usage TEXT,
-                sort_order  INTEGER NOT NULL,
-                interrupted INTEGER NOT NULL DEFAULT 0
+                sort_order  INTEGER NOT NULL
             )
         """)
 
@@ -668,9 +663,6 @@ actor ChatStore {
         addColumnIfMissing(table: "sessions", column: "source", definition: "TEXT")
         addColumnIfMissing(table: "messages", column: "reasoning_content", definition: "TEXT")
         addColumnIfMissing(table: "messages", column: "stream_interrupt_count", definition: "INTEGER NOT NULL DEFAULT 0")
-        // [T-bka-interrupted-draft] 草稿行是否因后台挂起而没写完。0 = 正常；
-        // 1 = 通用中断；2 = 后台挂起（第二道防线自动续写的候选）。
-        addColumnIfMissing(table: "messages", column: "interrupted", definition: "INTEGER NOT NULL DEFAULT 0")
         addColumnIfMissing(table: "sessions", column: "memory_enabled", definition: "INTEGER NOT NULL DEFAULT 1")
         addColumnIfMissing(table: "sessions", column: "last_synced_at", definition: "REAL")
         addColumnIfMissing(table: "sessions", column: "remote_origin_device_id", definition: "TEXT")
@@ -2576,8 +2568,7 @@ actor ChatStore {
     /// NULL 归默认人设），只读，不动任何会话。
     func sessionCount(forPersonaId personaId: String) -> Int {
         var stmt: OpaquePointer?
-        // 与 deleteSessions 对齐：它跳过 id 为空的坏行，这里也不把坏行算进条数。
-        let sql = "SELECT COUNT(*) FROM sessions WHERE (persona_id IS ?1 OR (persona_id IS NULL AND ?2 = '\(PersonaStore.defaultPersonaID)')) AND id IS NOT NULL AND id <> ''"
+        let sql = "SELECT COUNT(*) FROM sessions WHERE persona_id IS ?1 OR (persona_id IS NULL AND ?2 = '\(PersonaStore.defaultPersonaID)')"
         var count = 0
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             sqlite3_bind_text(stmt, 1, (personaId as NSString).utf8String, -1, nil)
@@ -2866,8 +2857,8 @@ actor ChatStore {
         logger.info("[Store] appendMessages enter count=\(messages.count) dbOpen=\(dbOK) sid=\(firstSid)")
 
         let sql = """
-            INSERT INTO messages (id, session_id, role, parts_json, created_at, token_usage, sort_order, reasoning_content, stream_interrupt_count, updated_at, error_info, part_flags, model_id, model_display_name, provider_type, provider_instance_id, interrupted)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO messages (id, session_id, role, parts_json, created_at, token_usage, sort_order, reasoning_content, stream_interrupt_count, updated_at, error_info, part_flags, model_id, model_display_name, provider_type, provider_instance_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """
 
         // [batch2 / W3A-05] Only own a transaction when we're not already inside
@@ -2925,7 +2916,6 @@ actor ChatStore {
                 bindOptionalText(stmt, index: 14, value: message.modelDisplayName)
                 bindOptionalText(stmt, index: 15, value: message.providerType)
                 bindOptionalText(stmt, index: 16, value: message.providerInstanceId)
-                sqlite3_bind_int(stmt, 17, Int32(message.interrupted ?? 0))
                 let stepRC = sqlite3_step(stmt)
                 if stepRC != SQLITE_DONE {
                     let errMsg = String(cString: sqlite3_errmsg(db))
@@ -3004,7 +2994,7 @@ actor ChatStore {
     func loadMessages(sessionId: String) -> [RawMessage] {
         let totalStart = CFAbsoluteTimeGetCurrent()
         let sql = """
-            SELECT id, session_id, role, parts_json, created_at, token_usage, reasoning_content, stream_interrupt_count, sort_order, error_info, model_id, model_display_name, provider_type, provider_instance_id, interrupted
+            SELECT id, session_id, role, parts_json, created_at, token_usage, reasoning_content, stream_interrupt_count, sort_order, error_info, model_id, model_display_name, provider_type, provider_instance_id
             FROM messages WHERE session_id = ? ORDER BY sort_order ASC, created_at ASC, id ASC
         """
         var stmt: OpaquePointer?
@@ -3061,7 +3051,6 @@ actor ChatStore {
                 msg.modelDisplayName = sqlite3_column_text(stmt, 11).map { String(cString: $0) }
                 msg.providerType = sqlite3_column_text(stmt, 12).map { String(cString: $0) }
                 msg.providerInstanceId = sqlite3_column_text(stmt, 13).map { String(cString: $0) }
-                msg.interrupted = Int(sqlite3_column_int(stmt, 14))
                 messages.append(msg)
             }
         } else {
@@ -3377,82 +3366,6 @@ actor ChatStore {
         }
         sqlite3_finalize(stmt)
         // Mark dirty so the rewritten row syncs to iCloud.
-    }
-
-    /// [T-bka-interrupted-draft] Update a mid-stream flushed draft in place.
-    /// Called every few seconds while text streams and again on background /
-    /// expiry. `interrupted` stays non-zero until the turn completes, so a
-    /// process kill leaves a recoverable row instead of nothing.
-    func updateMessageDraft(messageId: String, parts: [ContentPart],
-                            reasoningContent: String?, interrupted: Int) {
-        invalidateSessionListCache()
-        let partsJSON: String
-        do {
-            let data = try JSONEncoder().encode(parts)
-            partsJSON = String(data: data, encoding: .utf8) ?? "[]"
-        } catch {
-            logger.error("[DraftFlush] encode failed id=\(messageId.prefix(8)): \(error)")
-            return
-        }
-        let partFlags = Self.partFlags(for: parts)
-        let sql = "UPDATE messages SET parts_json = ?, reasoning_content = ?, interrupted = ?, part_flags = ?, updated_at = ? WHERE id = ?"
-        var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            sqlite3_bind_text(stmt, 1, (partsJSON as NSString).utf8String, -1, nil)
-            bindOptionalText(stmt, index: 2, value: reasoningContent)
-            sqlite3_bind_int(stmt, 3, Int32(interrupted))
-            sqlite3_bind_int64(stmt, 4, Int64(partFlags))
-            sqlite3_bind_double(stmt, 5, Date().timeIntervalSince1970)
-            sqlite3_bind_text(stmt, 6, (messageId as NSString).utf8String, -1, nil)
-            let rc = sqlite3_step(stmt)
-            logger.debug("[DraftFlush] id=\(messageId.prefix(8)) parts=\(parts.count) interrupted=\(interrupted) stepRC=\(rc)")
-        }
-        sqlite3_finalize(stmt)
-    }
-
-    /// [T-bka-interrupted-draft] Turn a flushed draft row into the final answer
-    /// in place: parts / usage / reasoning / retry count, and interrupted=0.
-    /// Keeping the row id (and sort_order) is what prevents a duplicate bubble
-    /// and keeps the reply before any queued user row.
-    func finalizeMessageDraft(messageId: String, parts: [ContentPart],
-                              reasoningContent: String?, streamInterruptCount: Int,
-                              tokenUsage: StoredTokenUsage?, errorInfo: String?,
-                              interrupted: Int) {
-        invalidateSessionListCache()
-        let partsJSON: String
-        do {
-            let data = try JSONEncoder().encode(parts)
-            partsJSON = String(data: data, encoding: .utf8) ?? "[]"
-        } catch {
-            logger.error("[DraftFlush] final encode failed id=\(messageId.prefix(8)): \(error)")
-            return
-        }
-        let usageJSON: String? = {
-            guard let tokenUsage else { return nil }
-            guard let data = try? JSONEncoder().encode(tokenUsage) else { return nil }
-            return String(data: data, encoding: .utf8)
-        }()
-        let partFlags = Self.partFlags(for: parts)
-        let sql = """
-            UPDATE messages SET parts_json = ?, reasoning_content = ?, stream_interrupt_count = ?,
-                   token_usage = ?, error_info = ?, interrupted = ?, part_flags = ?, updated_at = ?
-            WHERE id = ?
-        """
-        var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-            sqlite3_bind_text(stmt, 1, (partsJSON as NSString).utf8String, -1, nil)
-            bindOptionalText(stmt, index: 2, value: reasoningContent)
-            sqlite3_bind_int(stmt, 3, Int32(streamInterruptCount))
-            bindOptionalText(stmt, index: 4, value: usageJSON)
-            bindOptionalText(stmt, index: 5, value: errorInfo)
-            sqlite3_bind_int(stmt, 6, Int32(interrupted))
-            sqlite3_bind_int64(stmt, 7, Int64(partFlags))
-            sqlite3_bind_double(stmt, 8, Date().timeIntervalSince1970)
-            sqlite3_bind_text(stmt, 9, (messageId as NSString).utf8String, -1, nil)
-            let rc = sqlite3_step(stmt)
-            logger.info("[DraftFlush] FINAL id=\(messageId.prefix(8)) parts=\(parts.count) stepRC=\(rc)")
-        }
-        sqlite3_finalize(stmt)
     }
 
     /// [audit-C8/C9] If `url` lives under `Library/MinisChat/minis/<sid>/...`,
@@ -5673,12 +5586,6 @@ extension RawMessage {
             )
         }
         msg.streamInterruptCount = streamInterruptCount
-        // [T-bka-interrupted-draft] A flushed mid-stream draft stays flagged so
-        // reload can keep it and offer Resume; 2 = background-caused.
-        if let interrupted, interrupted != 0 {
-            msg.wasInterrupted = true
-            msg.interruptedByBackground = (interrupted == 2)
-        }
         // [T-error-persist-ios] Restore the persisted error indicator so a failed
         // past turn still shows its error after session reload / app restart.
         // Treat empty/whitespace as no-error (UI gates on `error != nil`, so an
@@ -5832,12 +5739,6 @@ extension RawMessage {
 
         var msg = AgentMessage(role: agentRole, parts: agentParts)
         msg.reasoningContent = reasoningContent
-        // [T-bka-interrupted-draft] Carry the flushed-draft flag into history so
-        // recheckCanResumeFromHistory sees it and Resume works after reload.
-        if let interrupted, interrupted != 0 {
-            msg.isInterrupted = true
-            msg.interruptedByBackground = (interrupted == 2)
-        }
         return msg
     }
 }

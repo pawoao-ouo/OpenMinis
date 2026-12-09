@@ -7,7 +7,6 @@
 	<key>BGTaskSchedulerPermittedIdentifiers</key>
 	<array>
 		<string>com.openminis.clone.liveactivity-refresh</string>
-		<string>com.openminis.clone.continued.*</string>
 	</array>
 	<key>CFBundleDocumentTypes</key>
 	<array>

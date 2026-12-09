@@ -57,7 +57,6 @@ enum ShortcutRunTracker {
         let enhancedOn = bka.enhancedBackgroundEnabled
         let bgSpeakOn = bka.backgroundSpeakEnabled
         let effective = bka.enhancedBackgroundEffective
-        let configured = bka.enhancedBackgroundConfigured
         let bkaActive = bka.isActive
         let activeSessionsCount = SessionActivityTracker.shared.activeSessions.count
         let notif = cachedNotificationAuthStatus()
@@ -70,7 +69,7 @@ enum ShortcutRunTracker {
         logger.info(
             "[ShortcutDiag] perform-entry intent=\(intent) session=\(sessionId.prefix(8)) " +
             "enhancedBackgroundEnabled=\(enhancedOn) backgroundSpeakEnabled=\(bgSpeakOn) " +
-            "enhancedBackgroundEffective=\(effective) configured=\(configured) " +
+            "enhancedBackgroundEffective=\(effective) " +
             "notificationAuth=\(notif) " +
             "bkaIsActive=\(bkaActive) activeSessions.count=\(activeSessionsCount) " +
             "eagerKeepAliveArmed=\(eagerKeepAliveArmed) \(skippedReasonField)"
