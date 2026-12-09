@@ -499,6 +499,7 @@ enum ModelsDevAPI {
         }
         cacheLock.unlock()
         logger.info("[ModelRank] release index built: full=\(byFullId.count) tail=\(byTail.count)")
+        CrashBreadcrumbs.record("modelrank", detail: "built full=\(byFullId.count)")
         return index
     }
 

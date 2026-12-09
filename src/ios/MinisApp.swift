@@ -137,6 +137,13 @@ struct MinisApp: App {
         //
         // `install` is idempotent, so the later onAppLaunch() call is a no-op.
         CrashSignalHandler.install()
+        // [T-crash-breadcrumbs] Upstream's mmap ring, ported: a write is a
+        // memcpy into a mapped file, so it survives SIGKILL / signal deaths
+        // where our CrashReporter gets no stack at all (build 985's report:
+        // "Thread 0 (Crashed)" empty). The previous run's ring is rotated to
+        // crumbs-<launch>.bin and kept for 5 launches.
+        CrashBreadcrumbs.start()
+        CrashBreadcrumbs.record("launch", detail: "MinisApp.init")
         // [T-auto-grouping-default-on] Auto-grouping ships ON. `bool(forKey:)`
         // returns false for an unregistered key, so the default has to be
         // registered here rather than expressed at the (multiple) read sites —
@@ -544,7 +551,9 @@ struct MinisApp: App {
                 // [T-ios-group-pause-badge-reconcile-stamp] Carry each tail's
                 // own date so a restored marker is stamped with WHEN the
                 // session was interrupted, not with "now".
+                CrashBreadcrumbs.record("active", detail: "reconcile.begin")
                 let interruptedWithDates = await ChatStore.shared.interruptedSessionsWithTailDate()
+                CrashBreadcrumbs.record("active", detail: "reconcile.done n=\(interruptedWithDates.count)")
                 let interruptedSessions = Set(interruptedWithDates.keys)
                 // Exclude sessions that are actively streaming RIGHT NOW: a
                 // resumed/running session's DB tail still looks "interrupted"
@@ -561,6 +570,9 @@ struct MinisApp: App {
                     interruptedSessions.subtracting(activeNow),
                     entryDates: interruptedWithDates,
                     trigger: "launch-or-foreground")
+                // [T-crash-breadcrumbs] 985 死在「中断扫描 → 模型索引建完」之后，
+                // 没有栈。这两行让下一次的 crumbs 能指出最后走到哪一步。
+                CrashBreadcrumbs.record("active", detail: "badge.reconciled")
                 ISHKernel.shared.refreshDns()
 
                 #if DEBUG
