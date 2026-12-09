@@ -1077,7 +1077,7 @@ final class CrashReporter: NSObject, MXMetricManagerSubscriber {
         let crumbsFiles = CrashBreadcrumbs.previousRunFiles()
         var crumbsText = ""
         for path in crumbsFiles.prefix(2) {
-            let rendered = CrashBreadcrumbs.renderFileAtPath(path)
+            let rendered = CrashBreadcrumbs.renderFile(atPath: path)
             if !rendered.isEmpty {
                 crumbsText += "== \((path as NSString).lastPathComponent) ==\n" + rendered
             }
