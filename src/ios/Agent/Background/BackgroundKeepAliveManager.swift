@@ -2286,13 +2286,20 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         continuedPendingId = nil
         let callbacks = continuedEndCallbacks
         continuedEndCallbacks = []
-        guard #available(iOS 26.0, *), let task = continuedTask as? BGContinuedProcessingTask else { return }
+        // [T-continued-leg-status] 状态先落，不管任务对象在不在。任务在 started
+        // 回调之前就不存在（注册/提交失败、started 前过期）时，旧写法在这里
+        // return：continuedLegStatus 停在 .starting，之后 evaluate 又被
+        // continuedUnavailableThisRun 挡住，设置页整轮显示「Starting…」。
+        continuedLegStatus = success ? .off : .failed(reason)
+        guard #available(iOS 26.0, *), let task = continuedTask as? BGContinuedProcessingTask else {
+            logger.info("[BKA][Continued] COMPLETED without live task success=\(success) reason=\(reason) busy=\(continuedBusy)")
+            return
+        }
         continuedTask = nil
         task.progress.completedUnitCount = task.progress.totalUnitCount
         task.setTaskCompleted(success: success)
         continuedHandlerHold?.signal()
         continuedHandlerHold = nil
-        continuedLegStatus = success ? .off : .failed(reason)
         logger.info("[BKA][Continued] COMPLETED success=\(success) reason=\(reason) busy=\(continuedBusy) callbacks=\(callbacks.count)")
         if continuedBusy { callbacks.forEach { $0() } }
     }

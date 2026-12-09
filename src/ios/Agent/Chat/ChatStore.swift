@@ -2577,17 +2577,29 @@ actor ChatStore {
     func sessionCount(forPersonaId personaId: String) -> Int {
         var stmt: OpaquePointer?
         // 与 deleteSessions 对齐：它跳过 id 为空的坏行，这里也不把坏行算进条数。
-        let sql = "SELECT COUNT(*) FROM sessions WHERE (persona_id IS ?1 OR (persona_id IS NULL AND ?2 = '\(PersonaStore.defaultPersonaID)')) AND id IS NOT NULL AND id <> ''"
-        var count = 0
+        let sql = "SELECT id FROM sessions WHERE (persona_id IS ?1 OR (persona_id IS NULL AND ?2 = '\(PersonaStore.defaultPersonaID)')) AND id IS NOT NULL AND id <> ''"
+        var ids = Set<String>()
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             sqlite3_bind_text(stmt, 1, (personaId as NSString).utf8String, -1, nil)
             sqlite3_bind_text(stmt, 2, (personaId as NSString).utf8String, -1, nil)
-            if sqlite3_step(stmt) == SQLITE_ROW {
-                count = Int(sqlite3_column_int(stmt, 0))
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                if let c = sqlite3_column_text(stmt, 0) {
+                    let id = String(cString: c)
+                    if !id.isEmpty { ids.insert(id) }
+                }
             }
         }
         sqlite3_finalize(stmt)
-        return count
+        // [T-persona-delete-count-cascade] deleteSession 会递归级联删掉子会话
+        // （子会话的 persona_id 可能为空或属别人设，不在上面的查询里）。
+        // 计数必须把会被一起删掉的那些也算上，否则确认框的 N 比实际删除少。
+        var pending = Array(ids)
+        while let parent = pending.popLast() {
+            for child in childSessionIds(of: parent) where ids.insert(child).inserted {
+                pending.append(child)
+            }
+        }
+        return ids.count
     }
 
     /// ［persona］删人设时级联删它的全部会话（对标 Kelivo
@@ -6021,6 +6033,10 @@ extension ChatStore {
                         modelId: String? = nil, modelDisplayName: String? = nil,
                         providerType: String? = nil, providerInstanceId: String? = nil,
                         errorInfo: String? = nil,
+                        // [T-backup-draft-interrupted] 未写完的草稿行靠这一列
+                        // 保命：不恢复它，备份还原后草稿变「已完成」，Resume
+                        // 入口直接消失。老包没有这个字段，默认 0 兼容。
+                        interrupted: Int = 0,
                         overwrite: Bool = false) -> RestoreOutcome {
         var exists = false
         var stmt: OpaquePointer?
@@ -6051,8 +6067,9 @@ extension ChatStore {
             INSERT OR REPLACE INTO messages
               (id, session_id, role, parts_json, created_at, token_usage, sort_order,
                reasoning_content, stream_interrupt_count, updated_at, part_flags,
-               model_id, model_display_name, provider_type, provider_instance_id, error_info)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \(Self.partFlagsSQLExpr("?4")), ?, ?, ?, ?, ?)
+               model_id, model_display_name, provider_type, provider_instance_id, error_info,
+               interrupted)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, \(Self.partFlagsSQLExpr("?4")), ?, ?, ?, ?, ?, ?)
             """
         var ins: OpaquePointer?
         var outcome: RestoreOutcome = localUpdated == nil ? .inserted : .updated
@@ -6072,6 +6089,7 @@ extension ChatStore {
             bindText(ins, 13, providerType)
             bindText(ins, 14, providerInstanceId)
             bindText(ins, 15, errorInfo)
+            sqlite3_bind_int(ins, 16, Int32(interrupted))
             if sqlite3_step(ins) != SQLITE_DONE {
                 logger.warning("[Restore] message insert failed id=\(id.prefix(8)): \(String(cString: sqlite3_errmsg(db)))")
                 outcome = .skippedNoParent

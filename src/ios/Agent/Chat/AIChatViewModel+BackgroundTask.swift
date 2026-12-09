@@ -569,11 +569,6 @@ extension AIChatViewModel {
         // be classified as a background suspension and its real error hidden.
         lastStreamActivityAt = nil
         currentRunAssistantId = nil
-        // [T-turn-scoped-suspension] A new turn must not inherit the previous
-        // turn's last text timestamp: zero output in this turn would otherwise
-        // be classified as a background suspension and its real error hidden.
-        lastStreamActivityAt = nil
-        currentRunAssistantId = nil
     }
 
     // MARK: - [T-bka-bg-resume] 第二道防线：挂起致死自动续写
@@ -597,6 +592,10 @@ extension AIChatViewModel {
         // turn as a suspension and hide its real error.
         if let turnStart = lastTurnStartAt,
            segmentEnd < turnStart || lastDelta < turnStart { return false }
+        // [T-stream-activity-any-delta] 零产出的真错误不许被归成挂起藏掉：
+        // 这一轮连一段可见文字/思考/工具块都没有，就不是「被系统挂起」，
+        // 原样报错让她看见。
+        guard currentTurnHasVisibleOutput() else { return false }
         var code: Int?
         if let llm = error as? LLMError, case .networkError(let underlying) = llm {
             let ns = underlying as NSError

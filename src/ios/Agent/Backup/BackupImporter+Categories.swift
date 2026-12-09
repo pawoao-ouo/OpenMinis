@@ -415,6 +415,9 @@ extension BackupImporter {
                 providerType: msg.providerType,
                 providerInstanceId: msg.providerInstanceId,
                 errorInfo: msg.errorInfo,
+                // [T-backup-draft-interrupted] 备份里的草稿标记原样写回；
+                // 老包解出来是 nil，按 0（已完成）处理。
+                interrupted: msg.interrupted ?? 0,
                 overwrite: overwrite)
             switch outcome {
             case .inserted: report.imported += 1

@@ -748,6 +748,9 @@ extension AIChatViewModel {
                 let shouldScroll = now.timeIntervalSince(lastToolInputScroll) >= 0.10
                 if shouldScroll { lastToolInputScroll = now }
                 await MainActor.run {
+                    // [T-stream-activity-any-delta] 工具调用在流参数也是产出：
+                    // 纯工具轮次的挂起不能被当成零产出丢掉。
+                    self.lastStreamActivityAt = now
                     if let kindUpdate { blk.kind = kindUpdate }
                     let hadSummary = blk.toolSummary != nil
                     // Only overwrite the preview content when we have an
@@ -927,12 +930,16 @@ extension AIChatViewModel {
                     result.thinkingText = ""
                 }
                 result.thinkingText += text
+                let thinkNow = Date()
                 // Append to the block's non-published buffer (O(1) for SwiftUI).
                 await MainActor.run {
                     guard msgIdx < self.messages.count,
                           let thinkIdx = currentThinkingBlockIdx,
                           thinkIdx < self.messages[msgIdx].blocks.count else { return }
                     self.messages[msgIdx].blocks[thinkIdx].appendThinkingDelta(text)
+                    // [T-stream-activity-any-delta] 思考也是这一轮的产出：纯 thinking
+                    // 轮次后台被杀后也要能被认成挂起，而不是当零产出的网络错。
+                    self.lastStreamActivityAt = thinkNow
                 }
                 // Throttled flush to @Published content — only fires
                 // objectWillChange when we actually push to `content`. The
@@ -941,7 +948,6 @@ extension AIChatViewModel {
                 // AssistantBlock.thinkingFlushTiers) so long thinking streams
                 // trigger proportionally fewer body re-evals + scrollTos in
                 // the expanded view. `.done` still force-flushes the tail.
-                let thinkNow = Date()
                 let flushInterval = AssistantBlock.thinkingFlushInterval(forLength: result.thinkingText.count)
                 if thinkNow.timeIntervalSince(lastThinkingDeltaFlush) >= flushInterval {
                     lastThinkingDeltaFlush = thinkNow

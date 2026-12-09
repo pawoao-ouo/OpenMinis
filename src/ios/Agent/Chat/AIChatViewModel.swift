@@ -6027,7 +6027,9 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         return runGeneration
     }
 
-    private func currentTurnHasVisibleOutput() -> Bool {
+    /// [T-stream-activity-any-delta] 内部可见（同模块的 BackgroundTask 扩展要用来
+    /// 判定「零产出」，private 跨文件看不到）。
+    func currentTurnHasVisibleOutput() -> Bool {
         guard let id = currentRunAssistantId,
               let msg = messages.first(where: { $0.id == id }) else { return false }
         return msg.blocks.contains { block in
@@ -6049,17 +6051,20 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// the assistant row this run actually created.
     func handleAgentLoopFailure(_ error: Error, context: String, runToken: UInt64) {
         let rawDesc = String(describing: error)
-        self.lastCaughtError = error
         logger.error("Agent loop error (\(context)): \(rawDesc)")
         if let llmErr = error as? LLMError {
             logger.error("Agent loop LLMError detail (\(context)): \(llmErr.errorDescription ?? "nil")")
         }
-        if self.userDidCancel {
-            self.finishStoppedTurn()
+        // [T-stop-per-run] 先认轮次：过期任务晚到的错误可能撞上新一轮刚点的
+        // Stop（userDidCancel=true），旧顺序先查全局标志，会把新一轮的 Stop
+        // 消费掉、再把新一轮误判成系统取消。过期就是过期，什么都不碰。
+        guard runToken == self.runGeneration else {
+            logger.info("⏹️ \(context): superseded run ended after a newer turn started — leaving new rows and Stop flag alone")
             return
         }
-        guard runToken == self.runGeneration else {
-            logger.info("⏹️ \(context): superseded run ended after a newer turn started — leaving new rows alone")
+        // 只有当前轮次才登记错误：过期轮的晚到错误不能留给新一轮的收尾去消费。
+        self.lastCaughtError = error
+        if self.userDidCancel {
             self.finishStoppedTurn()
             return
         }
@@ -6082,11 +6087,12 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// else with zero output is a system-side cancellation the user must see.
     func handleAgentLoopCancellation(context: String, runToken: UInt64) {
         logger.info("Agent loop cancelled (\(context))")
-        if self.userDidCancel {
-            self.finishStoppedTurn()
+        // [T-stop-per-run] 同样先认轮次：过期任务不许消费新一轮的 Stop 标志。
+        guard runToken == self.runGeneration else {
+            logger.info("⏹️ \(context): superseded cancellation — leaving new turn's Stop flag alone")
             return
         }
-        guard runToken == self.runGeneration else {
+        if self.userDidCancel {
             self.finishStoppedTurn()
             return
         }
