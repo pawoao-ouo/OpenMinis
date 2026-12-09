@@ -53,6 +53,126 @@ private final class CachedViewModel: ObservableObject {
     }
 }
 
+// MARK: - Error Banner (extracted)
+
+/// [redo-948 #3 / stack-overflow] 顶部错误横幅，整块从 `AIChatView.body` 里搬出来。
+///
+/// 为什么非搬不可：991 的崩溃是 `Thread stack size exceeded`，297 帧里 110 帧在
+/// 解码泛型类型名。`AIChatView.body` 本就是个巨型泛型表达式，横幅内联在里面时
+/// （按钮 + 闭包 + 图像 + 修饰符链）把嵌套深度顶过了线程栈。独立成 struct 后，
+/// body 里只剩 `AIChatErrorBanner(vm:error:)` 一行，深度回到 948 原样还留余量。
+///
+/// 行为与搬出前完全一致：只在该行真能重试时出 Retry、生成中不出、接手失败横幅
+/// 留着给一句 toast、长按复制、关闭按钮都不变。
+struct AIChatErrorBanner: View {
+    @ObservedObject var vm: AIChatViewModel
+    let error: String
+
+    /// retry() 真正会接手的那一行：最后一条非 QABubble 消息，而且必须是挂错的
+    /// assistant。横幅只按这条出 Retry，才不会「点了只关横幅什么都不跑」或
+    /// 「重跑一条无关回复」。
+    private var bannerRetryTarget: ChatMessage? {
+        guard let idx = vm.messages.lastIndex(where: { !$0.isQABubble }) else { return nil }
+        let msg = vm.messages[idx]
+        guard msg.role == .assistant, msg.error != nil else { return nil }
+        return msg
+    }
+
+    var body: some View {
+        // [T-error-detail-visible issue #368] 和气泡同一条：8 行、顶部对齐。
+        // 群组失败把上游原因放在最后一行的位置，2 行永远看不到它。
+        HStack(alignment: .top, spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .font(.caption)
+                .foregroundStyle(ChatColors.destructive)
+            Text(error)
+                .font(.caption)
+                .foregroundStyle(ChatColors.destructive)
+                .lineLimit(8)
+                .fixedSize(horizontal: false, vertical: true)
+                .textSelection(.enabled)
+            Spacer()
+            // 两个按钮各自独立成 struct：横幅自己的 body 也必须保持浅，
+            // 否则只是把爆栈从 AIChatView.body 挪到横幅的 body 上。
+            AIChatBannerRetryButton(vm: vm, target: bannerRetryTarget)
+            AIChatBannerDismissButton(vm: vm)
+        }
+        .contentShape(Rectangle())
+        .onLongPressGesture {
+            // [P-26] 长按复制原来只有触觉反馈，没有视觉提示，旁白也不知道。
+            copyError()
+        }
+        .accessibilityHint(Text("Long press to copy this error", comment: "VoiceOver hint for the error banner"))
+        .accessibilityAction(named: Text("Copy error", comment: "VoiceOver action to copy the error text")) {
+            copyError()
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(ChatColors.destructive.opacity(0.12))
+    }
+
+    private func copyError() {
+        UIPasteboard.general.string = error
+        let generator = UINotificationFeedbackGenerator()
+        generator.notificationOccurred(.success)
+        MinisToast.show(AppLocalized("Copied"), systemImage: "doc.on.doc.fill")
+    }
+}
+
+/// 横幅上的 Retry：只在 `target` 非空、且当前没有在生成时出现。
+/// 独立 struct，避免按钮的 label 闭包把外层 body 的泛型深度顶上去。
+private struct AIChatBannerRetryButton: View {
+    @ObservedObject var vm: AIChatViewModel
+    let target: ChatMessage?
+
+    var body: some View {
+        if target != nil, !vm.isProcessing {
+            Button(action: retry) {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.caption.weight(.semibold))
+                    Text("Retry")
+                        .font(.caption.weight(.semibold))
+                }
+                .foregroundStyle(ChatColors.primaryText)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(ChatColors.primaryText.opacity(0.12))
+                .clipShape(Capsule())
+            }
+            .accessibilityLabel(Text("Retry"))
+        }
+    }
+
+    private func retry() {
+        if vm.retry() {
+            vm.errorMessage = nil
+            vm.forceScrollToBottom.send()
+        } else {
+            // 判定和点击之间状态变了：横幅留着，给一句反馈。
+            MinisToast.show(
+                AppLocalized("这条错误现在没法重试"),
+                systemImage: "exclamationmark.triangle"
+            )
+        }
+    }
+}
+
+/// 横幅右侧的关闭键。同样独立，保持横幅 body 浅。
+private struct AIChatBannerDismissButton: View {
+    @ObservedObject var vm: AIChatViewModel
+
+    var body: some View {
+        Button { vm.errorMessage = nil } label: {
+            Image(systemName: "xmark")
+                .font(.caption)
+                .foregroundStyle(ChatColors.secondaryText)
+        }
+        // [T-ios-voiceover-labels] Otherwise announced as "xmark".
+        .accessibilityLabel(Text("Dismiss error", comment: "VoiceOver label for the button that dismisses the error banner"))
+    }
+}
+
 // MARK: - Color Palette (clean light theme)
 
 @MainActor
@@ -627,7 +747,10 @@ struct AIChatView: View {
                 .safeAreaInset(edge: .top, spacing: 0) {
                     // Error banner
                     if let error = vm.errorMessage {
-                        errorBanner(error)
+                        // [redo-948 #3 / stack-overflow] 整块横幅抽成独立 View：
+                        // AIChatView.body 只留这一行。内联在 body 里时，泛型类型
+                        // 嵌套过深，Swift 运行时解码类型名递归爆栈（991 ips 崩点）。
+                        AIChatErrorBanner(vm: vm, error: error)
                     }
                     // Transient notice (e.g. request-level image budget
                     // elision). Auto-dismisses after ~4s.
@@ -2501,88 +2624,6 @@ struct AIChatView: View {
         }
     }
 
-    // MARK: - Error Banner
-
-    /// [redo-948 #3] retry() 真正会接手的那一行：最后一条非 QABubble 消息，
-    /// 而且必须是挂错的 assistant。横幅只按这条出 Retry，才不会出现
-    /// 「点了只关横幅什么都不跑」或「重跑一条无关回复」。
-    private var bannerRetryTarget: ChatMessage? {
-        guard let idx = vm.messages.lastIndex(where: { !$0.isQABubble }) else { return nil }
-        let msg = vm.messages[idx]
-        guard msg.role == .assistant, msg.error != nil else { return nil }
-        return msg
-    }
-
-    private func errorBanner(_ error: String) -> some View {
-        // [T-error-detail-visible issue #368] 和气泡同一条：8 行、顶部对齐。
-        // 群组失败把上游原因放在最后一行的位置，2 行永远看不到它。
-        HStack(alignment: .top, spacing: 6) {
-            Image(systemName: "exclamationmark.triangle.fill")
-                .font(.caption)
-                .foregroundStyle(ChatColors.destructive)
-            Text(error)
-                .font(.caption)
-                .foregroundStyle(ChatColors.destructive)
-                .lineLimit(8)
-                .fixedSize(horizontal: false, vertical: true)
-                .textSelection(.enabled)
-            Spacer()
-            // [redo-948 #3] 只在 retry() 真会接手的那一行上出按钮：生成中不出
-            // （retry 会直接拒绝），接手失败横幅留着，只有真接手了才撤横幅。
-            // 以前是「任意一条带 error 就显示」，点一下先清横幅、再调一个直接
-            // 返回的 retry —— 什么都没跑。
-            if bannerRetryTarget != nil, !vm.isProcessing {
-                Button {
-                    if vm.retry() {
-                        vm.errorMessage = nil
-                        vm.forceScrollToBottom.send()
-                    } else {
-                        // 判定和点击之间状态变了：横幅留着，给一句反馈。
-                        MinisToast.show(
-                            AppLocalized("这条错误现在没法重试"),
-                            systemImage: "exclamationmark.triangle"
-                        )
-                    }
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.caption.weight(.semibold))
-                        Text("Retry")
-                            .font(.caption.weight(.semibold))
-                    }
-                    .foregroundStyle(ChatColors.primaryText)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4)
-                    .background(ChatColors.primaryText.opacity(0.12))
-                    .clipShape(Capsule())
-                }
-                .accessibilityLabel(Text("Retry"))
-            }
-            Button { vm.errorMessage = nil } label: {
-                Image(systemName: "xmark")
-                    .font(.caption)
-                    .foregroundStyle(ChatColors.secondaryText)
-            }
-            // [T-ios-voiceover-labels] Otherwise announced as "xmark".
-            .accessibilityLabel(Text("Dismiss error", comment: "VoiceOver label for the button that dismisses the error banner"))
-        }
-        .contentShape(Rectangle())
-        .onLongPressGesture {
-            // [P-26] 长按复制原来只有触觉反馈，没有视觉提示，旁白也不知道。
-            UIPasteboard.general.string = error
-            let generator = UINotificationFeedbackGenerator()
-            generator.notificationOccurred(.success)
-            MinisToast.show(AppLocalized("Copied"), systemImage: "doc.on.doc.fill")
-        }
-        .accessibilityHint(Text("Long press to copy this error", comment: "VoiceOver hint for the error banner"))
-        .accessibilityAction(named: Text("Copy error", comment: "VoiceOver action to copy the error text")) {
-            UIPasteboard.general.string = error
-            MinisToast.show(AppLocalized("Copied"), systemImage: "doc.on.doc.fill")
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 8)
-        .background(ChatColors.destructive.opacity(0.12))
-    }
 
     #if DEBUG
     /// Build a JSON representation of the full agent conversation history and copy it.
