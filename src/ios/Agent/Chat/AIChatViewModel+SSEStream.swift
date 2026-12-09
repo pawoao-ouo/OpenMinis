@@ -748,6 +748,9 @@ extension AIChatViewModel {
                 let shouldScroll = now.timeIntervalSince(lastToolInputScroll) >= 0.10
                 if shouldScroll { lastToolInputScroll = now }
                 await MainActor.run {
+                    // [redo-948 #8] 工具调用在流参数也是产出：纯工具轮次被后台
+                    // 挂起杀掉后不能被当成零产出、把真错误藏掉。
+                    self.lastStreamActivityAt = now
                     if let kindUpdate { blk.kind = kindUpdate }
                     let hadSummary = blk.toolSummary != nil
                     // Only overwrite the preview content when we have an
@@ -927,12 +930,16 @@ extension AIChatViewModel {
                     result.thinkingText = ""
                 }
                 result.thinkingText += text
+                let thinkArrivedAt = Date()
                 // Append to the block's non-published buffer (O(1) for SwiftUI).
                 await MainActor.run {
                     guard msgIdx < self.messages.count,
                           let thinkIdx = currentThinkingBlockIdx,
                           thinkIdx < self.messages[msgIdx].blocks.count else { return }
                     self.messages[msgIdx].blocks[thinkIdx].appendThinkingDelta(text)
+                    // [redo-948 #8] 思考也是这一轮的产出：纯 thinking 轮次后台
+                    // 被杀后要能被认成挂起，而不是当零产出的网络错。
+                    self.lastStreamActivityAt = thinkArrivedAt
                 }
                 // Throttled flush to @Published content — only fires
                 // objectWillChange when we actually push to `content`. The

@@ -12,6 +12,9 @@ struct PersonaListSheet: View {
     @State private var newName = ""
     @State private var showNewAlert = false
     @State private var deleteTarget: Persona?
+    /// [redo-948 #4] 确认框要写清会级联删掉几个会话，跟通讯录左滑、详情页
+    /// 同一套计数口径（含老数据 NULL 归默认人设、含子会话）。
+    @State private var deleteSessionCount = 0
 
     var body: some View {
         NavigationStack {
@@ -55,7 +58,15 @@ struct PersonaListSheet: View {
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
                         if !persona.isBuiltIn {
                             Button(role: .destructive) {
-                                deleteTarget = persona
+                                // [redo-948 #4] 先数清会被级联删掉的会话，数完再弹
+                                // 确认；确认前不碰任何人设/会话。
+                                Task {
+                                    let n = await ChatStore.shared.sessionCount(forPersonaId: persona.id)
+                                    await MainActor.run {
+                                        deleteSessionCount = n
+                                        deleteTarget = persona
+                                    }
+                                }
                             } label: {
                                 Label("删除", systemImage: "trash.fill")
                             }
@@ -85,7 +96,14 @@ struct PersonaListSheet: View {
                         }
                         if !persona.isBuiltIn && store.chatSelectablePersonas.count > 1 {
                             Button(role: .destructive) {
-                                deleteTarget = persona
+                                // [redo-948 #4] 和左滑同一条：先数再问。
+                                Task {
+                                    let n = await ChatStore.shared.sessionCount(forPersonaId: persona.id)
+                                    await MainActor.run {
+                                        deleteSessionCount = n
+                                        deleteTarget = persona
+                                    }
+                                }
                             } label: {
                                 Label("删除", systemImage: "trash.fill")
                             }
@@ -125,7 +143,9 @@ struct PersonaListSheet: View {
                     deleteTarget = nil
                 }
             } message: {
-                Text("「\(deleteTarget?.name ?? "")」的聊天记录和记忆会一起删掉，这个删了就回不来了。")
+                // [redo-948 #4] 原来只说聊天记录和记忆一起删，不写条数，和真正的
+                // 级联删除对不上。现在如实写清会删几个会话。
+                Text("「\(deleteTarget?.name ?? "")」的全部聊天记录（\(deleteSessionCount) 个会话）和专属记忆目录会一起删掉，无法撤销。")
             }
             .sheet(item: $editingPersona) { persona in
                 PersonaSettingsView(store: store, personaID: persona.id)

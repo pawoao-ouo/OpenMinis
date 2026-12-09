@@ -563,6 +563,8 @@ extension AIChatViewModel {
         streamingDraftLastFlushAt = nil
         pendingBackgroundAutoResume = false
         lastCaughtError = nil
+        // [redo-948 #7] 新轮换行：上一轮的行 id 不能留给这一轮的 flush。
+        currentRunAssistantId = nil
     }
 
     // MARK: - [T-bka-bg-resume] 第二道防线：挂起致死自动续写
@@ -740,9 +742,14 @@ extension AIChatViewModel {
         guard !streamingDraftInFlight else { return }
         let now = Date()
         if !force, let last = streamingDraftLastFlushAt, now.timeIntervalSince(last) < 2.0 { return }
-        guard let msgIdx = messages.lastIndex(where: { $0.role == .assistant && $0.error == nil }),
-              msgIdx < messages.count else { return }
+        // [redo-948 #7] 只认这一轮的回复：currentRunAssistantId 在流式开始时就
+        // 记着当前轮的那条。以前取「最后一条没挂错的 assistant」，当前回复被标
+        // error 时会落到上一轮，切片插进旧回复，后半段还把 dbRowId /
+        // wasInterrupted 盖到旧消息上。没有身份就不写。
+        guard let runId = currentRunAssistantId,
+              let msgIdx = messages.firstIndex(where: { $0.id == runId }) else { return }
         let msg = messages[msgIdx]
+        guard msg.role == .assistant else { return }
         var dbParts: [ContentPart] = []
         var agentParts: [AgentContentPart] = []
         var reasoning: String?
@@ -776,6 +783,11 @@ extension AIChatViewModel {
             await ChatStore.shared.updateMessageDraft(
                 messageId: draftId, parts: dbParts,
                 reasoningContent: reasoning, interrupted: interrupted)
+            // [redo-948 #7] await 之后复查：会话或行换了就别再动状态。
+            guard sessionId == sid, messages.firstIndex(where: { $0.id == runId }) != nil else {
+                logger.warning("[DraftFlush] update landed but session/row changed during await sid=\(sid.prefix(8)) — no UI stamp")
+                return
+            }
             logger.debug("[DraftFlush] updated id=\(draftId.prefix(8)) parts=\(dbParts.count) reason=\(reason) interrupted=\(interrupted)")
             return
         }
@@ -788,9 +800,20 @@ extension AIChatViewModel {
             logger.error("[DraftFlush] buildRawMessage failed reason=\(reason)")
             return
         }
+        // [redo-948 #7] build 是 await：落盘前按 id 复查会话和行还在不在。
+        guard sessionId == sid, messages.firstIndex(where: { $0.id == runId }) != nil else {
+            logger.warning("[DraftFlush] dropped before append — session/row changed during build sid=\(sid.prefix(8))")
+            return
+        }
         let inserted = await ChatStore.shared.appendMessage(raw)
         guard inserted > 0 else {
             logger.error("[DraftFlush] append failed reason=\(reason)")
+            return
+        }
+        // [redo-948 #7] append 也是 await：写回 dbRowId / 中断标记前再查一次身份。
+        guard sessionId == sid,
+              let idxAfter = messages.firstIndex(where: { $0.id == runId }) else {
+            logger.warning("[DraftFlush] inserted id=\(raw.id.prefix(8)) but session/row changed during append — not stamping the UI row")
             return
         }
         streamingDraftRowId = raw.id
@@ -802,11 +825,9 @@ extension AIChatViewModel {
         // appended only at the end of the iteration, so "last assistant" is a
         // previous turn. The next assistant persist is the one that owns this
         // draft; persistAgentMessage finalizes this row then.
-        if msgIdx < messages.count {
-            messages[msgIdx].dbRowId = raw.id
-            messages[msgIdx].wasInterrupted = true
-            messages[msgIdx].interruptedByBackground = (interrupted == 2)
-        }
+        messages[idxAfter].dbRowId = raw.id
+        messages[idxAfter].wasInterrupted = true
+        messages[idxAfter].interruptedByBackground = (interrupted == 2)
         logger.info("[DraftFlush] INSERTED id=\(raw.id.prefix(8)) parts=\(dbParts.count) reason=\(reason) interrupted=\(interrupted)")
     }
 
