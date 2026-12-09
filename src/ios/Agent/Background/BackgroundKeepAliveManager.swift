@@ -443,7 +443,7 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
                 self.silentAudioReviveBackoffStep = 0
                 return
             }
-            self.logger.warning("[BKA][ReviveBackoff] step \(step) — keep-alive still dead, re-evaluating")
+            logger.warning("[BKA][ReviveBackoff] step \(step) — keep-alive still dead, re-evaluating")
             self.recordBKAEvent("ReviveBackoff(step=\(step))")
             // 激活重试还排着就交给它，别两条链一起抢 engine。
             if self.pendingActivationRetry == nil {
