@@ -1072,6 +1072,21 @@ final class CrashReporter: NSObject, MXMetricManagerSubscriber {
             report += crashStack + "\n"
         }
 
+        // [T-crash-breadcrumbs] 上次运行的面包屑：SIGKILL/信号死时 MetricKit
+        // 给不出栈，这一节是唯一能指出「死在哪一步」的东西（上游同款做法）。
+        let crumbsFiles = CrashBreadcrumbs.previousRunFiles()
+        var crumbsText = ""
+        for path in crumbsFiles.prefix(2) {
+            let rendered = CrashBreadcrumbs.renderFileAtPath(path)
+            if !rendered.isEmpty {
+                crumbsText += "== \((path as NSString).lastPathComponent) ==\n" + rendered
+            }
+        }
+        if !crumbsText.isEmpty {
+            report += "\n--- Previous Run Breadcrumbs ---\n"
+            report += crumbsText
+        }
+
         report += "\n--- MetricKit Call Stack ---\n"
         if let stack = callStack {
             report += stack + "\n"

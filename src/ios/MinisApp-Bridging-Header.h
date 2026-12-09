@@ -22,6 +22,11 @@
 // ISH Kernel Wrapper
 #import "ISHKernel.h"
 
+// [T-crash-breadcrumbs] mmap ring of what the app was doing before it died.
+// Ported from upstream: our CrashReporter cannot get a stack for a
+// signal/SIGKILL-style death, and this is what upstream uses for exactly that.
+#import "CrashBreadcrumbs.h"
+
 // ISH Shell Executor (pipe-based process execution)
 #import "ISHShellExecutor.h"
 
