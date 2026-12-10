@@ -3214,8 +3214,11 @@ actor ChatStore {
         // created_at, id) ordering used everywhere else. Correlated subquery on
         // sort_order is enough in practice; ties are vanishingly rare and a
         // mis-pick there only changes a transient badge, never data.
+        // [redo-948 #6] 也要读 interrupted：后台被杀时落盘的是纯文本草稿行，
+        // 没有任何 toolUse，只按 parts 判会把「没答完」当成已完成，列表就没
+        // 暂停徽标。这一列和 loadSession 的 lastEntry.isInterrupted 是同一份标记。
         let sql = """
-            SELECT m.session_id, m.role, m.parts_json, m.created_at
+            SELECT m.session_id, m.role, m.parts_json, m.created_at, m.interrupted
             FROM messages m
             WHERE m.sort_order = (
                 SELECT MAX(m2.sort_order) FROM messages m2 WHERE m2.session_id = m.session_id
@@ -3232,20 +3235,21 @@ actor ChatStore {
         var result: [String: Date] = [:]
         // A session can have >1 row sharing the max sort_order (tie); take the
         // last one seen, mirroring the ASC ordering's final element.
-        var lastBySession: [String: (role: MessageRole, parts: [ContentPart], createdAt: Double)] = [:]
+        var lastBySession: [String: (role: MessageRole, parts: [ContentPart], createdAt: Double, interrupted: Int)] = [:]
         while sqlite3_step(stmt) == SQLITE_ROW {
             let sid = String(cString: sqlite3_column_text(stmt, 0))
             let roleStr = String(cString: sqlite3_column_text(stmt, 1))
             let partsStr = String(cString: sqlite3_column_text(stmt, 2))
             let createdAt = sqlite3_column_double(stmt, 3)
+            let interrupted = Int(sqlite3_column_int(stmt, 4))
             guard let role = MessageRole(rawValue: roleStr) else { continue }
             let parts: [ContentPart] = partsStr.data(using: .utf8)
                 .flatMap { try? JSONDecoder().decode([ContentPart].self, from: $0) } ?? []
-            lastBySession[sid] = (role, parts, createdAt)
+            lastBySession[sid] = (role, parts, createdAt, interrupted)
         }
 
         for (sid, entry) in lastBySession {
-            if Self.isInterruptedTail(role: entry.role, parts: entry.parts) {
+            if Self.isInterruptedTail(role: entry.role, parts: entry.parts, interrupted: entry.interrupted) {
                 // created_at of 0 (or a garbage row) would read as 1970 and make
                 // the badge permanently stale rather than permanently fresh —
                 // the safe direction, but still wrong, so fall back to "now" and
@@ -3262,7 +3266,17 @@ actor ChatStore {
     /// [T-ios-session-paused-badge-hardkill] The interrupted-tail predicate,
     /// factored out so it stays identical to `loadSession`'s inline logic. Keep
     /// the two in sync if either changes.
-    static func isInterruptedTail(role: MessageRole, parts: [ContentPart]) -> Bool {
+    /// [redo-948 #6] 只回答「这条会话的尾行看起来是不是没答完」，专门给列表
+    /// 暂停徽标用。**刻意不采用 `recheckCanResumeFromHistory` 里那条
+    /// `isUnansweredUserTurn`**：它对任何普通 user 尾行都成立（恒真），抄过来
+    /// 等于给每条「用户说了话、还没等到回复」的会话都挂暂停徽标。
+    ///
+    /// 徽标与自动续写是两套判定，别混：
+    /// - 徽标（这里）：只看持久化的尾行形态，进程死了也还能算出来；
+    /// - 自动续写：只认进程内的挂起分类 `isBackgroundSuspensionError`
+    ///   （后台时长 + 本轮有产出 + 连接类错误码）。列表对账只写徽标状态，
+    ///   不触发任何续写。
+    static func isInterruptedTail(role: MessageRole, parts: [ContentPart], interrupted: Int = 0) -> Bool {
         if role == .user {
             let allToolResults = !parts.isEmpty && parts.allSatisfy {
                 if case .toolResult = $0 { return true }; return false
@@ -3276,6 +3290,10 @@ actor ChatStore {
             }()
             return allToolResults || isContinueMessage
         } else if role == .assistant {
+            // [redo-948 #6] 后台中断时落盘的草稿是纯文本行、没有 toolUse，
+            // 光看 parts 会漏。interrupted 列跟 loadSession 的
+            // lastEntry.isInterrupted 是同一份标记。
+            if interrupted != 0 { return true }
             return parts.contains {
                 if case .toolUse = $0 { return true }; return false
             }
