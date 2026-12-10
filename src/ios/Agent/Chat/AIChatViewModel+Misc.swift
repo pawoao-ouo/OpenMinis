@@ -32,6 +32,15 @@ extension AIChatViewModel {
                     let installElapsed = (CFAbsoluteTimeGetCurrent() - installStart) * 1000
                     logger.info("[KernelBoot] installIfNeeded: \(String(format: "%.1f", installElapsed))ms")
 
+                    // [T-ish-meta-dead-entry-reconcile] 内核启动前先跟磁盘对一遍账：
+                    // 登记表里记着、data/ 下已经没有的路径（死条目）会让 guest 里
+                    // mkdir 报 File exists、rm 报 No such file，模型只能自己绕。
+                    // 放在 boot 之前是因为此刻 meta.db 没有被别的 sqlite 连接占着。
+                    let reconcileStart = CFAbsoluteTimeGetCurrent()
+                    let pruned = RootfsManager.shared.reconcileFakefsDeadEntries()
+                    let reconcileMs = (CFAbsoluteTimeGetCurrent() - reconcileStart) * 1000
+                    logger.info("[KernelBoot] meta.db reconcile: \(pruned) dead entries pruned in \(String(format: "%.1f", reconcileMs))ms")
+
                     let kernelStart = CFAbsoluteTimeGetCurrent()
                     let rootPath = RootfsManager.shared.rootfsPath.path
                     let err = ISHKernel.shared.boot(withRootPath: rootPath)
