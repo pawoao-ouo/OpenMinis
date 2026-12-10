@@ -1,6 +1,5 @@
 import ActivityKit
 import AVFoundation
-import BackgroundTasks
 import Combine
 import CoreLocation
 import Foundation
@@ -305,29 +304,19 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
     private var lastSilentAudioRestartAt: Date?
 
     // MARK: - Continued processing (iOS 26+) [T-bka-continued-processing]
-    /// Running BGContinuedProcessingTask (iOS 26+), stored as Any so this
-    /// property needs no availability. It is a SUPPLEMENT: silent audio and
-    /// location remain the primary legs.
-    private var continuedTask: Any?
-    /// Submitted, not yet started.
-    private var continuedPendingId: String?
-    private var continuedProgressTimer: Timer?
-    /// Held open until setTaskCompleted; the BGTaskScheduler handler thread
-    /// waits on it so the launch handler doesn't return mid-task.
-    private var continuedHandlerHold: DispatchSemaphore?
-    /// This run's task could not be submitted / expired: don't ask again until
-    /// the next run (busy goes false → true).
+    /// [redo-948 #2 / 死代码清理] 这条腿已整体停用，`continuedTask` /
+    /// `continuedPendingId` / `continuedProgressTimer` / `continuedHandlerHold`
+    /// / `continuedAwaitingForeground` 只被已删除的提交路径用过，一并删掉。
+    /// 保留的是「一次进程只记一条停用日志」的闸和调用方的查询口径。
     private var continuedUnavailableThisRun = false
-    /// Submission was skipped only because the app wasn't foreground (iOS
-    /// refuses it there); ask again when the app becomes active.
-    private var continuedAwaitingForeground = false
     /// Whether any chat session is busy (the "run" the task follows).
     private var continuedBusy = false
     /// One-shot callbacks for when the task ends while the run is still busy.
     /// AIChatViewModel uses this to take a fresh finite task after ending its
     /// expiring one (see its expiry handler's `.endOnly` branch).
     private var continuedEndCallbacks: [() -> Void] = []
-    var continuedTaskRunning: Bool { continuedTask != nil }
+    /// 这条腿停用后永远没有在跑的笔记任务；保留 API 供调用方查询。
+    var continuedTaskRunning: Bool { false }
     func onContinuedTaskEndedMidRun(_ body: @escaping () -> Void) {
         continuedEndCallbacks.append(body)
     }
@@ -336,35 +325,25 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
     /// submit/register failure used to be only a log line, so the settings
     /// switch looked on while the leg had silently fallen back. The Settings
     /// row renders this; failure is shown in red.
+    /// [redo-948 #2 / 死代码清理] 这条腿已整体停用，状态只剩两种可能：
+    /// 没在跑（off）和「这个构建里不可用」。原来的 starting /
+    /// waitingForForeground / active / failed 只有被删掉的提交路径才会产出，
+    /// 留着就是一组永远到不了的分支（也留不下「误调用写死标识符」的入口）。
     enum ContinuedLegStatus: Equatable {
         case off
-        case waitingForForeground
-        case starting
-        case active
-        case failed(String)
         /// [redo-948 #2] 这条腿已停用：on-device bundle id 不是它写死前缀的
         /// 构建（重签改 id 的安装包）注册永远不会成功，如实报「不可用」。
         case unavailable
     }
     @Published private(set) var continuedLegStatus: ContinuedLegStatus = .off
     var continuedLegStatusIsFailure: Bool {
-        switch continuedLegStatus {
-        case .failed, .unavailable: return true
-        default: return false
-        }
-    }
-    var continuedLegStatusIsActive: Bool {
-        if case .active = continuedLegStatus { return true }
+        if case .unavailable = continuedLegStatus { return true }
         return false
     }
+    var continuedLegStatusIsActive: Bool { false }
     var continuedLegStatusText: String {
         switch continuedLegStatus {
         case .off: return AppLocalized("Off")
-        case .waitingForForeground: return AppLocalized("Waiting for foreground")
-        case .starting: return AppLocalized("Starting…")
-        case .active: return AppLocalized("Active")
-        case .failed(let reason):
-            return String(format: AppLocalized("Not active — %@"), reason)
         case .unavailable:
             return AppLocalized("Not available in this build")
         }
@@ -1203,7 +1182,6 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         let busy = !sessions.isEmpty
         if busy != continuedBusy {
             continuedBusy = busy
-            if !busy { continuedAwaitingForeground = false }
             if busy { continuedUnavailableThisRun = false }
         }
         // [T-ios-log-noise-reduction] INFO→DEBUG: reevaluate runs on every
@@ -2171,15 +2149,6 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
 
     // MARK: - Continued processing (iOS 26+) [T-bka-continued-processing]
 
-    private func continuedCardText() -> (title: String, subtitle: String) {
-        let n = max(1, SessionActivityTracker.shared.activeSessions.count)
-        let title = AppLocalized("Minis is Processing…")
-        let subtitle = n == 1
-            ? AppLocalized("1 session running, please don't stop")
-            : String(format: AppLocalized("%lld sessions running, please don't stop"), n)
-        return (title, subtitle)
-    }
-
     /// Submit / keep / finish the iOS 26 continued-processing task. It is a
     /// SUPPLEMENT: silent audio and location remain untouched; this only adds
     /// another assertion while the user opted in and a run is active.
@@ -2201,138 +2170,13 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
         logger.info("[BKA][Continued] leg disabled — not registering or submitting (caller=\(caller))")
     }
 
-    /// 旧实现留档：停用前的完整逻辑原样留在下面，不参与编译路径。
-    /// 以后要恢复必须同时做到两件事——Info.plist 能登记运行时拼出的标识符、
-    /// 且 register 失败绝不影响 App 状态。
-    @available(*, deprecated, message: "leg disabled; kept for reference")
-    private func unusedLegacyEvaluateContinuedProcessing(caller: String) {
-        guard #available(iOS 26.0, *) else { return }
-        if ProcessInfo.processInfo.isiOSAppOnMac || ProcessInfo.processInfo.isMacCatalystApp { return }
-        // Master switch OFF means "really no keep-alive": the continued task is
-        // a SUPPLEMENT to the existing legs, never a way to bypass the switch.
-        guard enhancedBackgroundEnabled, continuedProcessingPreferred, continuedBusy else {
-            continuedLegStatus = .off
-            finishContinuedTask(success: true, reason: "\(caller) not wanted")
-            return
-        }
-        guard continuedTask == nil, continuedPendingId == nil,
-              !continuedUnavailableThisRun else { return }
-        guard UIApplication.shared.applicationState == .active else {
-            if !continuedAwaitingForeground {
-                logger.info("[BKA][Continued] not submitted (caller=\(caller)) — app not active; retry on foreground")
-            }
-            continuedAwaitingForeground = true
-            continuedLegStatus = .waitingForForeground
-            return
-        }
-        continuedAwaitingForeground = false
-        continuedLegStatus = .starting
-        submitContinuedTask(caller: caller)
-    }
-
-    @available(iOS 26.0, *)
-    private func submitContinuedTask(caller: String) {
-        // A fresh identifier per request: registering the same id twice kills
-        // the app. The Info.plist permits `com.openminis.clone.continued.*`.
-        let id = "com.openminis.clone.continued." + UUID().uuidString.prefix(8)
-        let registered = BGTaskScheduler.shared.register(forTaskWithIdentifier: id, using: nil) { [weak self] task in
-            guard let task = task as? BGContinuedProcessingTask else {
-                task.setTaskCompleted(success: false)
-                return
-            }
-            task.expirationHandler = {
-                NSLog("[BKA][Continued] expiration handler id=%@", id)
-                Task { @MainActor [weak self] in self?.continuedTaskExpired(id: id) }
-            }
-            let hold = DispatchSemaphore(value: 0)
-            Task { @MainActor [weak self] in
-                self?.continuedTaskStarted(task, id: id, hold: hold)
-            }
-            // Keep the launch handler alive for the duration of the task.
-            hold.wait()
-        }
-        guard registered else {
-            logger.warning("[BKA][Continued] register FAILED id=\(id) — check BGTaskSchedulerPermittedIdentifiers")
-            continuedUnavailableThisRun = true
-            continuedLegStatus = .failed(AppLocalized("registration failed (Info.plist identifier?)"))
-            return
-        }
-        let card = continuedCardText()
-        let request = BGContinuedProcessingTaskRequest(identifier: id, title: card.title, subtitle: card.subtitle)
-        request.strategy = .fail
-        do {
-            try BGTaskScheduler.shared.submit(request)
-            continuedPendingId = id
-            continuedLegStatus = .starting
-            logger.info("[BKA][Continued] submitted id=\(id) caller=\(caller)")
-        } catch {
-            let ns = error as NSError
-            logger.warning("[BKA][Continued] submit FAILED id=\(id): \(ns.domain) \(ns.code) \(ns.localizedDescription) — legacy legs cover this run")
-            continuedUnavailableThisRun = true
-            continuedLegStatus = .failed("submit failed (code \(ns.code))")
-        }
-    }
-
-    @available(iOS 26.0, *)
-    private func continuedTaskStarted(_ task: BGContinuedProcessingTask, id: String, hold: DispatchSemaphore) {
-        guard continuedPendingId == id, continuedBusy else {
-            logger.info("[BKA][Continued] \(id) started after run ended — completing at once")
-            task.setTaskCompleted(success: true)
-            hold.signal()
-            return
-        }
-        continuedPendingId = nil
-        continuedTask = task
-        continuedHandlerHold = hold
-        continuedLegStatus = .active
-        task.progress.totalUnitCount = 100
-        task.progress.completedUnitCount = 0
-        logger.info("[BKA][Continued] STARTED id=\(id) appState=\(UIApplication.shared.applicationState.rawValue)")
-        continuedProgressTimer?.invalidate()
-        continuedProgressTimer = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: true) { [weak self] _ in
-            Task { @MainActor [weak self] in self?.tickContinuedProgress() }
-        }
-        RunLoop.current.add(continuedProgressTimer!, forMode: .common)
-    }
-
-    @available(iOS 26.0, *)
-    private func tickContinuedProgress() {
-        guard let task = continuedTask as? BGContinuedProcessingTask else { return }
-        let p = task.progress
-        // Unknown length: keep moving without ever reaching the end.
-        if p.totalUnitCount - p.completedUnitCount < 10 { p.totalUnitCount += 100 }
-        p.completedUnitCount += 1
-        let card = continuedCardText()
-        task.updateTitle(card.title, subtitle: card.subtitle)
-        if p.completedUnitCount % 5 == 0 {
-            logger.info("[BKA][Continued] tick \(p.completedUnitCount)/\(p.totalUnitCount) appState=\(UIApplication.shared.applicationState.rawValue) bgRemaining=\(Int(min(UIApplication.shared.backgroundTimeRemaining, 99999)))")
-        }
-    }
-
-    private func continuedTaskExpired(id: String) {
-        logger.warning("[BKA][Continued] EXPIRED id=\(id) (system expiry or Stop on the card)")
-        continuedUnavailableThisRun = true
-        finishContinuedTask(success: false, reason: "expired")
-    }
-
-    /// Finish the continued task (run ended / option turned off / expired) and
-    /// run the one-shot callbacks that let AIChatViewModel take a fresh finite
-    /// background task if the run is still going.
+    /// [redo-948 #2 / 死代码清理] 这条腿停用后不会再有任何在跑的笔记任务；
+    /// 收尾只剩「把状态钉成 off」这一件事。回调列表仍会清空——它们由已停用的
+    /// 路径注册，不会再有触发点。
     func finishContinuedTask(success: Bool, reason: String) {
-        continuedProgressTimer?.invalidate()
-        continuedProgressTimer = nil
-        continuedPendingId = nil
-        let callbacks = continuedEndCallbacks
         continuedEndCallbacks = []
-        guard #available(iOS 26.0, *), let task = continuedTask as? BGContinuedProcessingTask else { return }
-        continuedTask = nil
-        task.progress.completedUnitCount = task.progress.totalUnitCount
-        task.setTaskCompleted(success: success)
-        continuedHandlerHold?.signal()
-        continuedHandlerHold = nil
-        continuedLegStatus = success ? .off : .failed(reason)
-        logger.info("[BKA][Continued] COMPLETED success=\(success) reason=\(reason) busy=\(continuedBusy) callbacks=\(callbacks.count)")
-        if continuedBusy { callbacks.forEach { $0() } }
+        continuedLegStatus = .off
+        logger.info("[BKA][Continued] finish success=\(success) reason=\(reason) busy=\(continuedBusy) — leg disabled, no live task")
     }
 
 }

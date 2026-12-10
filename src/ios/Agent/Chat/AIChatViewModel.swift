@@ -2780,17 +2780,18 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
 
     // MARK: - Send Message
 
-    /// [T-composer-sticker-direct] 点一下表情包就直接发出去，不挂预览卡。
-    /// 只发这张贴纸本身：输入框里正在打的字留着当新草稿，不跟着一起发出去。
-    /// 编辑中点贴纸也不是提交编辑：先把编辑目标摘掉（字还留在框里当新草稿），
-    /// 再当一条新消息发——不然 send() 会把贴纸当成改好的旧消息去截断历史。
+    /// [T-composer-sticker-direct] 点一下表情包不直接发，先挂在输入栏，
+    /// 跟图片一样；发送时和正文一起出去。
+    /// 编辑中挂贴纸保留编辑态：贴纸跟着这次编辑一起发（见下面的说明）。
     /// 生成中点贴纸就排队，不等当前轮跑完。
     func sendSticker(_ sticker: StickerItem) {
         // [sticker-inline 12-03] 不再一按就发：先挂在输入栏，跟图片一样，
         // 她可以继续打字，发送时一起出去。真正发送时才记使用次数。
-        if editingMessageIndex != nil {
-            editingMessageIndex = nil
-        }
+        // [redo-948 #3-fix] 编辑中挂贴纸不再悄悄清掉编辑态。贴纸挂在
+        // `pendingSticker` 上，跟输入框里的草稿一起走 send()：send() 的编辑分支
+        // 会先截断到编辑点、再把「贴纸标签 + 正文」作为这条消息发出去，编辑本身
+        // 不丢。以前这里直接清 editingMessageIndex，等于用户正在改的那条被默默
+        // 放弃，再发就变成一条新消息。
         pendingSticker = sticker
     }
 

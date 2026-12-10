@@ -2676,14 +2676,17 @@ actor ChatStore {
     /// `parentId` — the one query every delete path uses to expand a
     /// user's selection to what really goes away.
     func childSessionIds(of parentId: String) -> [String] {
-        let sql = "SELECT id FROM sessions WHERE parent_session_id = ?"
+        // [redo-948 #5-fix] 和根查询一样过滤空 id：坏数据下 `id` 为空的行
+        // 计数会多算一条，而 deleteSession 那边跳过空 id 的行，两边对不上。
+        let sql = "SELECT id FROM sessions WHERE parent_session_id = ? AND id IS NOT NULL AND id <> ''"
         var stmt: OpaquePointer?
         var ids: [String] = []
         if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
             sqlite3_bind_text(stmt, 1, (parentId as NSString).utf8String, -1, nil)
             while sqlite3_step(stmt) == SQLITE_ROW {
                 if let c = sqlite3_column_text(stmt, 0) {
-                    ids.append(String(cString: c))
+                    let id = String(cString: c)
+                    if !id.isEmpty { ids.append(id) }
                 }
             }
         }

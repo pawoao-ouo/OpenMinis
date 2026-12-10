@@ -71,10 +71,19 @@ struct AIChatErrorBanner: View {
     /// retry() 真正会接手的那一行：最后一条非 QABubble 消息，而且必须是挂错的
     /// assistant。横幅只按这条出 Retry，才不会「点了只关横幅什么都不跑」或
     /// 「重跑一条无关回复」。
+    ///
+    /// [redo-948 #4-fix] 还要确认**这条横幅说的就是那一行的错误**。
+    /// `vm.errorMessage` 与「哪条回复挂了错」之前没有绑定：删消息失败、找不到
+    /// 历史这类非回合错误也会设 errorMessage，而只要记录末尾恰有一条挂错的
+    /// assistant，横幅就冒出 Retry，点了重跑的是那条无关回复。
+    /// 用文案相等把两者对上：回合失败的横幅文字与那一行的 `error` 是同一份
+    /// 字符串（reportTurnFailure 两边写同一个 displayDesc），非回合错误对不上。
+    /// 改动只在横幅内部，不碰 AIChatView.body。
     private var bannerRetryTarget: ChatMessage? {
         guard let idx = vm.messages.lastIndex(where: { !$0.isQABubble }) else { return nil }
         let msg = vm.messages[idx]
-        guard msg.role == .assistant, msg.error != nil else { return nil }
+        guard msg.role == .assistant, let rowError = msg.error else { return nil }
+        guard rowError == error else { return nil }
         return msg
     }
 
@@ -5313,7 +5322,12 @@ struct AIChatView: View {
         if showStickerPanel {
             closeComposerTray(focusKeyboard: false, animated: false)
         }
-        if !isVoiceOrigin, vm.tryExecuteInputAsSlashCommand() { return }
+        // [redo-948 #2-fix] 编辑态一律当普通消息发，不拦斜杠命令。编辑旧消息
+        // 把内容改成 /clear 这类命令名时，过完截断确认却执行了命令、编辑没发
+        // 出去 —— 用户以为在改这条消息，实际把整段截断后什么也没发。
+        // 非编辑态行为不变；语音听写那条 isVoiceOrigin 保护照旧在它前面。
+        let isEditing = vm.editingMessageIndex != nil
+        if !isVoiceOrigin, !isEditing, vm.tryExecuteInputAsSlashCommand() { return }
 
         minisLogger.info("🔑DRAFT performSend vm=\(vm.vmInstanceId) vm.sessionId=\(vm.sessionId ?? "nil") draftId=\(draftId ?? "nil") inputText='\(String(vm.inputText.prefix(50)))' isProcessing=\(vm.isProcessing)")
         // Keep SwiftUI focus when a hardware keyboard is connected — dropping
