@@ -170,12 +170,17 @@ extension AIChatViewModel {
         for path in MetaReconcileCore.candidatePaths(in: command) where !candidates.contains(path) {
             candidates.append(path)
         }
-        var healed = 0
-        for path in candidates {
-            if MetaReconcileCore.healIfDead(metaDBPath: metaDBPath, dataRoot: dataRoot, linuxPath: path) {
-                healed += 1
+        // 不在这条（主）线程上动 sqlite：连接设了 busy_timeout，meta.db 被
+        // 别人握着时这里会等最多几秒。主线程等 sqlite 就是把整个界面冻住。
+        let healed = await Task.detached(priority: .utility) { () -> Int in
+            var count = 0
+            for path in candidates {
+                if MetaReconcileCore.healIfDead(metaDBPath: metaDBPath, dataRoot: dataRoot, linuxPath: path) {
+                    count += 1
+                }
             }
-        }
+            return count
+        }.value
         guard healed > 0 else { return first }
 
         logger.info("[Reconcile] healed \(healed) dead meta.db entry(ies) after a failed command — retrying once")

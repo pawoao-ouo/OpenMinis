@@ -222,8 +222,9 @@ struct MetaReconcileCoreTests {
         for i in 0..<5 { register(lk.meta, "/lock/dead/\(i)") }
         var lockDB: OpaquePointer?
         sqlite3_open_v2(lk.meta, &lockDB, SQLITE_OPEN_READWRITE, nil)
-        // 拿独占锁：另一个连接这时 BEGIN IMMEDIATE 会拿不到锁
-        sqlite3_exec(lockDB, "BEGIN EXCLUSIVE", nil, nil, nil)
+        // 拿 RESERVED 锁（BEGIN IMMEDIATE）：别的连接还能读，但写事务拿不到锁。
+        // 用 EXCLUSIVE 的话连读都读不了，测的就不是「BEGIN 失败」而是「读失败」了。
+        sqlite3_exec(lockDB, "BEGIN IMMEDIATE", nil, nil, nil)
         let lkOutcome = MetaReconcileCore.reconcile(metaDBPath: lk.meta, dataRoot: lk.data)
         sqlite3_exec(lockDB, "COMMIT", nil, nil, nil)
         sqlite3_close(lockDB)

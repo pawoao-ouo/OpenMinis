@@ -147,7 +147,10 @@ enum MetaReconcileCore {
             log("[Reconcile] cannot read paths")
             return outcome
         }
-        while sqlite3_step(selectStmt) == SQLITE_ROW {
+        var stepRC: Int32 = SQLITE_ROW
+        while stepRC == SQLITE_ROW {
+            stepRC = sqlite3_step(selectStmt)
+            if stepRC != SQLITE_ROW { break }
             outcome.scanned += 1
             guard let path = readPath(selectStmt, 0) else { continue }
             let inode = sqlite3_column_int64(selectStmt, 1)
@@ -156,6 +159,14 @@ enum MetaReconcileCore {
             }
         }
         sqlite3_finalize(selectStmt)
+        // 读的时候被锁住（busy_timeout 等过了还是拿不到）不能当成「没有死条目」——
+        // 那等于把「没看清」报成「很干净」。如实说整批放弃。
+        guard stepRC == SQLITE_DONE else {
+            outcome.aborted = true
+            outcome.abortedReason = "read failed rc=\(stepRC)"
+            log("[Reconcile] ABORT — reading paths failed rc=\(stepRC); nothing pruned")
+            return outcome
+        }
 
         guard !dead.isEmpty else {
             log("[Reconcile] \(outcome.scanned) entries, no dead entries")
