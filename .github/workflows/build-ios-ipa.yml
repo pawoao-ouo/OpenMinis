@@ -105,6 +105,14 @@ jobs:
           # rotted sentence, so it ships with its own executable assertions
           # rather than an unrun file.
           /usr/bin/swift SkillDescriptionStaleTests.swift
+          # [T-ish-meta-dead-entry-reconcile] meta.db 对账：XCTest 那份在 CI 里
+          # 只编译不执行（原生依赖只有真机切片，模拟器链接不了），所以把同一份
+          # MetaReconcileCore 编成独立可执行文件在这里真跑。断言覆盖：只清真死的、
+          # 悬空软链与空目录保留、共享 inode 的 stats 不误删、BEGIN 失败如实报没清、
+          # 返回值是实际删掉的条数。
+          swiftc -O -o /tmp/meta-reconcile-tests \
+            ../../iSH/MetaReconcileCore.swift MetaReconcileCoreTests.swift
+          /tmp/meta-reconcile-tests
 
       - name: Archive OpenMinis clone app unsigned
         run: |

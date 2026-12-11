@@ -122,6 +122,78 @@ extension AIChatViewModel {
 
     /// Run `command` and, when a bash reminder applies, append it to the output
     /// per the §4.2 trigger rules (non-zero exit, OR any silent-class hit).
+    /// 跑一条命令；如果它撞上「登记表跟磁盘打架」，就地清掉那条死登记再重试一次。
+    ///
+    /// 为什么必须在客人这一层：`ensureFakefsMetadata` 里那条自愈只有 App 主动
+    /// 重新登记某个路径时才走到。客人 shell 里 `mkdir` 报 File exists、`rm` 报
+    /// No such file，是 guest 内核读 meta.db 时撞上的，App 那侧根本不在场——
+    /// 所以只能等命令跑完、看到失败输出，回头把死登记清掉，再跑一次。
+    ///
+    /// 只做一次重试：第二次还失败就是真失败（比如目录真有同名文件），
+    /// 把原样的输出交回去，不掩盖真实错误。
+    private func runWithDeadEntryHeal(
+        command: String,
+        sessionId sid: String,
+        timeout: TimeInterval,
+        lineCallback: @escaping (String) -> Void,
+        pidCallback: @escaping (Int32) -> Void
+    ) async throws -> ISHCommandResult {
+        let first = try await ISHExecutionCoordinator.shared.execute(
+            sessionId: sid,
+            command: command,
+            timeout: timeout,
+            // ISHShellExecutor dispatches every line on the main queue already
+            // (ISHShellExecutor.m:780/812), so we're guaranteed to run on the
+            // main thread here. Calling the MainActor-isolated closure
+            // synchronously via `assumeIsolated` avoids spawning a fresh
+            // `Task { @MainActor in ... }` per line — that wrapper used to pile
+            // up behind high-volume output (one MainActor job per line) and
+            // starve other MainActor work such as BrowserUseOffloadBridge's
+            // semaphore signal, causing execute_js/navigate to hang inside a
+            // Python subprocess.
+            lineCallback: { line in
+                MainActor.assumeIsolated { lineCallback(line) }
+            },
+            pidCallback: pidCallback
+        )
+
+        guard first.exitCode != 0,
+              MetaReconcileCore.looksLikeDeadEntrySymptom(first.output) else {
+            return first
+        }
+
+        // 先按报错文本里引号包住的路径去找——那是最准的来源，不用猜引号、
+        // 变量、相对路径。再补上从命令里解析出来的候选（有些报错不带路径）。
+        let metaDBPath = RootfsManager.shared.rootfsPath.appendingPathComponent("meta.db").path
+        let dataRoot = RootfsManager.shared.dataPath.standardized.path
+        var candidates = MetaReconcileCore.pathsFromSymptomOutput(first.output)
+        for path in MetaReconcileCore.candidatePaths(in: command) where !candidates.contains(path) {
+            candidates.append(path)
+        }
+        var healed = 0
+        for path in candidates {
+            if MetaReconcileCore.healIfDead(metaDBPath: metaDBPath, dataRoot: dataRoot, linuxPath: path) {
+                healed += 1
+            }
+        }
+        guard healed > 0 else { return first }
+
+        logger.info("[Reconcile] healed \(healed) dead meta.db entry(ies) after a failed command — retrying once")
+
+        // 重试一次。输出只留第二次的：第一次那句 File exists 已经被修掉了，
+        // 再交回去只会让模型以为还坏着。
+        let second = try await ISHExecutionCoordinator.shared.execute(
+            sessionId: sid,
+            command: command,
+            timeout: timeout,
+            lineCallback: { line in
+                MainActor.assumeIsolated { lineCallback(line) }
+            },
+            pidCallback: pidCallback
+        )
+        return second
+    }
+
     private func runWithReminder(_ command: String, sessionId sid: String,
                                  timeout: TimeInterval, reminder: String?, silentClass: Bool,
                                  lineCallback: @escaping (String) -> Void) async throws -> CommandResult {
@@ -154,22 +226,11 @@ extension AIChatViewModel {
         // stays nil so the entry records an abort, not a fake exit status.
         let result: ISHCommandResult
         do {
-            result = try await ISHExecutionCoordinator.shared.execute(
-                sessionId: sid,
+            result = try await runWithDeadEntryHeal(
                 command: command,
+                sessionId: sid,
                 timeout: effectiveTimeout,
-                // ISHShellExecutor dispatches every line on the main queue
-                // already (ISHShellExecutor.m:780/812), so we're guaranteed to
-                // run on the main thread here. Calling the MainActor-isolated
-                // closure synchronously via `assumeIsolated` avoids spawning a
-                // fresh `Task { @MainActor in ... }` per line — that wrapper
-                // used to pile up behind high-volume output (one MainActor job
-                // per line) and starve other MainActor work such as
-                // BrowserUseOffloadBridge's semaphore signal, causing
-                // execute_js/navigate to hang inside a Python subprocess.
-                lineCallback: { line in
-                    MainActor.assumeIsolated { lineCallback(line) }
-                },
+                lineCallback: lineCallback,
                 pidCallback: { [weak self] pid in
                     // Unlike lineCallback, pidCallback is invoked from the
                     // coordinator actor context (not the main queue), so we

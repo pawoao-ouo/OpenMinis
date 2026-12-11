@@ -159,6 +159,31 @@ final class ISHMetaReconcileTests: XCTestCase {
         XCTAssertTrue(isRegistered("/srv/host"))
     }
 
+    func testDanglingSymlinkIsKept() throws {
+        // 指向不存在目标的软链：lstat 成功就算存在。悬空软链在 guest 里照样
+        // stat 得到（只是读内容失败），不是「登记有、磁盘没有」，不能清。
+        try makeDirectory("/srv")
+        let link = dataRoot.appendingPathComponent("srv/dangling")
+        try FileManager.default.createSymbolicLink(atPath: link.path,
+                                                   withDestinationPath: "/nonexistent/target")
+        register("/srv/dangling")
+
+        let pruned = RootfsManager.shared.reconcileFakefsDeadEntries(metaDBPath: metaDBPath, dataRoot: dataRoot.path)
+        XCTAssertEqual(pruned, 0, "悬空软链不是死条目")
+        XCTAssertTrue(isRegistered("/srv/dangling"))
+    }
+
+    func testEmptyDirectoryIsKept() throws {
+        // 空目录磁盘上有，登记就该留。真机上的死条目是「磁盘上没有」，
+        // 不是「里面没东西」——这两件事不能混。
+        try makeDirectory("/var/empty")
+        register("/var/empty")
+
+        let pruned = RootfsManager.shared.reconcileFakefsDeadEntries(metaDBPath: metaDBPath, dataRoot: dataRoot.path)
+        XCTAssertEqual(pruned, 0, "空目录不是死条目")
+        XCTAssertTrue(isRegistered("/var/empty"))
+    }
+
     func testRouterBucketsAreExempt() throws {
         // 会话级目录由 MinisFsRouter 在翻译层指向 host 目录，data/ 下没有实体，
         // 不能当死条目清掉

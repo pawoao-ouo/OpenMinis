@@ -686,6 +686,8 @@ class RootfsManager {
         guard sqlite3_open_v2(metaDBPath, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
               let db else { return }
         defer { sqlite3_close(db) }
+        // 挂载流程和客人命令可能同时握着 meta.db；等一会儿而不是立刻放弃。
+        sqlite3_busy_timeout(db, 3000)
 
         let effectiveMode: UInt32 = mode ?? (isDirectory ? 0o040755 : 0o100644)
         var statBytes: [UInt8] = Array(repeating: 0, count: 16)
@@ -714,7 +716,6 @@ class RootfsManager {
                 sqlite3_reset(checkStmt)
                 sqlite3_clear_bindings(checkStmt)
                 dropDeadMetaRow(db: db, linuxPath: linuxPath, inode: existingInode)
-                logger.info("[Reconcile] dropped dead entry \(linuxPath) (registered, missing on disk) and re-registering")
             } else {
                 var updateStmt: OpaquePointer?
                 guard sqlite3_prepare_v2(db, "UPDATE stats SET stat = ? WHERE inode = ?", -1, &updateStmt, nil) == SQLITE_OK,
@@ -742,6 +743,31 @@ class RootfsManager {
 
         bindPathBlob(insertPathStmt, index: 1, path: linuxPath)
         sqlite3_step(insertPathStmt)
+    }
+
+    /// 删一条死登记行 + 清掉没人再引用的 stat 行。
+    /// 只给 `ensureFakefsMetadata` 用——那条路已经握着一个打开的连接，
+    /// 不想为了删一行再开第二个。判定逻辑仍然只有 MetaReconcileCore 一份。
+    private func dropDeadMetaRow(db: OpaquePointer, linuxPath: String, inode: Int64) {
+        var dropStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db, "DELETE FROM paths WHERE path = ?", -1, &dropStmt, nil) == SQLITE_OK,
+           let dropStmt {
+            bindPathBlob(dropStmt, index: 1, path: linuxPath)
+            if sqlite3_step(dropStmt) == SQLITE_DONE, sqlite3_changes(db) > 0 {
+                logger.info("[Reconcile] dropped dead entry \(linuxPath) (registered, missing on disk)")
+            } else {
+                logger.warning("[Reconcile] could not drop dead entry \(linuxPath)")
+            }
+            sqlite3_finalize(dropStmt)
+        }
+        var dropStatStmt: OpaquePointer?
+        if sqlite3_prepare_v2(db,
+            "DELETE FROM stats WHERE inode = ? AND NOT EXISTS (SELECT 1 FROM paths WHERE inode = stats.inode)",
+            -1, &dropStatStmt, nil) == SQLITE_OK, let dropStatStmt {
+            sqlite3_bind_int64(dropStatStmt, 1, inode)
+            sqlite3_step(dropStatStmt)
+            sqlite3_finalize(dropStatStmt)
+        }
     }
 
     func ensureParentDirsInMetaDB(for linuxPath: String) {
@@ -874,186 +900,29 @@ class RootfsManager {
 
     // MARK: - meta.db 对账（登记表死条目自愈）
 
-    /// 不参与对账的前缀：
-    ///  - /proc /sys /dev 由内核在启动时 mount / mknod 出来，登记行不代表
-    ///    data/ 下真有对应文件；
-    ///  - 会话级目录由 MinisFsRouter 在路径翻译层直接指到 host 目录，本来就
-    ///    没有 data/ 实体；
-    ///  - /var/minis/mounts 是用户挂的外部文件夹。
+    /// 实现在 MetaReconcileCore 里，那边只依赖 Foundation + SQLite3，
+    /// 所以能在 CI 里编成可执行文件真跑断言（XCTest bundle 链接不了
+    /// device-only 原生依赖，只编译不执行）。这里只做转调，不是另一份实现。
     static func shouldSkipMetaReconcile(_ path: String) -> Bool {
-        if path == "/" { return true }
-        let prefixes = [
-            // 内核 mount / mknod 出来的
-            "/proc", "/sys", "/dev",
-            // 会话级路由目录：没有 data/ 实体
-            "/var/minis/offloads", "/var/minis/attachments",
-            "/var/minis/workspace", "/var/minis/browser",
-            // 用户挂的外部文件夹
-            "/var/minis/mounts",
-            // 文件级 bind mount：启动时才由内核把 /etc/resolv.conf 指到 host 文件，
-            // 对账此刻 data/ 下还没有这条，不能当死条目删（删了挂载会失败）
-            "/etc/resolv.conf",
-            // 六个 bind mount 的挂载点：内容在 host 持久目录里，登记由挂载流程
-            // 整个重建。启动对账此刻还没挂上，按 data/ 判会把整棵都当死条目。
-            "/var/minis/memory", "/var/minis/skills", "/var/minis/shared",
-            "/var/minis/mcp-servers", "/var/minis/stickers", "/var/minis/personas",
-        ]
-        for prefix in prefixes {
-            if path == prefix || path.hasPrefix(prefix + "/") { return true }
-        }
-        return false
+        MetaReconcileCore.shouldSkip(path)
     }
 
-    /// 一条登记行是不是死的：磁盘上真的没有这条路径。
-    /// 只把 ENOENT / ENOTDIR 当「没有」——EACCES、EIO 之类是读不到，
-    /// 不是不存在，宁可留着也不能删真文件的登记行。
     static func isDeadMetaEntry(linuxPath: String, dataRoot: String) -> Bool {
-        if shouldSkipMetaReconcile(linuxPath) { return false }
-        var st = stat()
-        // lstat 不跟随软链：挂载点在 data/ 下就是一条软链，链本身在就算存在。
-        if lstat(dataRoot + linuxPath, &st) == 0 { return false }
-        return errno == ENOENT || errno == ENOTDIR
+        MetaReconcileCore.isDeadEntry(linuxPath: linuxPath, dataRoot: dataRoot)
     }
 
-    /// 删一条死登记行，顺手清掉没人再引用的 stat 行。
-    /// meta.db 没有外键级联，stats 得自己收。
-    private func dropDeadMetaRow(db: OpaquePointer, linuxPath: String, inode: Int64) {
-        var dropStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, "DELETE FROM paths WHERE path = ?", -1, &dropStmt, nil) == SQLITE_OK,
-           let dropStmt {
-            bindPathBlob(dropStmt, index: 1, path: linuxPath)
-            sqlite3_step(dropStmt)
-            sqlite3_finalize(dropStmt)
-        }
-        var dropStatStmt: OpaquePointer?
-        if sqlite3_prepare_v2(db,
-            "DELETE FROM stats WHERE inode = ? AND NOT EXISTS (SELECT 1 FROM paths WHERE inode = stats.inode)",
-            -1, &dropStatStmt, nil) == SQLITE_OK, let dropStatStmt {
-            sqlite3_bind_int64(dropStatStmt, 1, inode)
-            sqlite3_step(dropStatStmt)
-            sqlite3_finalize(dropStatStmt)
-        }
-    }
-
-    /// 2026-11-29 审出来的真机问题：meta.db 的 `paths` 里记着某条路径，
-    /// `data/` 下却没有对应的文件。现象是 guest 里建目录报 File exists
-    /// （登记表说在）、删目录报 No such file or directory（磁盘上不在），
-    /// 模型只能自己绕。挂载目录那类以前单独处理过，散落的死条目没人管。
-    ///
-    /// 这份对账只做一件事：**删掉「登记表里有、磁盘上没有」的行**，
-    /// 连带的孤儿 `stats` 行一起清。真实文件一个不碰——判断只读磁盘，
-    /// 不删文件，不存在误删。
-    ///
-    /// 什么时候跑：内核启动之前（此刻 meta.db 没有被任何 sqlite 连接占着，
-    /// 改了不会有别的连接看到半截状态）。返回清掉的条数，明细写日志。
+    /// 内核启动前整表扫一遍，删掉「登记有、磁盘没有」的行。
+    /// 返回实际删掉的条数（不是计划数）；整批放弃时返回 0 并记日志。
     @discardableResult
     func reconcileFakefsDeadEntries() -> Int {
-        reconcileFakefsDeadEntries(
-            metaDBPath: rootfsPath.appendingPathComponent("meta.db").path,
-            dataRoot: dataPath.standardized.path)
+        reconcileFakefsDeadEntries(metaDBPath: rootfsPath.appendingPathComponent("meta.db").path,
+                                   dataRoot: dataPath.standardized.path)
     }
 
-    /// 真正的实现。路径当参数传进来是为了能对着临时目录跑测试——
-    /// 生产调用走上面那个无参重载，读的都是 RootfsManager 自己的路径。
     @discardableResult
     func reconcileFakefsDeadEntries(metaDBPath: String, dataRoot: String) -> Int {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: metaDBPath),
-              fm.fileExists(atPath: dataRoot) else {
-            logger.info("[Reconcile] skipped — meta.db or data/ missing")
-            return 0
-        }
-
-        var db: OpaquePointer?
-        guard sqlite3_open_v2(metaDBPath, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK,
-              let db else {
-            logger.warning("[Reconcile] cannot open meta.db")
-            return 0
-        }
-        defer { sqlite3_close(db) }
-
-        var selectStmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT path, inode FROM paths", -1, &selectStmt, nil) == SQLITE_OK,
-              let selectStmt else {
-            logger.warning("[Reconcile] cannot read paths")
-            return 0
-        }
-
-        var total = 0
-        var dead: [(path: String, inode: Int64)] = []
-        while sqlite3_step(selectStmt) == SQLITE_ROW {
-            total += 1
-            guard let cPath = sqlite3_column_blob(selectStmt, 0) else { continue }
-            let len = Int(sqlite3_column_bytes(selectStmt, 0))
-            guard len > 0 else { continue }
-            let bytes = UnsafeRawBufferPointer(start: cPath, count: len)
-            guard let path = String(bytes: bytes, encoding: .utf8) else { continue }
-            let inode = sqlite3_column_int64(selectStmt, 1)
-
-            // 用 lstat：软链本身存在就算存在（挂载点就是 data/ 下的 symlink），
-            // 不去跟随它——目标在别的卷上时跟随会误判成不存在。
-            if !RootfsManager.isDeadMetaEntry(linuxPath: path, dataRoot: dataRoot) { continue }
-            dead.append((path, inode))
-        }
-        // 必须在开事务前关掉这条读语句：SQLite 不允许一个写事务跟一条还开着的
-        // 读语句并存（会直接 SQLITE_BUSY），而且 finalize 只能调一次。
-        sqlite3_finalize(selectStmt)
-
-        guard !dead.isEmpty else {
-            logger.info("[Reconcile] \(total) entries, no dead entries")
-            return 0
-        }
-
-        // 安全阀：如果半个登记表都对不上，多半是 data/ 装了一半或路径算错了，
-        // 不是「散落的死条目」。这种情况一条都不删。
-        if dead.count > 100 && dead.count * 2 > total {
-            logger.error("[Reconcile] ABORT — \(dead.count)/\(total) entries look dead; refusing to prune (data tree may be incomplete)")
-            return 0
-        }
-
-        var deletePathStmt: OpaquePointer?
-        var deleteStatStmt: OpaquePointer?
-        // 两条语句各自判，谁失败都把已经准备好的那条 finalize 掉，别泄漏。
-        let pathPrep = sqlite3_prepare_v2(db, "DELETE FROM paths WHERE path = ?", -1, &deletePathStmt, nil)
-        let statPrep = sqlite3_prepare_v2(db,
-            "DELETE FROM stats WHERE inode = ? AND NOT EXISTS (SELECT 1 FROM paths WHERE inode = stats.inode)",
-            -1, &deleteStatStmt, nil)
-        guard pathPrep == SQLITE_OK, let deletePathStmt,
-              statPrep == SQLITE_OK, let deleteStatStmt else {
-            if let deletePathStmt { sqlite3_finalize(deletePathStmt) }
-            if let deleteStatStmt { sqlite3_finalize(deleteStatStmt) }
-            logger.warning("[Reconcile] cannot prepare delete statements — nothing pruned")
-            return 0
-        }
-        defer {
-            sqlite3_finalize(deletePathStmt)
-            sqlite3_finalize(deleteStatStmt)
-        }
-
-        sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil)
-
-        for entry in dead {
-            sqlite3_reset(deletePathStmt)
-            sqlite3_clear_bindings(deletePathStmt)
-            bindPathBlob(deletePathStmt, index: 1, path: entry.path)
-            sqlite3_step(deletePathStmt)
-
-            sqlite3_reset(deleteStatStmt)
-            sqlite3_clear_bindings(deleteStatStmt)
-            sqlite3_bind_int64(deleteStatStmt, 1, entry.inode)
-            sqlite3_step(deleteStatStmt)
-        }
-        if sqlite3_exec(db, "COMMIT", nil, nil, nil) != SQLITE_OK {
-            sqlite3_exec(db, "ROLLBACK", nil, nil, nil)
-            logger.error("[Reconcile] commit failed — nothing pruned")
-            return 0
-        }
-
-        // 明细：最多列 40 条，其余只报数。手机拿不到 App 日志时靠这行排。
-        let sample = dead.prefix(40).map { $0.path }.joined(separator: ", ")
-        let more = dead.count > 40 ? " …" : ""
-        logger.info("[Reconcile] pruned \(dead.count) dead entries of \(total): \(sample)\(more)")
-        return dead.count
+        let outcome = MetaReconcileCore.reconcile(metaDBPath: metaDBPath, dataRoot: dataRoot) { logger.info($0) }
+        return outcome.pruned
     }
 
     // MARK: - Storage breakdown + safe cleanup (2026-11-13)
