@@ -370,6 +370,7 @@
 		E5J000001 /* LoggingManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5J000011 /* LoggingManager.swift */; };
 		E5J000002 /* LogManagementView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5J000012 /* LogManagementView.swift */; };
 		E5J000003 /* ConfigAuditView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5J000013 /* ConfigAuditView.swift */; };
+		E5SA0002 /* ShellAuditView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5SA0001 /* ShellAuditView.swift */; };
 		E5J000020 /* FileHandleSafeWrite.m in Sources */ = {isa = PBXBuildFile; fileRef = E5J000021 /* FileHandleSafeWrite.m */; };
 		E5J000030 /* NSTextContainerSetSizeGuard.m in Sources */ = {isa = PBXBuildFile; fileRef = E5J000031 /* NSTextContainerSetSizeGuard.m */; };
 		E5J000040 /* AttributeQueryRecorder.m in Sources */ = {isa = PBXBuildFile; fileRef = E5J000041 /* AttributeQueryRecorder.m */; };
@@ -1158,6 +1159,7 @@
 		E5J000011 /* LoggingManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoggingManager.swift; sourceTree = "<group>"; };
 		E5J000012 /* LogManagementView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LogManagementView.swift; sourceTree = "<group>"; };
 		E5J000013 /* ConfigAuditView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConfigAuditView.swift; sourceTree = "<group>"; };
+		E5SA0001 /* ShellAuditView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShellAuditView.swift; sourceTree = "<group>"; };
 		E5J000021 /* FileHandleSafeWrite.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = FileHandleSafeWrite.m; sourceTree = "<group>"; };
 		E5J000022 /* FileHandleSafeWrite.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = FileHandleSafeWrite.h; sourceTree = "<group>"; };
 		E5J000031 /* NSTextContainerSetSizeGuard.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = NSTextContainerSetSizeGuard.m; sourceTree = "<group>"; };
@@ -2682,6 +2684,7 @@
 				E5P000012 /* EnvironmentVariablesView.swift */,
 				E5J000012 /* LogManagementView.swift */,
 				E5J000013 /* ConfigAuditView.swift */,
+				E5SA0001 /* ShellAuditView.swift */,
 				E5N0000142F3B941A00049557 /* MemoryManagementView.swift */,
 				EVOF00006 /* EvolutionSettingsView.swift */,
 				E5SCH0014 /* HelperSettingsView.swift */,
@@ -3553,6 +3556,7 @@
 				E5BADGE001 /* SessionBadgeStore.swift in Sources */,
 				E5J000002 /* LogManagementView.swift in Sources */,
 				E5J000003 /* ConfigAuditView.swift in Sources */,
+				E5SA0002 /* ShellAuditView.swift in Sources */,
 				E5J000020 /* FileHandleSafeWrite.m in Sources */,
 				E5J000050 /* ObjCExceptionCatcher.m in Sources */,
 				E5J000030 /* NSTextContainerSetSizeGuard.m in Sources */,
