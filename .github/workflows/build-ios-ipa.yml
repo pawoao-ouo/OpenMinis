@@ -113,6 +113,11 @@ jobs:
           swiftc -O -o /tmp/meta-reconcile-tests \
             ../../iSH/MetaReconcileCore.swift MetaReconcileCoreTests.swift
           /tmp/meta-reconcile-tests
+          # [T-terminal-ctrl-mapper] Ctrl+字母映射：历史上大写锁+Ctrl+C 崩过，
+          # 抽成独立文件后在 CI 真跑 48 条断言。
+          swiftc -O -o /tmp/ctrl-key-tests \
+            ../../iSH/Terminal/TerminalControlKeyMapper.swift TerminalControlKeyMapperTests.swift
+          /tmp/ctrl-key-tests
 
       - name: Archive OpenMinis clone app unsigned
         run: |

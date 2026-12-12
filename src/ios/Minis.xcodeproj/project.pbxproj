@@ -1493,6 +1493,7 @@
 				Standalone/CJKPaginationThresholdTests.swift,
 				Standalone/InLoopCompactOrderTests.swift,
 				Standalone/MetaReconcileCoreTests.swift,
+				Standalone/TerminalControlKeyMapperTests.swift,
 				Standalone/RestoreSymlinkContainmentTests.swift,
 				Standalone/SkillDescriptionStaleTests.swift,
 				Standalone/SoulIconSourceTests.swift,

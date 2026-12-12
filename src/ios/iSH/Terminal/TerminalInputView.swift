@@ -538,30 +538,6 @@ private class TerminalTextRange: UITextRange {
 
 // MARK: - Hardware Ctrl+key mapping
 
-// [OpenMinis#277] BEGIN control-key-mapper
-/// Maps the key pressed together with Control to the byte a terminal expects.
-/// Pure and UIKit-free so it can be unit-tested in isolation.
-enum TerminalControlKeyMapper {
-    /// `characters` is the key WITHOUT modifiers (`UIKey.charactersIgnoringModifiers`).
-    /// Returns nil for keys that have no control meaning, which are left to UIKit.
-    static func controlCode(for characters: String) -> UInt8? {
-        guard characters.count == 1, let ch = characters.first, let ascii = ch.asciiValue else { return nil }
-        switch ch {
-        case "a"..."z", "A"..."Z":
-            // 抹掉低五位同时映射大小写（a=0x61、A=0x41 都落到 0x01...0x1A），
-            // 不做减法就不会下溢。
-            return ascii & 0x1F
-        // NUL。故意不做 Ctrl+Space：iPadOS 拿它切输入法，吃掉会把中文用户困在终端里。
-        // Ctrl+@ / Ctrl+2 给 NUL，和 xterm 一致。
-        case "@", "2":      return 0x00
-        case "[", "3":      return 0x1B   // ESC
-        case "\\", "4":     return 0x1C   // FS (SIGQUIT)
-        case "]", "5":      return 0x1D   // GS
-        case "^", "6":      return 0x1E   // RS
-        case "_", "-", "/", "7": return 0x1F   // US
-        case "?", "8":      return 0x7F   // DEL
-        default:            return nil
-        }
-    }
-}
-// [OpenMinis#277] END control-key-mapper
+// [OpenMinis#277] 映射表已搬到 TerminalControlKeyMapper.swift —— 单独一个文件
+// 才能在 CI 里编起来真跑断言（本文件 import UIKit，编不进独立可执行文件）。
+// 行为没变。
