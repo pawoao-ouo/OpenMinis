@@ -178,8 +178,8 @@ struct AuditIsolationTests {
         checkEq("export 变量间接被拦", kind(ShellCommandPolicy.evaluate("export K=.env; echo $K")), .deny)
         checkEq("xargs 管道被拦", kind(ShellCommandPolicy.evaluate("echo .env | xargs cat")), .deny)
         checkEq("ln 改名后读被拦", kind(ShellCommandPolicy.evaluate("ln .env x && cat x")), .deny)
-        checkEq("node -e 被拦", kind(ShellCommandPolicy.evaluate("node -e \"require('fs').readFileSync('.env')\")"), .deny)
-        checkEq("python3 -c 被拦", kind(ShellCommandPolicy.evaluate("python3 -c \"print(open('.env').read())\")"), .deny)
+        checkEq("node -e 被拦", kind(ShellCommandPolicy.evaluate(#"node -e "require('fs').readFileSync('.env')""#)), .deny)
+        checkEq("python3 -c 被拦", kind(ShellCommandPolicy.evaluate(#"python3 -c "print(open('.env').read())""#)), .deny)
         checkEq("perl -e 被拦", kind(ShellCommandPolicy.evaluate("perl -e 'print `cat .env`'")), .deny)
         checkEq("jq 读被拦", kind(ShellCommandPolicy.evaluate("jq . secrets.json")), .deny)
         checkEq("base32 被拦", kind(ShellCommandPolicy.evaluate("base32 .env")), .deny)
@@ -214,7 +214,7 @@ struct AuditIsolationTests {
         checkEq("chmod id_rsa 仍放行", kind(ShellCommandPolicy.evaluate("chmod 600 ~/.ssh/id_rsa")), .allow)
         checkEq("普通命令仍放行", kind(ShellCommandPolicy.evaluate("echo done")), .allow)
         checkEq("ls 仍放行", kind(ShellCommandPolicy.evaluate("ls -la")), .allow)
-        checkEq("解释器无密钥名仍放行", kind(ShellCommandPolicy.evaluate("python3 -c \"import os; print(os.environ)\")"), .allow)
+        checkEq("解释器无密钥名仍放行", kind(ShellCommandPolicy.evaluate(#"python3 -c "import os; print(os.environ)""#)), .allow)
 
         // [7] 迁移走入口层：幂等 + 无 session 也封存
         print("\n[7] 迁移（入口层）幂等 与 无 session 行封存")
