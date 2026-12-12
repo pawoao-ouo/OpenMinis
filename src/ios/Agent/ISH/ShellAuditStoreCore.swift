@@ -251,12 +251,18 @@ enum ShellAuditStoreCore {
             let targetMonth = monthOK ? month : monthString(for: Date())
             if !monthOK { result.unparsable += 1 }
 
-            var buckets: [String: [String]] = [:]
+            // 桶里存「源文件里的行号 + 行内容」。
+            //
+            // 行号必须是**源文件里的绝对行号**，不能是桶内下标：三个桶各有一条时，
+            // 桶内下标都是 0，而迁移标记是按源文件记的——第二个桶就会被判成
+            // 「这行迁过了」直接跳过，整条链只迁走第一条。CI 上就是这么红
+            // （迁走 2 条 expected 2, got 1），本地模拟没抓到是因为只测了单桶。
+            var buckets: [String: [(lineNumber: Int, line: String)]] = [:]
             var sawAnyLine = false
-            for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            for (lineNumber, rawLine) in text.split(separator: "\n", omittingEmptySubsequences: true).enumerated() {
                 sawAnyLine = true
                 let routed = routeLine(String(rawLine), lookup: lookup)
-                buckets[routed.personaId, default: []].append(routed.line)
+                buckets[routed.personaId, default: []].append((lineNumber, routed.line))
             }
             // 全是空行/坏行也要处理：routeLine 会把它们全归到隔离区，
             // 所以不会出现「一个桶都没有」的情况。真没有内容的文件直接删。
@@ -284,10 +290,10 @@ enum ShellAuditStoreCore {
                     let doneLines = migratedLineNumbers(base: base, source: name, fileManager: fileManager)
                     var pending: [String] = []
                     var newLineNumbers: [Int] = []
-                    for (offset, line) in lines.enumerated() {
-                        if doneLines.contains(offset) { continue }
-                        pending.append(line)
-                        newLineNumbers.append(offset)
+                    for entry in lines {
+                        if doneLines.contains(entry.lineNumber) { continue }
+                        pending.append(entry.line)
+                        newLineNumbers.append(entry.lineNumber)
                     }
                     if pending.isEmpty { continue }
 
