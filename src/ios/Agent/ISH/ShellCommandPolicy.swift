@@ -54,57 +54,65 @@ enum ShellCommandPolicy {
 
     // MARK: - 密钥文件
 
-    /// 密钥类文件的特征。命中这些名字再配一个「会读出内容」的命令，就是不许。
+    /// 密钥类文件的名字清单。
+    ///
+    /// 用途变了：以前它是「黑名单的一半」——命中名字再配一个读命令清单才拦，
+    /// 于是 `cat .e*`、`f=.env; cat $f`、`echo .env | xargs cat`、
+    /// `ln .env x && cat x`、`jq . secrets.json`、`source .env` 全都能绕。
+    /// 补读命令清单永远补不完。
+    ///
+    /// 现在反过来了：**一段命令里只要出现密钥名（含通配、含变量间接引用），
+    /// 默认就拦**，只有「纯写」和「纯清理」两种明确不读内容的形态放行。
+    private static let secretFileNames: [String] = [
+        ".env", ".env.local", ".env.production", ".env.development", ".env.staging",
+        "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+        ".netrc", "credentials.json", "secrets.json", "secrets.yml", "secrets.yaml",
+        "secrets.toml", "secret.json", "server.pem", "client.pem", "key.pem",
+        "client.key", ".npmrc", ".git-credentials", "hosts.yml", "mobileprovision",
+        "config.json",
+    ]
+
+    /// 出现这些形态也算「提到了密钥文件」。比逐字符精确匹配宽，因为
+    /// 我们要的是「可能读到密钥就拦」，不是「精确证明它读了」。
     private static let secretNamePatterns: [String] = [
-        // [P1] 结尾也不能只认空白和重定向：`echo $(cat .env)` 里 .env 后面
-        // 紧跟的是右括号，以前这条正则不命中，命令替换就绕过去了。
-        #"(^|[/\s(\[{=:,])\.env(\.[\w-]+)?($|[\s;|&>*?\[)}`])"#,   // .env / .env.local / .env* / open(".env") / $(cat .env) / `cat .env`
-        #"\.pem($|[\s;|&>])"#,
-        #"\.key($|[\s;|&>])"#,
-        #"\.p12($|[\s;|&>])"#,
-        #"\.pfx($|[\s;|&>])"#,
-        #"\.keystore($|[\s;|&>])"#,
-        #"(^|[/\s])id_(rsa|dsa|ecdsa|ed25519)($|[\s;|&>])"#,
-        #"(^|[/\s])\.netrc($|[\s;|&>])"#,
+        #"(^|[/\s(\[{=:,])\.env(\.[\w-]+)?($|[\s;|&>*?\[)}`])"#,
+        #"\.pem($|[\s;|&>`])"#,
+        #"\.key($|[\s;|&>`])"#,
+        #"\.p12($|[\s;|&>`])"#,
+        #"\.pfx($|[\s;|&>`])"#,
+        #"\.keystore($|[\s;|&>`])"#,
+        #"(^|[/\s])id_(rsa|dsa|ecdsa|ed25519)($|[\s;|&>`])"#,
+        #"(^|[/\s])\.netrc($|[\s;|&>`])"#,
         #"credentials\.json"#,
         #"\.aws/credentials"#,
         #"\.ssh/id_"#,
         #"mobileprovision"#,
-        #"(^|[/\s(\[{=:,])secrets?\.(ya?ml|json|toml)($|[\s;|&>*?\[])"#,
-        // [A-07] 下面这些位置也都放着明文凭据，别等 cat 出来才想起来。
+        #"(^|[/\s(\[{=:,])secrets?\.(ya?ml|json|toml)($|[\s;|&>*?\[`])"#,
         #"etc/shadow"#,
         #"\.config/gh/hosts\.ya?ml"#,
         #"\.docker/config\.json"#,
-        #"(^|[/\s])\.npmrc($|[\s;|&>])"#,
+        #"(^|[/\s])\.npmrc($|[\s;|&>`])"#,
         #"\.kube/config"#,
         #"\.git-credentials"#,
     ]
 
-    /// 会读出文件内容的命令（没有的话，`rm .env` 这种清理动作不该被密钥规则挡）。
-    private static let readCommandPatterns: [String] = [
-        #"\b(cat|bat|less|more|head|tail|strings|xxd|od|hexdump|nl|tac)\b"#,
-        #"\b(grep|rg|ag|awk|sed|cut|sort|uniq)\b"#,
-        #"\b(cp|scp|rsync|tar|zip|base64|openssl|gpg)\b"#,
-        #"\bpython3?\b.*\bopen\("#,
-        #"\bcurl\b.*(-d|--data|--data-binary|-F|--form)\b.*@"#,
-        #"\bfile\b"#,
-        #"\bwc\b"#,
-    ]
+    /// 纯清理：这些命令只动文件本身，不读内容。
+    /// `mv` 和 `ln` 故意不在里面——它们不改内容，但能把密钥换个名字，
+    /// 后面 `cat 新名` 就绕开了名字规则。
+    private static let cleanupPrefixes = ["rm ", "chmod ", "chown ", "touch ",
+                                          "mkdir ", "rmdir ", "unlink "]
 
-    /// 本身就是写入的命令：带着密钥文件名是正常写/改，不是泄露。
-    /// 但「写着像写」不等于「只做了写」——见 hasSubstitutionOrReadPipeline。
+    /// 写入前缀：只有「往密钥文件里写」才算纯写。
     private static let writerPrefixes = ["echo ", "printf ", "cat >", "cat >>", "tee "]
 
-    /// 也许是写、也许是读（比如 `rm .env` 是清理，`cp .env` 是泄露）。
-    private static let ambiguousPrefixes = ["chmod ", "chown ", "touch ", "mkdir ",
-                                            "rm ", "mv ", "install "]
+    /// 解释器：带 -e/-c 时整段就是一段代码，代码里提到密钥名一律拦。
+    private static let interpreterPattern = #"\b(node|nodejs|perl|ruby|python3?|php|lua|deno|bun|osascript)\b"#
 
     /// 把一条命令切成「会被 shell 依次执行的最小单元」。
     ///
-    /// 按 `;`、`&&`、`||`、单个 `|`、换行切，但引号和反引号里的分隔符不算。
-    /// 为什么必须切：`echo hi; cat .env` 的整条命令不以读命令开头，以前只查
-    /// 行首前缀，于是整条按「写」放行——后面的 cat 已经把密钥读出来回显了。
-    /// 一个单元一个单元地判，任一段在读密钥就按最严档拦。
+    /// 按 `;`、`&&`、`||`、换行切，但**不按 `|` 切**：管道是一条数据流，
+    /// `echo .env | xargs cat` 单独看前半段只是「echo 一个字符串」，
+    /// 合起来才看得出密钥内容被喂给了 cat。引号和反引号里的分隔符不算。
     static func commandSegments(_ command: String) -> [String] {
         var out: [String] = []
         var current = ""
@@ -123,7 +131,7 @@ enum ShellCommandPolicy {
             if !inSingle && !inDouble {
                 let isDoubleAmp = (ch == "&" && next < command.endIndex && command[next] == "&")
                 let isDoubleBar = (ch == "|" && next < command.endIndex && command[next] == "|")
-                if ch == ";" || ch == "\n" || ch == "|" || ch == "&" {
+                if ch == ";" || ch == "\n" || ch == "&" || isDoubleBar {
                     out.append(current)
                     current = ""
                     i = (isDoubleAmp || isDoubleBar) ? command.index(after: next) : next
@@ -137,61 +145,141 @@ enum ShellCommandPolicy {
         return out.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
     }
 
-    /// 这一段是不是「只在写密钥文件」——只有这种才允许放行。
+    // MARK: - 通配与变量间接
+
+    /// 一个 token 是不是「能匹配密钥文件名的通配」。
+    /// `cat .e*`、`cat *.pem`、`head -3 id_*` 都算。
+    static func globMatchesSecretName(_ token: String) -> Bool {
+        guard token.contains("*") || token.contains("?") || token.contains("[") else { return false }
+        // 只看 basename：`/root/.e*` 的 basename 是 `.e*`。
+        let base = (token as NSString).lastPathComponent
+        guard !base.isEmpty else { return false }
+        var pattern = "^"
+        for ch in base {
+            switch ch {
+            case "*": pattern += ".*"
+            case "?": pattern += "."
+            case "[": pattern += "["
+            case "]": pattern += "]"
+            default: pattern += NSRegularExpression.escapedPattern(for: String(ch))
+            }
+        }
+        pattern += "$"
+        guard let re = try? NSRegularExpression(pattern: pattern) else { return false }
+        for name in secretFileNames {
+            let range = NSRange(name.startIndex..<name.endIndex, in: name)
+            if re.firstMatch(in: name, options: [], range: range) != nil { return true }
+        }
+        return false
+    }
+
+    /// 整条命令里，哪些变量被赋过「密钥名」。
     ///
-    /// 纯写的条件：以写命令开头，且段内没有命令替换、没有进程替换、
-    /// 没有输入重定向（`<` 是读进来），也没有读命令。
-    private static func isPureSecretWrite(_ segment: String) -> Bool {
+    /// `f=.env; cat $f` 这种：前一段只是给变量赋值，单看没有危害，
+    /// 但后面 `$f` 展开出来就是密钥路径。先把这些变量名收齐，
+    /// 判段时遇到 `$f` 就当出现密钥名。
+    static func secretAliasNames(in command: String) -> Set<String> {
+        var names = Set<String>()
+        guard let re = try? NSRegularExpression(
+            pattern: #"(?:^|[;&|(\s])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=([^\s;&|)]+)"#) else { return names }
+        let range = NSRange(command.startIndex..<command.endIndex, in: command)
+        for m in re.matches(in: command, options: [], range: range) {
+            guard let nameRange = Range(m.range(at: 1), in: command),
+                  let valueRange = Range(m.range(at: 2), in: command) else { continue }
+            let value = String(command[valueRange])
+            if firstMatch(secretNamePatterns, in: value) != nil
+                || globMatchesSecretName(value) {
+                names.insert(String(command[nameRange]))
+            }
+        }
+        return names
+    }
+
+    /// 这一段有没有提到密钥文件（名字、通配、或已知别名变量）。
+    /// 命中返回命中的那个东西，用来给拦下的理由。
+    static func secretReference(in segment: String, aliases: Set<String>) -> String? {
+        if let hit = firstMatch(secretNamePatterns, in: segment) { return hit }
+        // 通配形态
+        for token in segment.split(whereSeparator: { " \t;|&()<>".contains($0) }) {
+            let t = String(token)
+            if globMatchesSecretName(t) { return t }
+        }
+        // 变量间接
+        if !aliases.isEmpty {
+            guard let re = try? NSRegularExpression(pattern: #"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?"#) else { return nil }
+            let range = NSRange(segment.startIndex..<segment.endIndex, in: segment)
+            for m in re.matches(in: segment, options: [], range: range) {
+                guard let r = Range(m.range(at: 1), in: segment) else { continue }
+                let name = String(segment[r])
+                if aliases.contains(name) { return "$" + name }
+            }
+        }
+        return nil
+    }
+
+    /// 这一段是不是「纯写」——只往密钥文件里写，不读出来。
+    ///
+    /// 「写」必须真的写到那个密钥文件里。`echo .env` 只是把字符串打到屏幕上，
+    /// 不是写；`echo 'A=1' > .env` 才是写。少了这一步，
+    /// `export K=.env; echo $K` 会被当成「写」放行——它其实把密钥路径打出来了。
+    private static func isPureWriteOfSecret(_ segment: String) -> Bool {
         let trimmed = segment.trimmingCharacters(in: .whitespaces)
         guard writerPrefixes.contains(where: { trimmed.hasPrefix($0) }) else { return false }
+        guard writesIntoTargetFile(trimmed) else { return false }
+        // 命令替换、反引号、进程替换都是「先读再写」。
         if trimmed.contains("$(") || trimmed.contains("`") { return false }
-        // 进程替换 `<(cat .env)` 是读。
         if trimmed.contains("<(") || trimmed.contains(">(") { return false }
-        // 输入重定向只有**源是密钥文件**时才算读。
-        // `cat > .env < /dev/null` 是正常写，不能因为有个 `<` 就当读。
+        // 输入重定向的源是密钥文件 → 在读
         for source in redirectSources(trimmed) {
             if firstMatch(secretNamePatterns, in: source) != nil { return false }
+            if globMatchesSecretName(source) { return false }
         }
-        // 段内出现读命令（`cat > .env` 里的 cat 是写，要排除掉再判）
+        // 段内还有别的读动作（`cat > .env` 里的 cat 是写，排除掉再判）
         var stripped = trimmed
-        if stripped.hasPrefix("cat >") || stripped.hasPrefix("cat >>") {
-            stripped = String(stripped.dropFirst(stripped.hasPrefix("cat >>") ? 6 : 5))
+        if stripped.hasPrefix("cat >>") { stripped = String(stripped.dropFirst(6)) }
+        else if stripped.hasPrefix("cat >") { stripped = String(stripped.dropFirst(5)) }
+        // 管道后段在读：`echo .env | xargs cat`
+        if stripped.contains("|") { return false }
+        if firstMatch([#"\b(cat|bat|less|more|head|tail|strings|xxd|od|hexdump|nl|tac|grep|rg|ag|awk|sed|cut|sort|uniq|base32|base64|xargs|jq|source)\b"#], in: stripped) != nil {
+            return false
         }
-        if firstMatch(readCommandPatterns, in: stripped) != nil { return false }
         return true
     }
 
-    /// 单段判定：这一段有没有在读密钥文件。
-    ///
-    /// 返回命中的密钥特征（用来给出拦下的理由），没命中返回 nil。
-    private static func segmentReadsSecret(_ segment: String) -> String? {
-        guard let secret = firstMatch(secretNamePatterns, in: segment) else { return nil }
+    /// 这段的输出目标里，有没有一个就是密钥文件（`> .env`、`>> .env`、`tee .env`）。
+    private static func writesIntoTargetFile(_ segment: String) -> Bool {
+        // `> x` / `>> x` 的目标
+        if let re = try? NSRegularExpression(pattern: #">>?\s*([^\s;|&<>]+)"#) {
+            let range = NSRange(segment.startIndex..<segment.endIndex, in: segment)
+            for m in re.matches(in: segment, options: [], range: range) {
+                guard let r = Range(m.range(at: 1), in: segment) else { continue }
+                let target = String(segment[r])
+                if firstMatch(secretNamePatterns, in: target) != nil { return true }
+                if globMatchesSecretName(target) { return true }
+            }
+        }
+        // `tee x` / `tee -a x`：非选项参数就是目标文件
         let trimmed = segment.trimmingCharacters(in: .whitespaces)
-
-        // 纯写段落放行（`echo 'A=1' > .env`、`cat > .env`）。
-        if isPureSecretWrite(segment) { return nil }
-
-        // dd 带 if= 就是读。
-        if firstMatch([#"\bdd\b"#], in: segment) != nil,
-           firstMatch([#"\bif\s*=\s*\S"#], in: segment) != nil {
-            return secret
+        if trimmed.hasPrefix("tee ") {
+            for token in trimmed.split(separator: " ").dropFirst() {
+                let t = String(token)
+                if t.hasPrefix("-") { continue }
+                if firstMatch(secretNamePatterns, in: t) != nil { return true }
+                if globMatchesSecretName(t) { return true }
+                break   // tee 的第一个非选项参数就是目标，其余是后续文件
+            }
         }
+        return false
+    }
 
-        // mv 改名：把密钥文件名这个唯一抓手弄没了，后面 cat 新名就绕过名字规则。
-        // 逐段判，所以 `true && mv .env x` 也跑不掉。
-        if trimmed.hasPrefix("mv ") { return secret }
-
-        // 输入重定向：`tee x < .env` 把密钥内容整份喂给了 tee，本身就是读。
-        // 只看重定向的**源**（`<` 后面那个 token），不看整段——否则
-        // `cat > .env < /dev/null` 这种正常写也会被误伤。
-        for source in redirectSources(segment) {
-            if firstMatch(secretNamePatterns, in: source) != nil { return secret }
-        }
-
-        // 没有读命令的段落（比如 `rm .env` 清理、`chmod 600 ~/.ssh/id_rsa`）不算读。
-        guard firstMatch(readCommandPatterns, in: segment) != nil else { return nil }
-        if ambiguousPrefixes.contains(where: { trimmed.hasPrefix($0) }) { return nil }
-        return secret
+    /// 这一段是不是「纯清理」——只动文件本身，不读内容。
+    private static func isPureCleanup(_ segment: String) -> Bool {
+        let trimmed = segment.trimmingCharacters(in: .whitespaces)
+        guard cleanupPrefixes.contains(where: { trimmed.hasPrefix($0) }) else { return false }
+        // 清理命令里带命令替换或管道读，就不算纯清理了。
+        if trimmed.contains("$(") || trimmed.contains("`") { return false }
+        if trimmed.contains("|") { return false }
+        return true
     }
 
     /// 取出一段里所有输入重定向的来源：`< x`、`<.env`、`0< file`。
@@ -204,14 +292,48 @@ enum ShellCommandPolicy {
         }
     }
 
+    /// 密钥判定的总入口：**默认拒绝**。
+    ///
+    /// 只要一段命令提到了密钥文件（名字 / 通配 / 别名变量），
+    /// 除了「纯写」和「纯清理」两种明确不读内容的形态，一律拦。
+    /// 不再问「这条命令像不像读」——那条路补不完（解释器、xargs、ln、source、
+    /// jq、base32……每发现一个补一个，永远差一个）。
     private static func secretReadHit(in command: String) -> String? {
-        // 先看整条命令有没有密钥文件名——没有就没什么可判的，省一次切段。
-        guard firstMatch(secretNamePatterns, in: command) != nil else { return nil }
-        // 逐段判：任一段命中就拦。切段覆盖 `;`、`&&`、`||`、`|`、换行。
+        let aliases = secretAliasNames(in: command)
         for segment in commandSegments(command) {
-            if let hit = segmentReadsSecret(segment) { return hit }
+            // 纯赋值段（`f=.env`）只登记别名，不单独拦——
+            // 真正危险的是后面用它的那一段。
+            let trimmed = segment.trimmingCharacters(in: .whitespaces)
+            if isAssignmentOnly(trimmed) { continue }
+            guard let ref = secretReference(in: segment, aliases: aliases) else { continue }
+            if isPureWriteOfSecret(segment) { continue }
+            if isPureCleanup(segment) { continue }
+            // 解释器带 -e/-c：整段就是一段代码，代码里出现密钥名直接拦，
+            // 不管它「像不像」在读——`python3 -c "print(open('.env').read())"`
+            // 这种以前靠 readCommandPatterns 里那条 open( 特判，太脆。
+            if isInterpreterWithCode(segment) {
+                return ref + "（解释器执行）"
+            }
+            return ref
         }
         return nil
+    }
+
+    /// 这一段是不是「解释器 + 内联代码」（`python3 -c`、`node -e`、`perl -e`）。
+    /// 这种段里出现密钥名就没有安全的解释，直接拦。
+    static func isInterpreterWithCode(_ segment: String) -> Bool {
+        guard firstMatch([interpreterPattern], in: segment) != nil else { return false }
+        guard let re = try? NSRegularExpression(pattern: #"(^|\s)-(e|c|E)\b"#) else { return false }
+        let range = NSRange(segment.startIndex..<segment.endIndex, in: segment)
+        return re.firstMatch(in: segment, options: [], range: range) != nil
+    }
+
+    /// 这一段是不是只有赋值（`f=.env`、`export K=.env`）。
+    private static func isAssignmentOnly(_ segment: String) -> Bool {
+        guard let re = try? NSRegularExpression(
+            pattern: #"^(export\s+)?[A-Za-z_][A-Za-z0-9_]*=\S*$"#) else { return false }
+        let range = NSRange(segment.startIndex..<segment.endIndex, in: segment)
+        return re.firstMatch(in: segment, options: [], range: range) != nil
     }
 
     // MARK: - 硬禁止

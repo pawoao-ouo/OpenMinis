@@ -60,6 +60,9 @@ struct LogManagementView: View {
             Picker("Tab", selection: $tab) {
                 Text("Logs").tag("logs")
                 Text("Config Changes").tag("config-audit")
+                // 命令审计：按人分本的账本 + 隔离区（认不出人设的记录）。
+                // 隔离区只有这一页能看，会话里的 AI 通过 minis-config 读不到。
+                Text("Command Audit").tag("shell-audit")
             }
             .pickerStyle(.segmented)
             .padding(.horizontal)
@@ -67,6 +70,8 @@ struct LogManagementView: View {
 
             if tab == "config-audit" {
                 ConfigAuditView()
+            } else if tab == "shell-audit" {
+                ShellAuditView()
             } else {
                 logsBody
             }

@@ -165,13 +165,23 @@ final class ShellAuditLog {
         let at: Date
     }
     private let approvalLock = NSLock()
-    private var approvalMarks: [String: ApprovalMark] = [:]
+    /// 一个键挂一**队**标记，不是一格。
+    ///
+    /// 同一个会话里同一条命令可能并发跑两次（AI 一轮里连发两次同一个工具调用），
+    /// 两次都过「先问」关卡就留两个标记。用单格会互相覆盖：第一条执行取走标记、
+    /// 第二条拿到 nil，明明批过却记成没批。用队列，来几个放几个、取一个少一个。
+    private var approvalMarks: [String: [ApprovalMark]] = [:]
     /// 两分钟没被消费就作废：关卡放行后执行路径可能根本没走到（工具被别的
     /// 关卡拦下、参数解析失败），不能一直挂着。
     private let approvalMarkTTL: TimeInterval = 120
 
+    /// 标记的键。
+    ///
+    /// 命令两侧统一 trim：关卡拿到的是去掉首尾空白的版本，执行路径拿到的是
+    /// 原样（可能带尾随换行）——不 trim 的话两边算出不同的键，标记永远取不到。
     private func approvalKey(sessionId: String, command: String) -> String {
-        "\(sessionId)\u{0}\(command)"
+        let normalizedCommand = command.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(sessionId)\u{0}\(normalizedCommand)"
     }
 
     /// 关卡放行时调一下，记下「怎么放行的」。
@@ -179,15 +189,26 @@ final class ShellAuditLog {
         approvalLock.lock(); defer { approvalLock.unlock() }
         let now = Date()
         // 顺手清过期项：这张表最多几条，清一遍很便宜。
-        approvalMarks = approvalMarks.filter { now.timeIntervalSince($0.value.at) < approvalMarkTTL }
-        approvalMarks[approvalKey(sessionId: sessionId, command: command)] = ApprovalMark(tag: tag, at: now)
+        approvalMarks = approvalMarks.compactMapValues { marks in
+            let alive = marks.filter { now.timeIntervalSince($0.at) < approvalMarkTTL }
+            return alive.isEmpty ? nil : alive
+        }
+        approvalMarks[approvalKey(sessionId: sessionId, command: command), default: []]
+            .append(ApprovalMark(tag: tag, at: now))
     }
 
     /// 执行路径取一次（消费掉）。没有标记返回 nil——说明这条命令没经过「先问」。
     func takeApprovalTag(sessionId: String, command: String) -> String? {
         approvalLock.lock(); defer { approvalLock.unlock() }
         let key = approvalKey(sessionId: sessionId, command: command)
-        guard let mark = approvalMarks.removeValue(forKey: key) else { return nil }
+        guard var marks = approvalMarks[key], !marks.isEmpty else { return nil }
+        var mark = marks.removeFirst()
+        if marks.isEmpty {
+            approvalMarks.removeValue(forKey: key)
+        } else {
+            approvalMarks[key] = marks
+        }
+        // 最老的那个过期了也算没有——不能拿一个两分钟前的批准去放行现在的命令。
         guard Date().timeIntervalSince(mark.at) < approvalMarkTTL else { return nil }
         return mark.tag
     }
@@ -225,7 +246,13 @@ final class ShellAuditLog {
         let sessions = await Task.detached(priority: .utility) {
             ShellAuditStoreCore.legacySessionIds(base: base)
         }.value
-        guard !sessions.isEmpty else { return ShellAuditStoreCore.MigrationResult() }
+        // [P2] sessions 为空也必须往下走。
+        //
+        // 以前这里 `guard !sessions.isEmpty else { return }` 直接返回，
+        // 于是「旧文件里一行 session 字段都没有」的情况永远不会被处理——
+        // 那份文件就永远平铺在 shell-audit/ 根下，谁也读不到（读路径已经按人
+        // 分了），但也永远没人清。查不到 session 的行本来就该封存进隔离区，
+        // 那条路不需要任何 session 名单。
         var personaBySession: [String: String] = [:]
         for sid in sessions {
             if let pid = await ChatStore.shared.personaId(for: sid) {
@@ -233,8 +260,8 @@ final class ShellAuditLog {
             }
         }
         return await Task.detached(priority: .utility) {
-            ShellAuditStoreCore.migrateLegacyFlatFiles(base: base,
-                                                       lookup: { personaBySession[$0] })
+            // 走共享的入口函数：测试调的也是它，不会出现「测试绕开了生产那段 guard」。
+            ShellAuditStoreCore.migrateLegacy(base: base, personaBySession: personaBySession)
         }.value
     }
 

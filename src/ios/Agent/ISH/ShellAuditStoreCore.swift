@@ -141,10 +141,41 @@ enum ShellAuditStoreCore {
         }
     }
 
-    /// 读目标文件里已有的行（去重用）。
-    static func readLines(at url: URL, fileManager: FileManager) -> [String] {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
-        return text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+    /// 迁移标记：shell-audit/.migrated/<源文件名>.lines，一行一个已迁走的行号。
+    ///
+    /// 放在 shell-audit 下的点目录里，不会被当成月度账本扫到。
+    private static func markerURL(base: URL, source: String, fileManager: FileManager) -> URL? {
+        let dir = base.appendingPathComponent("shell-audit/.migrated", isDirectory: true)
+        try? fileManager.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("\(source).lines")
+    }
+
+    /// 这份旧文件里已经迁过哪些行号。
+    static func migratedLineNumbers(base: URL, source: String,
+                                    fileManager: FileManager = .default) -> Set<Int> {
+        guard let url = markerURL(base: base, source: source, fileManager: fileManager),
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        var out = Set<Int>()
+        for token in text.split(whereSeparator: { $0 == "\n" || $0 == " " }) {
+            if let n = Int(token) { out.insert(n) }
+        }
+        return out
+    }
+
+    /// 记下这批迁走的行号（追加，不覆盖——上次迁的也要留着）。
+    private static func markMigrated(base: URL, source: String, lineNumbers: [Int],
+                                     fileManager: FileManager = .default) {
+        guard !lineNumbers.isEmpty,
+              let url = markerURL(base: base, source: source, fileManager: fileManager) else { return }
+        let payload = lineNumbers.map(String.init).joined(separator: "\n") + "\n"
+        if fileManager.fileExists(atPath: url.path) {
+            guard let handle = try? FileHandle(forWritingTo: url) else { return }
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: Data(payload.utf8))
+        } else {
+            try? payload.write(to: url, atomically: true, encoding: .utf8)
+        }
     }
 
     /// 扫一遍旧版平铺文件，把里面出现过的 session 都收集出来。
@@ -166,6 +197,22 @@ enum ShellAuditStoreCore {
             }
         }
         return ids
+    }
+
+    /// 迁移的**入口**。生产代码和测试都走这里，不各走各的。
+    ///
+    /// 以前入口在 ShellAuditLog 里，带一句 `guard !sessions.isEmpty else { return }`：
+    /// 旧文件里一行 session 都没有时直接返回，那份文件就永远平铺在根下。
+    /// 那个早退只在入口存在，直调 `migrateLegacyFlatFiles` 的测试根本碰不到——
+    /// 所以这里把「收 session → 查人设 → 拆账」整条收成一个函数，
+    /// 测试调它，就等于调生产入口。
+    ///
+    /// `personaBySession` 可以传空字典：查不到任何会话也要往下走，
+    /// 因为无 session 的行本来就该封存。
+    static func migrateLegacy(base: URL,
+                              personaBySession: [String: String],
+                              fileManager: FileManager = .default) -> MigrationResult {
+        migrateLegacyFlatFiles(base: base, lookup: { personaBySession[$0] }, fileManager: fileManager)
     }
 
     /// 把旧版平铺的 `<base>/shell-audit/YYYY-MM.jsonl` 按人拆开。
@@ -227,17 +274,21 @@ enum ShellAuditStoreCore {
                 do {
                     try fileManager.createDirectory(at: dest.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)
-                    // [P2-2 幂等] 上次迁到一半失败，旧文件还在，重迁时已经写进去的
-                    // 行会被再追加一遍。所以写之前先读目标文件，把这批里已经存在的
-                    // 行剔掉再写。用「整行文本」做键：同一行内容重复是可能的
-                    // （两条一样的命令），但同一行文本重复出现才是这份旧账的特征，
-                    // 用它去重不会误删真实记录。
-                    let existing = Set(readLines(at: dest, fileManager: fileManager))
-                    var pending = lines.filter { !existing.contains($0) }
-                    // 同一批内部也可能有重复行（旧账里本来就有重复），
-                    // 只留第一次出现，避免自己跟自己重复。
-                    var seen = Set<String>()
-                    pending = pending.filter { seen.insert($0).inserted }
+                    // [P3-1 幂等键] 上次迁到一半失败、旧文件还在，重迁时已经写进去的
+                    // 行会被再追加一遍。
+                    //
+                    // 不能用「整行文本」做去重键：旧账里两条一模一样的命令是真记录
+                    // （同一分钟跑了两遍），按文本去重会把后一条吃掉——那是丢账。
+                    // 用「源文件 + 行号」做键：同一行只迁一次，内容相同的不同行
+                    // 各迁各的。已经迁过的行号记在账本目录下的迁移标记文件里。
+                    let doneLines = migratedLineNumbers(base: base, source: name, fileManager: fileManager)
+                    var pending: [String] = []
+                    var newLineNumbers: [Int] = []
+                    for (offset, line) in lines.enumerated() {
+                        if doneLines.contains(offset) { continue }
+                        pending.append(line)
+                        newLineNumbers.append(offset)
+                    }
                     if pending.isEmpty { continue }
 
                     let payload = pending.joined(separator: "\n") + "\n"
@@ -255,6 +306,9 @@ enum ShellAuditStoreCore {
                         result.moved += pending.count
                         result.personas.insert(pid)
                     }
+                    // 记下这批已经迁走的行号。写失败会走 catch，不会记，
+                    // 所以下次还会重试这些行。
+                    markMigrated(base: base, source: name, lineNumbers: newLineNumbers, fileManager: fileManager)
                 } catch {
                     writeFailed = true
                 }
