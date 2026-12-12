@@ -110,6 +110,14 @@ enum ShellAuditStoreCore {
                 }
             }
         }
+        // 封存的行也补一个 persona 字段，写明「无归属」——封进隔离区以后
+        // 一眼能看出这是历史遗留、不是某个人的账。没有 session 字段的行
+        // 也走这条路，所以它们不会永远平铺在根目录下。
+        obj["persona"] = quarantinePersonaId
+        if let out = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+           let text = String(data: out, encoding: .utf8) {
+            return RoutedLine(personaId: quarantinePersonaId, line: text)
+        }
         return RoutedLine(personaId: quarantinePersonaId, line: line)
     }
 
@@ -131,6 +139,12 @@ enum ShellAuditStoreCore {
         var summary: String {
             "moved \(moved) line(s) into \(personas.count) persona dir(s); sealed \(sealed) line(s) as unattributed"
         }
+    }
+
+    /// 读目标文件里已有的行（去重用）。
+    static func readLines(at url: URL, fileManager: FileManager) -> [String] {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        return text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
     }
 
     /// 扫一遍旧版平铺文件，把里面出现过的 session 都收集出来。
@@ -191,10 +205,14 @@ enum ShellAuditStoreCore {
             if !monthOK { result.unparsable += 1 }
 
             var buckets: [String: [String]] = [:]
+            var sawAnyLine = false
             for rawLine in text.split(separator: "\n", omittingEmptySubsequences: true) {
+                sawAnyLine = true
                 let routed = routeLine(String(rawLine), lookup: lookup)
                 buckets[routed.personaId, default: []].append(routed.line)
             }
+            // 全是空行/坏行也要处理：routeLine 会把它们全归到隔离区，
+            // 所以不会出现「一个桶都没有」的情况。真没有内容的文件直接删。
 
             // 先全部写成功，再删旧文件。
             var writeFailed = false
@@ -209,7 +227,20 @@ enum ShellAuditStoreCore {
                 do {
                     try fileManager.createDirectory(at: dest.deletingLastPathComponent(),
                                                     withIntermediateDirectories: true)
-                    let payload = lines.joined(separator: "\n") + "\n"
+                    // [P2-2 幂等] 上次迁到一半失败，旧文件还在，重迁时已经写进去的
+                    // 行会被再追加一遍。所以写之前先读目标文件，把这批里已经存在的
+                    // 行剔掉再写。用「整行文本」做键：同一行内容重复是可能的
+                    // （两条一样的命令），但同一行文本重复出现才是这份旧账的特征，
+                    // 用它去重不会误删真实记录。
+                    let existing = Set(readLines(at: dest, fileManager: fileManager))
+                    var pending = lines.filter { !existing.contains($0) }
+                    // 同一批内部也可能有重复行（旧账里本来就有重复），
+                    // 只留第一次出现，避免自己跟自己重复。
+                    var seen = Set<String>()
+                    pending = pending.filter { seen.insert($0).inserted }
+                    if pending.isEmpty { continue }
+
+                    let payload = pending.joined(separator: "\n") + "\n"
                     if fileManager.fileExists(atPath: dest.path) {
                         let handle = try FileHandle(forWritingTo: dest)
                         defer { try? handle.close() }
@@ -219,9 +250,9 @@ enum ShellAuditStoreCore {
                         try payload.write(to: dest, atomically: true, encoding: .utf8)
                     }
                     if pid == quarantinePersonaId {
-                        result.sealed += lines.count
+                        result.sealed += pending.count
                     } else {
-                        result.moved += lines.count
+                        result.moved += pending.count
                         result.personas.insert(pid)
                     }
                 } catch {
@@ -234,6 +265,7 @@ enum ShellAuditStoreCore {
             } else {
                 result.failedFiles.append(name)
             }
+            if !sawAnyLine { try? fileManager.removeItem(at: url) }
         }
         return result
     }

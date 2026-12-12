@@ -13,6 +13,19 @@ struct ShellCommandEntry {
     var exitedAt: Date?
 }
 
+/// 按人设过滤的规则，单独抽出来是为了能在 CI 里真跑断言
+/// （RingBuffer 是 actor，和 UIKit 之外的东西混在一起不好单独编）。
+enum ShellCommandEntryFilter {
+    /// `personaId == nil` 只留**没有归属**的条目。
+    ///
+    /// 这条规则被写反过一次：注释说「只导出无归属」，代码返回全部，
+    /// 于是认不出人设时把所有人的命令文本都写进了崩溃报告。
+    static func byPersona(_ entries: [ShellCommandEntry], personaId: String?) -> [ShellCommandEntry] {
+        guard let personaId else { return entries.filter { $0.personaId == nil } }
+        return entries.filter { $0.personaId == personaId }
+    }
+}
+
 actor ShellCommandRingBuffer {
     static let shared = ShellCommandRingBuffer()
     private let capacity = 10
@@ -36,12 +49,13 @@ actor ShellCommandRingBuffer {
     /// ［persona］只要某个人设自己的那些条目。
     ///
     /// 崩溃报告会写进 App 容器、也会出现在「上一轮崩溃」提示里；把别人的
-    /// 命令文本带进去，等于绕开账本隔离。`personaId` 为 nil 时返回全部
-    /// （只有「她自己在设置里看全局」这种调用方会传 nil）。
+    /// 命令文本带进去，等于绕开账本隔离。
+    ///
+    /// `personaId == nil` 只返回**没有归属**的条目——认不出人设时既不能看
+    /// 自己的（不知道是谁），更不能看别人的。以前这里返回全部，注释却写
+    /// 「只导出无归属」，代码和注释相反，等于原样漏出去。
     nonisolated static func snapshot(forPersona personaId: String?) -> [ShellCommandEntry] {
-        let all = syncSnapshot
-        guard let personaId else { return all }
-        return all.filter { $0.personaId == personaId }
+        ShellCommandEntryFilter.byPersona(syncSnapshot, personaId: personaId)
     }
 
     func didStart(command: String, sessionId: String, personaId: String? = nil) -> Int {

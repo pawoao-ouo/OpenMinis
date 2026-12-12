@@ -125,6 +125,7 @@ jobs:
           swiftc -O -o /tmp/audit-isolation-tests \
             ../../Agent/ISH/ShellAuditStoreCore.swift \
             ../../Agent/ISH/ShellCommandPolicy.swift \
+            ../../Agent/ISH/ShellCommandRingBuffer.swift \
             AuditIsolationTests.swift
           /tmp/audit-isolation-tests
 

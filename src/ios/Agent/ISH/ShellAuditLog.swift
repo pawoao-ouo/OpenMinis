@@ -54,7 +54,8 @@ final class ShellAuditLog {
     /// `correlationId` 用来把「审批放行」和「执行结果」两条串起来（同一条命令
     /// 走完关卡又跑完，会有两条记录）；传 nil 就是单条。
     func record(personaId: String?, sessionId: String, command: String, decision: Decision,
-                exitCode: Int?, output: String? = nil, correlationId: String? = nil) {
+                exitCode: Int?, output: String? = nil, correlationId: String? = nil,
+                approval: String? = nil) {
         let safeCommand = ShellCommandPolicy.redactSecrets(command)
         let summary = output.map { text -> String in
             let redacted = ShellCommandPolicy.redactSecrets(text)
@@ -77,6 +78,7 @@ final class ShellAuditLog {
         if let summary, !summary.isEmpty { entry["outputHead"] = summary }
         if let hash { entry["outputSHA256Prefix"] = hash }
         if let correlationId { entry["correlationId"] = correlationId }
+        if let approval { entry["approval"] = approval }
 
         queue.async { [weak self] in
             guard let self, let url = self.fileURL(personaId: resolvedPersona) else { return }
@@ -94,19 +96,43 @@ final class ShellAuditLog {
 
     // MARK: - 读
 
-    /// 某人自己账本的最近 N 条。`personaId` 必传；传 nil 读隔离区——
-    /// 隔离区只给「她自己在设置里看」，不给任何会话。
+    /// 某人自己账本的最近 N 条。
+    ///
+    /// `personaId == nil` 返回空数组——不是隔离区的内容。隔离区是给没有归属
+    /// 的记录用的，只让设置页的显式入口读（`quarantineRecent`），任何会话
+    /// 的配置读取都不许拿到。以前 nil 会被消毒成隔离区目录，等于谁都能看。
     func recent(personaId: String?, limit: Int = 200) -> [String] {
+        guard let personaId, !personaId.isEmpty else { return [] }
         let resolved = ShellAuditStoreCore.sanitizePersonaId(personaId)
+        guard resolved != ShellAuditStoreCore.quarantinePersonaId else { return [] }
         guard let url = fileURL(personaId: resolved),
               let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
         let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
         return lines.suffix(limit).map(String.init)
     }
 
-    /// 某人当月账本文件路径（能导出）。别人的路径拿不到。
+    /// 某人当月账本文件路径（能导出）。别人的路径拿不到；nil 也不给路径。
     func currentFilePath(personaId: String?) -> String? {
-        fileURL(personaId: ShellAuditStoreCore.sanitizePersonaId(personaId))?.path
+        guard let personaId, !personaId.isEmpty else { return nil }
+        let resolved = ShellAuditStoreCore.sanitizePersonaId(personaId)
+        guard resolved != ShellAuditStoreCore.quarantinePersonaId else { return nil }
+        return fileURL(personaId: resolved)?.path
+    }
+
+    /// 隔离区内容（没有归属的记录）。
+    ///
+    /// 只给设置页的显式入口读——「她自己在设置里看一眼这些没人认领的账」。
+    /// 不进任何 `ConfigRegistry` reader，会话里的 AI 读不到。
+    func quarantineRecent(limit: Int = 200) -> [String] {
+        guard let url = fileURL(personaId: ShellAuditStoreCore.quarantinePersonaId),
+              let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: true)
+        return lines.suffix(limit).map(String.init)
+    }
+
+    /// 隔离区当月文件路径，给设置页的「导出」用。
+    var quarantineFilePath: String? {
+        fileURL(personaId: ShellAuditStoreCore.quarantinePersonaId)?.path
     }
 
     /// 全部人设目录（只给设置页列清单用，不读内容）。
@@ -123,6 +149,47 @@ final class ShellAuditLog {
             }
         }
         return dirs.sorted()
+    }
+
+    // MARK: - 放行标记（把两条记录合成一条）
+
+    /// 关卡放行了一条「先问」档命令，但执行结果要在执行路径才记。
+    /// 以前两处各记一条（askApproved + executed），同一条命令两行，对不上账。
+    ///
+    /// 现在关卡只留一个标记，执行路径写**一行**时带上「怎么放行的」：
+    ///   "sessionGrant" —— 这一次会话里点过「不再问」
+    ///   "userApproved" —— 用户当场点了同意
+    /// 标记只在内存里、带过期，消费一次就删（同一条命令重复执行不会串）。
+    private struct ApprovalMark {
+        let tag: String
+        let at: Date
+    }
+    private let approvalLock = NSLock()
+    private var approvalMarks: [String: ApprovalMark] = [:]
+    /// 两分钟没被消费就作废：关卡放行后执行路径可能根本没走到（工具被别的
+    /// 关卡拦下、参数解析失败），不能一直挂着。
+    private let approvalMarkTTL: TimeInterval = 120
+
+    private func approvalKey(sessionId: String, command: String) -> String {
+        "\(sessionId)\u{0}\(command)"
+    }
+
+    /// 关卡放行时调一下，记下「怎么放行的」。
+    func noteApproval(sessionId: String, command: String, tag: String) {
+        approvalLock.lock(); defer { approvalLock.unlock() }
+        let now = Date()
+        // 顺手清过期项：这张表最多几条，清一遍很便宜。
+        approvalMarks = approvalMarks.filter { now.timeIntervalSince($0.value.at) < approvalMarkTTL }
+        approvalMarks[approvalKey(sessionId: sessionId, command: command)] = ApprovalMark(tag: tag, at: now)
+    }
+
+    /// 执行路径取一次（消费掉）。没有标记返回 nil——说明这条命令没经过「先问」。
+    func takeApprovalTag(sessionId: String, command: String) -> String? {
+        approvalLock.lock(); defer { approvalLock.unlock() }
+        let key = approvalKey(sessionId: sessionId, command: command)
+        guard let mark = approvalMarks.removeValue(forKey: key) else { return nil }
+        guard Date().timeIntervalSince(mark.at) < approvalMarkTTL else { return nil }
+        return mark.tag
     }
 
     // MARK: - 会话 → 人设

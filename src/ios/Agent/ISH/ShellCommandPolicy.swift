@@ -99,48 +99,119 @@ enum ShellCommandPolicy {
     private static let ambiguousPrefixes = ["chmod ", "chown ", "touch ", "mkdir ",
                                             "rm ", "mv ", "install "]
 
-    /// 写入前缀里出现这些，就不再是「纯写」，必须回到正常判定：
-    ///   `$(cat .env)` / 反引号 —— 命令替换，值会在写入前被读出来、还会回显；
-    ///   `|` 之后有读命令 —— `echo hi | cat .env` 的前缀是 echo，后段在读密钥。
-    /// dd 和 mv 单独处理：dd 本身就是读，mv 是改名的前置步骤。
-    private static func hasSubstitutionOrReadPipeline(_ command: String) -> Bool {
-        if command.contains("$(") || command.contains("`") { return true }
-        // 管道：只要任何一段命中读命令，就算读。
-        let segments = command.split(separator: "|", omittingEmptySubsequences: false)
-        if segments.count > 1 {
-            for segment in segments.dropFirst() {
-                if firstMatch(readCommandPatterns, in: String(segment)) != nil { return true }
-                // 后段是 `dd` 也算读
-                if firstMatch([#"\bdd\b"#], in: String(segment)) != nil { return true }
+    /// 把一条命令切成「会被 shell 依次执行的最小单元」。
+    ///
+    /// 按 `;`、`&&`、`||`、单个 `|`、换行切，但引号和反引号里的分隔符不算。
+    /// 为什么必须切：`echo hi; cat .env` 的整条命令不以读命令开头，以前只查
+    /// 行首前缀，于是整条按「写」放行——后面的 cat 已经把密钥读出来回显了。
+    /// 一个单元一个单元地判，任一段在读密钥就按最严档拦。
+    static func commandSegments(_ command: String) -> [String] {
+        var out: [String] = []
+        var current = ""
+        var inSingle = false
+        var inDouble = false
+        var i = command.startIndex
+        while i < command.endIndex {
+            let ch = command[i]
+            let next = command.index(after: i)
+            if ch == "'" && !inDouble {
+                inSingle.toggle(); current.append(ch); i = next; continue
             }
+            if ch == "\"" && !inSingle {
+                inDouble.toggle(); current.append(ch); i = next; continue
+            }
+            if !inSingle && !inDouble {
+                let isDoubleAmp = (ch == "&" && next < command.endIndex && command[next] == "&")
+                let isDoubleBar = (ch == "|" && next < command.endIndex && command[next] == "|")
+                if ch == ";" || ch == "\n" || ch == "|" || ch == "&" {
+                    out.append(current)
+                    current = ""
+                    i = (isDoubleAmp || isDoubleBar) ? command.index(after: next) : next
+                    continue
+                }
+            }
+            current.append(ch)
+            i = next
         }
-        return false
+        out.append(current)
+        return out.filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
     }
 
-    private static func secretReadHit(in command: String) -> String? {
-        guard let secret = firstMatch(secretNamePatterns, in: command) else { return nil }
-        let trimmed = command.trimmingCharacters(in: .whitespaces)
-
-        // [P1] 写入前缀只有「真的只写了这一下」才放行。
-        // `echo $(cat .env)` 以 echo 开头，以前整条放行——值直接被读出来回显。
-        if writerPrefixes.contains(where: { trimmed.hasPrefix($0) }),
-           !hasSubstitutionOrReadPipeline(command) {
-            return nil
+    /// 这一段是不是「只在写密钥文件」——只有这种才允许放行。
+    ///
+    /// 纯写的条件：以写命令开头，且段内没有命令替换、没有进程替换、
+    /// 没有输入重定向（`<` 是读进来），也没有读命令。
+    private static func isPureSecretWrite(_ segment: String) -> Bool {
+        let trimmed = segment.trimmingCharacters(in: .whitespaces)
+        guard writerPrefixes.contains(where: { trimmed.hasPrefix($0) }) else { return false }
+        if trimmed.contains("$(") || trimmed.contains("`") { return false }
+        // 进程替换 `<(cat .env)` 是读。
+        if trimmed.contains("<(") || trimmed.contains(">(") { return false }
+        // 输入重定向只有**源是密钥文件**时才算读。
+        // `cat > .env < /dev/null` 是正常写，不能因为有个 `<` 就当读。
+        for source in redirectSources(trimmed) {
+            if firstMatch(secretNamePatterns, in: source) != nil { return false }
         }
+        // 段内出现读命令（`cat > .env` 里的 cat 是写，要排除掉再判）
+        var stripped = trimmed
+        if stripped.hasPrefix("cat >") || stripped.hasPrefix("cat >>") {
+            stripped = String(stripped.dropFirst(stripped.hasPrefix("cat >>") ? 6 : 5))
+        }
+        if firstMatch(readCommandPatterns, in: stripped) != nil { return false }
+        return true
+    }
 
-        // dd 读文件：`dd if=.env` 就是 cat，`dd if=.env of=/tmp/x` 还多一份拷贝。
-        if firstMatch([#"\bdd\b"#], in: command) != nil,
-           firstMatch([#"\bif\s*=\s*\S"#], in: command) != nil {
+    /// 单段判定：这一段有没有在读密钥文件。
+    ///
+    /// 返回命中的密钥特征（用来给出拦下的理由），没命中返回 nil。
+    private static func segmentReadsSecret(_ segment: String) -> String? {
+        guard let secret = firstMatch(secretNamePatterns, in: segment) else { return nil }
+        let trimmed = segment.trimmingCharacters(in: .whitespaces)
+
+        // 纯写段落放行（`echo 'A=1' > .env`、`cat > .env`）。
+        if isPureSecretWrite(segment) { return nil }
+
+        // dd 带 if= 就是读。
+        if firstMatch([#"\bdd\b"#], in: segment) != nil,
+           firstMatch([#"\bif\s*=\s*\S"#], in: segment) != nil {
             return secret
         }
 
-        // mv 改名：`mv .env .env.bak && cat .env.bak` 能绕开名字规则。
-        // 改名本身不是读，但它把「密钥文件名」这个唯一的抓手弄没了，必须过问。
+        // mv 改名：把密钥文件名这个唯一抓手弄没了，后面 cat 新名就绕过名字规则。
+        // 逐段判，所以 `true && mv .env x` 也跑不掉。
         if trimmed.hasPrefix("mv ") { return secret }
 
-        guard firstMatch(readCommandPatterns, in: command) != nil else { return nil }
+        // 输入重定向：`tee x < .env` 把密钥内容整份喂给了 tee，本身就是读。
+        // 只看重定向的**源**（`<` 后面那个 token），不看整段——否则
+        // `cat > .env < /dev/null` 这种正常写也会被误伤。
+        for source in redirectSources(segment) {
+            if firstMatch(secretNamePatterns, in: source) != nil { return secret }
+        }
+
+        // 没有读命令的段落（比如 `rm .env` 清理、`chmod 600 ~/.ssh/id_rsa`）不算读。
+        guard firstMatch(readCommandPatterns, in: segment) != nil else { return nil }
         if ambiguousPrefixes.contains(where: { trimmed.hasPrefix($0) }) { return nil }
         return secret
+    }
+
+    /// 取出一段里所有输入重定向的来源：`< x`、`<.env`、`0< file`。
+    /// 跳过 `<(…)` 进程替换（那是另一个检查管的事）和 `2<&1` 这种 fd 复制。
+    private static func redirectSources(_ segment: String) -> [String] {
+        guard let re = try? NSRegularExpression(pattern: #"(^|[^0-9&])<\s*([^\s<>&|;(]+)"#) else { return [] }
+        let range = NSRange(segment.startIndex..<segment.endIndex, in: segment)
+        return re.matches(in: segment, options: [], range: range).compactMap { m in
+            Range(m.range(at: 2), in: segment).map { String(segment[$0]) }
+        }
+    }
+
+    private static func secretReadHit(in command: String) -> String? {
+        // 先看整条命令有没有密钥文件名——没有就没什么可判的，省一次切段。
+        guard firstMatch(secretNamePatterns, in: command) != nil else { return nil }
+        // 逐段判：任一段命中就拦。切段覆盖 `;`、`&&`、`||`、`|`、换行。
+        for segment in commandSegments(command) {
+            if let hit = segmentReadsSecret(segment) { return hit }
+        }
+        return nil
     }
 
     // MARK: - 硬禁止

@@ -134,9 +134,14 @@ extension AIChatViewModel {
     ///
     /// 只做一次重试：第二次还失败就是真失败（比如目录真有同名文件），
     /// 把原样的输出交回去，不掩盖真实错误。
-    /// 这个会话的人设，给账本用。解析不到返回 nil（记录进隔离区）。
+    /// 某个会话的人设，给账本用。解析不到返回 nil（记录进隔离区）。
+    ///
+    /// [P2-3] 缓存只在「sid 就是当前这个会话」时用。后台/并发命令会带着别的
+    /// sessionId 进来（HelperRunner、跨会话工具调用），拿当前会话的人设去给
+    /// 它定账，等于把命令记到别人账上。sid 不匹配就老老实实查库。
     private func auditPersonaId(for sid: String) async -> String? {
-        await ShellAuditLog.resolvePersonaId(sessionId: sid, cached: sessionPersonaId)
+        let cached = (sid == sessionId) ? sessionPersonaId : nil
+        return await ShellAuditLog.resolvePersonaId(sessionId: sid, cached: cached)
     }
 
     private func runWithDeadEntryHeal(
@@ -230,7 +235,9 @@ extension AIChatViewModel {
                         correlationId: String? = nil) async throws -> CommandResult {
         let effectiveTimeout = timeout
 
-        let ringPersona = sessionPersonaId ?? PersonaStore.personaId(forSessionId: sid)
+        // [P2-3] 同一条规矩：缓存只在 sid 是当前会话时用。
+        let ringPersona = (sid == sessionId ? sessionPersonaId : nil)
+            ?? PersonaStore.personaId(forSessionId: sid)
         let cmdIdx = await ShellCommandRingBuffer.shared.didStart(
             command: auditCommand ?? command, sessionId: sid, personaId: ringPersona)
 
@@ -273,14 +280,19 @@ extension AIChatViewModel {
 
         // [P1-2] 跑完记一条：谁、哪条命令、退出码、输出摘要（哈希 + 前 200 字）。
         // ［persona］人设必带：解析不到就进隔离区，不进任何人的账本。
+        let recordedCommand = auditCommand ?? command
+        // [P2-1] 关卡如果放行过这条命令，把「怎么放行的」写进这同一行，
+        // 而不是另起一行。取一次就消费掉，同一条命令重复执行不会串。
+        let approvalTag = ShellAuditLog.shared.takeApprovalTag(sessionId: sid, command: recordedCommand)
         ShellAuditLog.shared.record(
             personaId: await auditPersonaId(for: sid),
             sessionId: sid,
-            command: auditCommand ?? command,
+            command: recordedCommand,
             decision: .executed,
             exitCode: result.exitCode,
             output: result.output,
-            correlationId: correlationId)
+            correlationId: correlationId,
+            approval: approvalTag)
 
         // Fold carriage-return sequences: simulate terminal line-overwrite behaviour.
         // Tools like yt-dlp emit "\r[download] X%" to overwrite the current line; without a TTY

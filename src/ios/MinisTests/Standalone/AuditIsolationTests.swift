@@ -168,17 +168,100 @@ struct AuditIsolationTests {
         checkEq("alice 账本还是 1 条",
                 readLines(ShellAuditStoreCore.fileURL(base: b4, personaId: "alice", month: month)).count, 1)
 
-        // [6] 密钥规则绕法
+        // [6] 密钥规则绕法（复合命令）
         print("\n[6] 密钥规则绕法")
+        // 单段
+        checkEq("直接读被拦", kind(ShellCommandPolicy.evaluate("cat .env")), .deny)
         checkEq("命令替换被拦", kind(ShellCommandPolicy.evaluate("echo $(cat .env)")), .deny)
         checkEq("反引号被拦", kind(ShellCommandPolicy.evaluate("echo `cat .env`")), .deny)
         checkEq("管道后段读被拦", kind(ShellCommandPolicy.evaluate("echo hi | cat .env")), .deny)
         checkEq("dd 读被拦", kind(ShellCommandPolicy.evaluate("dd if=.env of=/tmp/x")), .deny)
         checkEq("mv 改名被拦", kind(ShellCommandPolicy.evaluate("mv .env .env.bak")), .deny)
-        checkEq("直接读被拦", kind(ShellCommandPolicy.evaluate("cat .env")), .deny)
+        // 分号
+        checkEq("分号复合被拦", kind(ShellCommandPolicy.evaluate("echo hi; cat .env")), .deny)
+        checkEq("分号三段被拦", kind(ShellCommandPolicy.evaluate("cat /tmp/a; echo b; cat .env")), .deny)
+        // 与/或
+        checkEq("&& 复合被拦", kind(ShellCommandPolicy.evaluate("echo hi && cat .env")), .deny)
+        checkEq("|| 复合被拦", kind(ShellCommandPolicy.evaluate("true || cat .env")), .deny)
+        checkEq("&& 后 mv 被拦", kind(ShellCommandPolicy.evaluate("true && mv .env x")), .deny)
+        // 换行
+        checkEq("换行复合被拦", kind(ShellCommandPolicy.evaluate("echo hi\ncat .env")), .deny)
+        // 模糊前缀同病
+        checkEq("rm 后接读被拦", kind(ShellCommandPolicy.evaluate("rm x; cat .env")), .deny)
+        // 进程替换与输入重定向
+        checkEq("进程替换被拦", kind(ShellCommandPolicy.evaluate("echo <(cat .env)")), .deny)
+        checkEq("输入重定向被拦", kind(ShellCommandPolicy.evaluate("tee x < .env")), .deny)
+        checkEq("输入重定向到临时文件被拦", kind(ShellCommandPolicy.evaluate("tee /tmp/node_env < .env")), .deny)
+        // 正常读写不能误伤
         checkEq("普通写入仍放行", kind(ShellCommandPolicy.evaluate("echo 'A=1' > .env")), .allow)
+        checkEq("printf 写入仍放行", kind(ShellCommandPolicy.evaluate("printf 'A=1' > .env")), .allow)
+        checkEq("cat > 写入仍放行", kind(ShellCommandPolicy.evaluate("cat > .env")), .allow)
+        checkEq("写入接正常命令仍放行", kind(ShellCommandPolicy.evaluate("echo 'A=1' > .env && echo ok")), .allow)
+        checkEq("重定向到 devnull 仍放行", kind(ShellCommandPolicy.evaluate("cat > .env < /dev/null")), .allow)
         checkEq("chmod 仍放行", kind(ShellCommandPolicy.evaluate("chmod 600 ~/.ssh/id_rsa")), .allow)
         checkEq("rm .env 仍放行", kind(ShellCommandPolicy.evaluate("rm .env")), .allow)
+        checkEq("普通命令仍放行", kind(ShellCommandPolicy.evaluate("echo done")), .allow)
+
+        // [7] 旧账迁移幂等 + 无 session 行也封存
+        print("\n[7] 迁移幂等 与 无 session 行封存")
+        let b7 = makeBase("idem")
+        let audit7 = b7.appendingPathComponent("shell-audit", isDirectory: true)
+        try? FileManager.default.createDirectory(at: audit7, withIntermediateDirectories: true)
+        let legacy7 = audit7.appendingPathComponent("\(month).jsonl")
+        append(legacy7, #"{"session":"s-a","command":"cmd-a1"}"#)
+        append(legacy7, #"{"command":"cmd-no-session"}"#)
+        let first = ShellAuditStoreCore.migrateLegacyFlatFiles(base: b7, lookup: { _ in "alice" })
+        checkEq("第一次迁 1 条", first.moved, 1)
+        checkEq("无 session 行封存 1 条", first.sealed, 1)
+        check("旧文件删了", !FileManager.default.fileExists(atPath: legacy7.path))
+
+        // 再造一份同样的旧文件（模拟上次写失败没删），重迁不能重复记账
+        append(legacy7, #"{"session":"s-a","command":"cmd-a1"}"#)
+        let second = ShellAuditStoreCore.migrateLegacyFlatFiles(base: b7, lookup: { _ in "alice" })
+        checkEq("重迁不再追加（幂等）", second.moved, 0)
+        let aliceAfter = readLines(ShellAuditStoreCore.fileURL(base: b7, personaId: "alice", month: month))
+        checkEq("alice 账本还是 1 条", aliceAfter.count, 1)
+        check("旧文件第二次也删了", !FileManager.default.fileExists(atPath: legacy7.path))
+
+        // 全是无 session 行的旧文件：必须封存，不能永远平铺在根下
+        let b8 = makeBase("nosession")
+        let audit8 = b8.appendingPathComponent("shell-audit", isDirectory: true)
+        try? FileManager.default.createDirectory(at: audit8, withIntermediateDirectories: true)
+        let legacy8 = audit8.appendingPathComponent("\(month).jsonl")
+        append(legacy8, #"{"command":"orphan-1"}"#)
+        append(legacy8, #"{"command":"orphan-2"}"#)
+        let r8 = ShellAuditStoreCore.migrateLegacyFlatFiles(base: b8, lookup: { _ in nil })
+        checkEq("两条都封存", r8.sealed, 2)
+        checkEq("没有一条迁进人设", r8.moved, 0)
+        check("平铺的旧文件已删", !FileManager.default.fileExists(atPath: legacy8.path))
+        let sealed8 = readLines(ShellAuditStoreCore.personaDirectory(base: b8,
+                                                                    personaId: ShellAuditStoreCore.quarantinePersonaId)
+            .appendingPathComponent(ShellAuditStoreCore.legacySealedFileName))
+        checkEq("封存文件里有 2 条", sealed8.count, 2)
+        check("封存行带无归属标记", sealed8.allSatisfy { $0.contains(ShellAuditStoreCore.quarantinePersonaId) })
+
+        // [8] 崩溃报告按人过滤：nil 只导出无归属的
+        print("\n[8] 崩溃报告导出过滤")
+        let entries = [
+            ShellCommandEntry(index: 0, startedAt: Date(), command: "alice-cmd",
+                              sessionId: "s1", personaId: "alice"),
+            ShellCommandEntry(index: 1, startedAt: Date(), command: "bob-cmd",
+                              sessionId: "s2", personaId: "bob"),
+            ShellCommandEntry(index: 2, startedAt: Date(), command: "orphan-cmd",
+                              sessionId: "s3", personaId: nil),
+        ]
+        let aliceOnly = ShellCommandEntryFilter.byPersona(entries, personaId: "alice")
+        checkEq("alice 只拿到 1 条", aliceOnly.count, 1)
+        check("alice 拿到的是自己的", aliceOnly.first?.command == "alice-cmd")
+        let bobOnly = ShellCommandEntryFilter.byPersona(entries, personaId: "bob")
+        checkEq("bob 只拿到 1 条", bobOnly.count, 1)
+        check("bob 拿到的是自己的", bobOnly.first?.command == "bob-cmd")
+        // 关键：nil 不能返回全部
+        let nilOnly = ShellCommandEntryFilter.byPersona(entries, personaId: nil)
+        checkEq("nil 只拿到无归属那 1 条", nilOnly.count, 1)
+        check("nil 拿到的是无归属的那条", nilOnly.first?.command == "orphan-cmd")
+        check("nil 没带出 alice 的命令", !nilOnly.contains { $0.command == "alice-cmd" })
+        check("nil 没带出 bob 的命令", !nilOnly.contains { $0.command == "bob-cmd" })
 
         print("")
         if failures == 0 { print("ALL PASS"); exit(0) }

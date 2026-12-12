@@ -57,9 +57,11 @@ enum ToolApprovalGate {
             // 按类别给会话放行，不按整条命令：点过「递归删除」不代表也允许强制推。
             let grantKey = "dangerous-shell:\(reason)"
             if suspension.hasSessionGrant(grantKey, sessionId: sessionId) {
-                ShellAuditLog.shared.record(personaId: auditPersona, sessionId: sessionId ?? "-",
-                                            command: trimmed,
-                                            decision: .askApproved, exitCode: nil, output: reason)
+                // [P2-1] 不在这里记一行。以前这里记 askApproved、执行完再记
+                // executed，同一条命令两行，对不上账。改成留一个标记，
+                // 执行路径写那一行时带上「会话放行」。
+                ShellAuditLog.shared.noteApproval(sessionId: sessionId ?? "-",
+                                                  command: trimmed, tag: "sessionGrant")
                 return .proceed
             }
             let denyMessage = "用户拒绝了这条危险命令（\(reason)），没有执行。"
@@ -76,14 +78,16 @@ enum ToolApprovalGate {
                 timeoutSeconds: 30
             )
             let result = outcome(of: decision, denyMessage: denyMessage)
-            // [P2-1] 只记「拒绝」。放行的这条以前在这里记一条 askApproved、
-            // 执行完又在 runRaw 记一条 executed，同一条命令两行，对不上账。
-            // 现在放行不在这里记，交给执行路径记一条 executed 带 exitCode——
+            // [P2-1] 只记「拒绝」。放行交给执行路径记一条 executed 带 exitCode——
             // 一条命令一行，谁批的、跑没跑成，都在那一行里。
-            if case .blocked = result {
+            switch result {
+            case .blocked:
                 ShellAuditLog.shared.record(personaId: auditPersona, sessionId: sessionId ?? "-",
                                             command: trimmed,
                                             decision: .askDenied, exitCode: nil, output: reason)
+            case .proceed:
+                ShellAuditLog.shared.noteApproval(sessionId: sessionId ?? "-",
+                                                  command: trimmed, tag: "userApproved")
             }
             return result
         case .allow:
