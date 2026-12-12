@@ -34,6 +34,13 @@ enum ToolApprovalGate {
 
         let suspension = ToolSuspensionService.shared
 
+        // ［persona］账本按人分文件，所以每条记录都得知道是谁的。
+        // 解析不到就传 nil → 记录进隔离区，不进任何人的账本（fail closed）。
+        // 绝不回退到「全局当前人设」：那会把这条命令记到别人账上。
+        let auditPersona = await ShellAuditLog.resolvePersonaId(
+            sessionId: sessionId ?? "",
+            cached: PersonaStore.personaId(forSessionId: sessionId ?? ""))
+
         // 0. [P0-8] 三档规矩：不许 → 先问 → 允许，不许的永远赢。
         //    这一层跑在 MCP 审批、日历写审批、shell 总开关前面，因为它管的是
         //    「这条命令本身能不能跑」，不是「这个工具要不要问她」。
@@ -42,14 +49,16 @@ enum ToolApprovalGate {
         switch ShellCommandPolicy.evaluate(trimmed) {
         case .deny(let reason):
             // [P1-2] 拦下的也记账：事后能看出「模型试过读密钥」。
-            ShellAuditLog.shared.record(sessionId: sessionId ?? "-", command: trimmed,
+            ShellAuditLog.shared.record(personaId: auditPersona, sessionId: sessionId ?? "-",
+                                        command: trimmed,
                                         decision: .denied, exitCode: nil, output: reason)
             return .blocked(reason)
         case .ask(let reason):
             // 按类别给会话放行，不按整条命令：点过「递归删除」不代表也允许强制推。
             let grantKey = "dangerous-shell:\(reason)"
             if suspension.hasSessionGrant(grantKey, sessionId: sessionId) {
-                ShellAuditLog.shared.record(sessionId: sessionId ?? "-", command: trimmed,
+                ShellAuditLog.shared.record(personaId: auditPersona, sessionId: sessionId ?? "-",
+                                            command: trimmed,
                                             decision: .askApproved, exitCode: nil, output: reason)
                 return .proceed
             }
@@ -67,11 +76,15 @@ enum ToolApprovalGate {
                 timeoutSeconds: 30
             )
             let result = outcome(of: decision, denyMessage: denyMessage)
-            let approved: Bool
-            if case .proceed = result { approved = true } else { approved = false }
-            ShellAuditLog.shared.record(sessionId: sessionId ?? "-", command: trimmed,
-                                        decision: approved ? .askApproved : .askDenied,
-                                        exitCode: nil, output: reason)
+            // [P2-1] 只记「拒绝」。放行的这条以前在这里记一条 askApproved、
+            // 执行完又在 runRaw 记一条 executed，同一条命令两行，对不上账。
+            // 现在放行不在这里记，交给执行路径记一条 executed 带 exitCode——
+            // 一条命令一行，谁批的、跑没跑成，都在那一行里。
+            if case .blocked = result {
+                ShellAuditLog.shared.record(personaId: auditPersona, sessionId: sessionId ?? "-",
+                                            command: trimmed,
+                                            decision: .askDenied, exitCode: nil, output: reason)
+            }
             return result
         case .allow:
             break

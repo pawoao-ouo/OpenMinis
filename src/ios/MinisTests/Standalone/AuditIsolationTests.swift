@@ -1,0 +1,176 @@
+import Foundation
+
+// MARK: - 审计账本按人隔离 + 密钥绕法的断言（CI 里真跑）
+//
+// 为什么单独一个可执行文件：XCTest 那份在 CI 里只编译不执行（原生依赖只有
+// 真机切片，模拟器链接不了）。这两件事都跟记忆隔离有关，必须真跑。
+//
+// 覆盖：
+//   1. 两个人设各记一条，各自只能读到自己的；
+//   2. persona id 里的 `..`、`/` 不能越出自己目录；
+//   3. 认不出人设的记录进隔离区，不进任何人的账本；
+//   4. 旧全局账本迁移：查得到人设的迁过去，查不到的封存，不发给任何人；
+//   5. 密钥规则的绕法：命令替换、反引号、管道后段读、dd、mv。
+
+@main
+struct AuditIsolationTests {
+
+    static var failures = 0
+
+    static func check(_ name: String, _ condition: Bool) {
+        if condition { print("  OK \(name)") }
+        else { print("  FAIL \(name)"); failures += 1 }
+    }
+
+    static func checkEq<T: Equatable>(_ name: String, _ a: T, _ b: T) {
+        if a == b { print("  OK \(name)") }
+        else { print("  FAIL \(name) — expected \(b), got \(a)"); failures += 1 }
+    }
+
+    // MARK: - 夹具
+
+    static func makeBase(_ name: String) -> URL {
+        let url = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("audit-iso-\(name)-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
+    }
+
+    static func append(_ url: URL, _ line: String) {
+        try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(),
+                                                 withIntermediateDirectories: true)
+        let data = Data((line + "\n").utf8)
+        if let handle = try? FileHandle(forWritingTo: url) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+        } else {
+            try? data.write(to: url)
+        }
+    }
+
+    static func readLines(_ url: URL) -> [String] {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return [] }
+        return text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+    }
+
+    // MARK: - 入口
+
+    static func main() {
+        print("Audit isolation standalone")
+        let month = "2026-12"
+
+        // [1] 两个人设各一条，各自只读到自己的
+        print("\n[1] 两个人设互不可见")
+        let b1 = makeBase("two")
+        let aliceURL = ShellAuditStoreCore.fileURL(base: b1, personaId: "alice", month: month)
+        let bobURL = ShellAuditStoreCore.fileURL(base: b1, personaId: "bob", month: month)
+        check("两个人的路径不同", aliceURL.path != bobURL.path)
+        check("alice 路径里有自己的 id", aliceURL.path.contains("/alice/"))
+        check("bob 路径里有自己的 id", bobURL.path.contains("/bob/"))
+
+        append(aliceURL, #"{"persona":"alice","command":"ls /home/alice"}"#)
+        append(bobURL, #"{"persona":"bob","command":"ls /home/bob"}"#)
+
+        let aliceLines = readLines(aliceURL)
+        let bobLines = readLines(bobURL)
+        checkEq("alice 只有一条", aliceLines.count, 1)
+        checkEq("bob 只有一条", bobLines.count, 1)
+        check("alice 读不到 bob 的命令", !aliceLines.joined().contains("/home/bob"))
+        check("bob 读不到 alice 的命令", !bobLines.joined().contains("/home/alice"))
+
+        // [2] persona id 不能越出自己目录
+        print("\n[2] 恶意 persona id 不能越级")
+        checkEq("`..` 进隔离区",
+                ShellAuditStoreCore.sanitizePersonaId(".."), ShellAuditStoreCore.quarantinePersonaId)
+        checkEq("`.` 进隔离区",
+                ShellAuditStoreCore.sanitizePersonaId("."), ShellAuditStoreCore.quarantinePersonaId)
+        checkEq("含 `/` 的进隔离区",
+                ShellAuditStoreCore.sanitizePersonaId("../me"), ShellAuditStoreCore.quarantinePersonaId)
+        checkEq("含 `..` 的进隔离区",
+                ShellAuditStoreCore.sanitizePersonaId("a..b"), ShellAuditStoreCore.quarantinePersonaId)
+        checkEq("空串进隔离区",
+                ShellAuditStoreCore.sanitizePersonaId(""), ShellAuditStoreCore.quarantinePersonaId)
+        checkEq("nil 进隔离区",
+                ShellAuditStoreCore.sanitizePersonaId(nil), ShellAuditStoreCore.quarantinePersonaId)
+        let evil = ShellAuditStoreCore.fileURL(base: b1, personaId: "../me", month: month)
+        check("恶意 id 的文件落在隔离区里，不在 shell-audit 根上",
+              evil.path.contains("/\(ShellAuditStoreCore.quarantinePersonaId)/"))
+        check("正常 UUID 原样保留",
+              ShellAuditStoreCore.sanitizePersonaId("A1B2-C3D4_e5") == "A1B2-C3D4_e5")
+
+        // [3] 认不出人设 → 隔离区，不进任何人的账本
+        print("\n[3] 认不出人设的记录不进任何人的账本")
+        let b3 = makeBase("quarantine")
+        let routed = ShellAuditStoreCore.routeLine(#"{"session":"s-unknown","command":"cat secret"}"#,
+                                                  lookup: { _ in nil })
+        checkEq("落进隔离区", routed.personaId, ShellAuditStoreCore.quarantinePersonaId)
+        let someone = ShellAuditStoreCore.fileURL(base: b3, personaId: "alice", month: month)
+        check("alice 的账本没被写", readLines(someone).isEmpty)
+
+        // [4] 旧账迁移
+        print("\n[4] 旧全局账本按人拆开")
+        let b4 = makeBase("migrate")
+        let auditRoot = b4.appendingPathComponent("shell-audit", isDirectory: true)
+        try? FileManager.default.createDirectory(at: auditRoot, withIntermediateDirectories: true)
+        let legacy = auditRoot.appendingPathComponent("\(month).jsonl")
+        // 三条：两条能查到人设，一条查不到
+        append(legacy, #"{"session":"s-a","command":"cmd-a","decision":"executed"}"#)
+        append(legacy, #"{"session":"s-b","command":"cmd-b","decision":"executed"}"#)
+        append(legacy, #"{"session":"s-gone","command":"cmd-orphan","decision":"executed"}"#)
+
+        let result = ShellAuditStoreCore.migrateLegacyFlatFiles(base: b4, lookup: { sid in
+            switch sid {
+            case "s-a": return "alice"
+            case "s-b": return "bob"
+            default: return nil
+            }
+        })
+        checkEq("迁走 2 条", result.moved, 2)
+        checkEq("封存 1 条", result.sealed, 1)
+        checkEq("涉及 2 个人设", result.personas.count, 2)
+        check("旧文件已删", !FileManager.default.fileExists(atPath: legacy.path))
+
+        let migratedAlice = readLines(ShellAuditStoreCore.fileURL(base: b4, personaId: "alice", month: month))
+        let migratedBob = readLines(ShellAuditStoreCore.fileURL(base: b4, personaId: "bob", month: month))
+        checkEq("alice 拿到 1 条", migratedAlice.count, 1)
+        checkEq("bob 拿到 1 条", migratedBob.count, 1)
+        check("alice 拿到的是自己的", migratedAlice.joined().contains("cmd-a"))
+        check("bob 拿到的是自己的", migratedBob.joined().contains("cmd-b"))
+        check("alice 没拿到别人的", !migratedAlice.joined().contains("cmd-b"))
+        check("迁移后补上了 persona 字段", migratedAlice.joined().contains("\"persona\""))
+
+        // 查不到人设的那条：封存，不在任何人的账本里
+        let sealedURL = ShellAuditStoreCore.personaDirectory(base: b4,
+                                                             personaId: ShellAuditStoreCore.quarantinePersonaId)
+            .appendingPathComponent(ShellAuditStoreCore.legacySealedFileName)
+        let sealed = readLines(sealedURL)
+        checkEq("封存 1 条", sealed.count, 1)
+        check("封存的是查不到人设的那条", sealed.joined().contains("cmd-orphan"))
+        check("alice 账本里没有孤儿", !migratedAlice.joined().contains("cmd-orphan"))
+        check("bob 账本里没有孤儿", !migratedBob.joined().contains("cmd-orphan"))
+
+        // [5] 重复迁移是幂等的（旧文件已经没了）
+        print("\n[5] 再迁一次不重复记账")
+        let again = ShellAuditStoreCore.migrateLegacyFlatFiles(base: b4, lookup: { _ in "alice" })
+        checkEq("没有新迁的", again.moved, 0)
+        checkEq("alice 账本还是 1 条",
+                readLines(ShellAuditStoreCore.fileURL(base: b4, personaId: "alice", month: month)).count, 1)
+
+        // [6] 密钥规则绕法
+        print("\n[6] 密钥规则绕法")
+        check("命令替换被拦", ShellCommandPolicy.evaluate("echo $(cat .env)") == .deny)
+        check("反引号被拦", ShellCommandPolicy.evaluate("echo `cat .env`") == .deny)
+        check("管道后段读被拦", ShellCommandPolicy.evaluate("echo hi | cat .env") == .deny)
+        check("dd 读被拦", ShellCommandPolicy.evaluate("dd if=.env of=/tmp/x") == .deny)
+        check("mv 改名被拦", ShellCommandPolicy.evaluate("mv .env .env.bak") == .deny)
+        check("直接读被拦", ShellCommandPolicy.evaluate("cat .env") == .deny)
+        check("普通写入仍放行", ShellCommandPolicy.evaluate("echo 'A=1' > .env") == .allow)
+        check("chmod 仍放行", ShellCommandPolicy.evaluate("chmod 600 ~/.ssh/id_rsa") == .allow)
+        check("rm .env 仍放行", ShellCommandPolicy.evaluate("rm .env") == .allow)
+
+        print("")
+        if failures == 0 { print("ALL PASS"); exit(0) }
+        print("\(failures) FAILURE(S)"); exit(1)
+    }
+}

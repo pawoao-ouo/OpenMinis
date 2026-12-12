@@ -41,6 +41,15 @@ extension AIChatViewModel {
                     let reconcileMs = (CFAbsoluteTimeGetCurrent() - reconcileStart) * 1000
                     logger.info("[KernelBoot] meta.db reconcile: \(pruned) dead entries pruned in \(String(format: "%.1f", reconcileMs))ms")
 
+                    // ［persona］旧版审计账本是所有人平铺在一个文件里，任何会话
+                    // 都能读到别人的命令和输出摘要。这里按 session 回查人设，
+                    // 把旧账拆进各自的目录；查不到人设的封存进隔离区，不发给
+                    // 任何人。读文件和拆账都在后台任务里跑，别卡启动。
+                    let migration = await ShellAuditLog.shared.migrateLegacyIfNeeded()
+                    if migration.moved > 0 || migration.sealed > 0 || !migration.failedFiles.isEmpty {
+                        logger.info("[Audit] legacy migration: \(migration.summary); failed files: \(migration.failedFiles.count)")
+                    }
+
                     let kernelStart = CFAbsoluteTimeGetCurrent()
                     let rootPath = RootfsManager.shared.rootfsPath.path
                     let err = ISHKernel.shared.boot(withRootPath: rootPath)

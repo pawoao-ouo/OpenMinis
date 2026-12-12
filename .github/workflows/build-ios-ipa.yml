@@ -118,6 +118,15 @@ jobs:
           swiftc -O -o /tmp/ctrl-key-tests \
             ../../iSH/Terminal/TerminalControlKeyMapper.swift TerminalControlKeyMapperTests.swift
           /tmp/ctrl-key-tests
+          # [T-ish-audit-persona-isolation] 审计账本按人隔离 + 密钥规则绕法。
+          # 这两件事都跟记忆隔离有关，必须真跑：两个人设各记一条互不可见、
+          # persona id 不能越级、旧账迁到各自目录、查不到的封存、
+          # 命令替换/反引号/管道/dd/mv 绕法全被拦。
+          swiftc -O -o /tmp/audit-isolation-tests \
+            ../../Agent/ISH/ShellAuditStoreCore.swift \
+            ../../Agent/ISH/ShellCommandPolicy.swift \
+            AuditIsolationTests.swift
+          /tmp/audit-isolation-tests
 
       - name: Archive OpenMinis clone app unsigned
         run: |

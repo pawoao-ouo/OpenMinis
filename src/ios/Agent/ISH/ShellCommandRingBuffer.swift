@@ -5,6 +5,9 @@ struct ShellCommandEntry {
     let startedAt: Date
     let command: String
     let sessionId: String
+    /// ［persona］这条命令属于谁。崩溃报告导出时按人过滤，不把一个人的
+    /// 命令文本写进另一个人看得到的报告里。nil = 当时没解析出人设。
+    let personaId: String?
     var exitCode: Int?
     var duration: TimeInterval?
     var exitedAt: Date?
@@ -30,7 +33,18 @@ actor ShellCommandRingBuffer {
         return _lastSnapshot
     }
 
-    func didStart(command: String, sessionId: String) -> Int {
+    /// ［persona］只要某个人设自己的那些条目。
+    ///
+    /// 崩溃报告会写进 App 容器、也会出现在「上一轮崩溃」提示里；把别人的
+    /// 命令文本带进去，等于绕开账本隔离。`personaId` 为 nil 时返回全部
+    /// （只有「她自己在设置里看全局」这种调用方会传 nil）。
+    nonisolated static func snapshot(forPersona personaId: String?) -> [ShellCommandEntry] {
+        let all = syncSnapshot
+        guard let personaId else { return all }
+        return all.filter { $0.personaId == personaId }
+    }
+
+    func didStart(command: String, sessionId: String, personaId: String? = nil) -> Int {
         let idx = counter
         counter += 1
         let trimmed = command.count > 500 ? String(command.prefix(500)) : command
@@ -38,7 +52,8 @@ actor ShellCommandRingBuffer {
             index: idx,
             startedAt: Date(),
             command: trimmed,
-            sessionId: sessionId
+            sessionId: sessionId,
+            personaId: personaId
         )
         entries.append(entry)
         if entries.count > capacity {

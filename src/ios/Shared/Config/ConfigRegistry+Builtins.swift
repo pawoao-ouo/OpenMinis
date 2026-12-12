@@ -1496,14 +1496,16 @@ extension ConfigRegistry {
             displayName: "Recent shell commands",
             description: "命令审计账本的最近 100 条（JSON 行）。每条记：时间、会话、批没批、命令、退出码、输出摘要哈希。账本只追加，按月切。",
             valueSchema: .array(.string(maxLength: 2000)),
-            reader: { .array(ShellAuditLog.shared.recent(limit: 100).map { .string($0) }) }
+            // ［persona］只读调用者自己那一本。人设解析不到就返回空——
+            // 不返回别人的，也不返回隔离区（隔离区只给她自己在设置里看）。
+            reader: { .array(ShellAuditLog.shared.recent(personaId: ConfigRegistry.callingSessionPersonaId, limit: 100).map { .string($0) }) }
         ))
         r.register(ReadOnlyField(
             path: "shell.audit.file",
             displayName: "Audit log file",
             description: "当月审计账本在设备上的路径，可导出。",
             valueSchema: .string(maxLength: 1024),
-            reader: { .string(ShellAuditLog.shared.currentFilePath ?? "") }
+            reader: { .string(ShellAuditLog.shared.currentFilePath(personaId: ConfigRegistry.callingSessionPersonaId) ?? "") }
         ))
     }
 

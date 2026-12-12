@@ -177,6 +177,9 @@ extension AIChatViewModel {
         // 只能同步读的展示面按会话查人设。nil 不记（未知人设不进表）。
         if let pid = sessionPersonaId {
             PersonaStore.notePersonaId(sessionId: sessionId, personaId: pid)
+            // ［persona］崩溃报告导出按人过滤用的同步缓存。只在会话切换时刷新，
+            // 崩溃 handler 里只读它，不查库。
+            CrashReporter.currentPersonaId = pid
             // ［persona］F1: 同一份归属也记进 MinisFsRouter（线程安全版），
             // 供路径翻译钩子按会话限流 /var/minis/memory。nil 不记——
             // 未知人设的会话在钩子那里看不到任何记忆（fail closed）。
@@ -1265,6 +1268,7 @@ extension AIChatViewModel {
         }
         sessionId = session.id
         sessionPersonaId = session.personaId
+        CrashReporter.currentPersonaId = session.personaId
         Self.activeSessionId = session.id
         // [S19] The draft just became a real session — its text is being
         // sent, so drop the draft mirror (and this draft's key). Without

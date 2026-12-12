@@ -308,6 +308,7 @@
 		E5F000031 /* ShellCommandPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5F000032 /* ShellCommandPolicy.swift */; };
 		E5F000041 /* ISHCommandLimits.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5F000042 /* ISHCommandLimits.swift */; };
 		E5F000051 /* ShellAuditLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5F000052 /* ShellAuditLog.swift */; };
+		E5AU0002 /* ShellAuditStoreCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5AU0001 /* ShellAuditStoreCore.swift */; };
 		E5F000002 /* MinisFsRouter.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5F000012 /* MinisFsRouter.swift */; };
 		E5F00001 /* LLMProviderFactory.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5F00002 /* LLMProviderFactory.swift */; };
 		E5F100001 /* NetworkMonitor.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5F100011 /* NetworkMonitor.swift */; };
@@ -1098,6 +1099,7 @@
 		E5F000032 /* ShellCommandPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShellCommandPolicy.swift; sourceTree = "<group>"; };
 		E5F000042 /* ISHCommandLimits.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ISHCommandLimits.swift; sourceTree = "<group>"; };
 		E5F000052 /* ShellAuditLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShellAuditLog.swift; sourceTree = "<group>"; };
+		E5AU0001 /* ShellAuditStoreCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShellAuditStoreCore.swift; sourceTree = "<group>"; };
 		E5F000012 /* MinisFsRouter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MinisFsRouter.swift; sourceTree = "<group>"; };
 		E5F00002 /* LLMProviderFactory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LLMProviderFactory.swift; sourceTree = "<group>"; };
 		E5F100011 /* NetworkMonitor.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetworkMonitor.swift; sourceTree = "<group>"; };
@@ -1494,6 +1496,7 @@
 				Standalone/InLoopCompactOrderTests.swift,
 				Standalone/MetaReconcileCoreTests.swift,
 				Standalone/TerminalControlKeyMapperTests.swift,
+				Standalone/AuditIsolationTests.swift,
 				Standalone/RestoreSymlinkContainmentTests.swift,
 				Standalone/SkillDescriptionStaleTests.swift,
 				Standalone/SoulIconSourceTests.swift,
@@ -2510,6 +2513,7 @@
 				E5F000032 /* ShellCommandPolicy.swift */,
 				E5F000042 /* ISHCommandLimits.swift */,
 				E5F000052 /* ShellAuditLog.swift */,
+				E5AU0001 /* ShellAuditStoreCore.swift */,
 				E5CR00011 /* ShellCommandRingBuffer.swift */,
 				E5AJ00011 /* AOJITShellStats.swift */,
 			);
@@ -3372,6 +3376,7 @@
 				E5F000031 /* ShellCommandPolicy.swift in Sources */,
 				E5F000041 /* ISHCommandLimits.swift in Sources */,
 				E5F000051 /* ShellAuditLog.swift in Sources */,
+				E5AU0002 /* ShellAuditStoreCore.swift in Sources */,
 				E5F000002 /* MinisFsRouter.swift in Sources */,
 				E5CR00001 /* ShellCommandRingBuffer.swift in Sources */,
 				E5AJ00001 /* AOJITShellStats.swift in Sources */,

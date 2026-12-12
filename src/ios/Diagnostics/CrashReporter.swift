@@ -18,6 +18,14 @@ final class CrashReporter: NSObject, MXMetricManagerSubscriber {
         return lib.appendingPathComponent("Logs", isDirectory: true)
     }
 
+    /// ［persona］崩溃报告导出时用来过滤 shell 条目的当前人设。
+    ///
+    /// 崩溃上报可能发生在任意线程（甚至崩溃 handler 里），所以这里只读一个
+    /// 由主线程定期刷新的缓存，不去碰 @MainActor 状态、不 await、不查库——
+    /// 在崩溃路径上做那些事本身就是新的崩溃源。
+    /// 拿不到（nil）时导出只保留没有人设归属的条目，别人的命令一条不带。
+    nonisolated(unsafe) static var currentPersonaId: String?
+
     private var launchMarkerURL: URL {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         return support.appendingPathComponent("launch_marker")
@@ -422,7 +430,11 @@ final class CrashReporter: NSObject, MXMetricManagerSubscriber {
         if let p = api.provider { marker["lastAPIProvider"] = p }
         if let m = api.model { marker["lastAPIModel"] = m }
 
-        let shellSnap = ShellCommandRingBuffer.syncSnapshot
+        // ［persona］按人过滤：崩溃报告会写到 App 容器、也会出现在「上一轮
+        // 崩溃」提示里。命令文本是内容不是元数据，不按人过滤就是绕开账本隔离。
+        // 过滤依据是当前会话的人设；拿不到人设就只导出没有人设归属的条目，
+        // 别人的命令一条都不带出来。
+        let shellSnap = ShellCommandRingBuffer.snapshot(forPersona: CrashReporter.currentPersonaId)
         let timeFmt = DateFormatter()
         timeFmt.dateFormat = "HH:mm:ss"
         marker["shellCommands"] = shellSnap.map { entry -> [String: Any] in
@@ -432,6 +444,7 @@ final class CrashReporter: NSObject, MXMetricManagerSubscriber {
                 "command": entry.command,
                 "sessionId": entry.sessionId
             ]
+            if let pid = entry.personaId { d["persona"] = pid }
             if let code = entry.exitCode { d["exitCode"] = code }
             if let dur = entry.duration { d["duration"] = dur }
             // [T-ios-shellring-counter-leak] `exitedAt` set with no exitCode
@@ -747,7 +760,7 @@ final class CrashReporter: NSObject, MXMetricManagerSubscriber {
                         stack = lines.joined(separator: "\n")
                     }
 
-                    let liveCommands = ShellCommandRingBuffer.syncSnapshot
+                    let liveCommands = ShellCommandRingBuffer.snapshot(forPersona: CrashReporter.currentPersonaId)
                     let timeFmt = DateFormatter()
                     timeFmt.dateFormat = "HH:mm:ss"
                     let savedCmds: [[String: Any]] = liveCommands.map { entry in
@@ -757,6 +770,7 @@ final class CrashReporter: NSObject, MXMetricManagerSubscriber {
                             "command": entry.command,
                             "sessionId": entry.sessionId
                         ]
+                        if let pid = entry.personaId { d["persona"] = pid }
                         if let code = entry.exitCode { d["exitCode"] = code }
                         if let dur = entry.duration { d["duration"] = dur }
                         return d

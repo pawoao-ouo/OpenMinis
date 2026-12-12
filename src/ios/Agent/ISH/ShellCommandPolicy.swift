@@ -56,7 +56,9 @@ enum ShellCommandPolicy {
 
     /// 密钥类文件的特征。命中这些名字再配一个「会读出内容」的命令，就是不许。
     private static let secretNamePatterns: [String] = [
-        #"(^|[/\s(\[{=:,])\.env(\.[\w-]+)?($|[\s;|&>*?\[])"#,   // .env / .env.local / .env* / open(".env")
+        // [P1] 结尾也不能只认空白和重定向：`echo $(cat .env)` 里 .env 后面
+        // 紧跟的是右括号，以前这条正则不命中，命令替换就绕过去了。
+        #"(^|[/\s(\[{=:,])\.env(\.[\w-]+)?($|[\s;|&>*?\[)}`])"#,   // .env / .env.local / .env* / open(".env") / $(cat .env) / `cat .env`
         #"\.pem($|[\s;|&>])"#,
         #"\.key($|[\s;|&>])"#,
         #"\.p12($|[\s;|&>])"#,
@@ -90,17 +92,52 @@ enum ShellCommandPolicy {
     ]
 
     /// 本身就是写入的命令：带着密钥文件名是正常写/改，不是泄露。
+    /// 但「写着像写」不等于「只做了写」——见 hasSubstitutionOrReadPipeline。
     private static let writerPrefixes = ["echo ", "printf ", "cat >", "cat >>", "tee "]
 
     /// 也许是写、也许是读（比如 `rm .env` 是清理，`cp .env` 是泄露）。
     private static let ambiguousPrefixes = ["chmod ", "chown ", "touch ", "mkdir ",
                                             "rm ", "mv ", "install "]
 
+    /// 写入前缀里出现这些，就不再是「纯写」，必须回到正常判定：
+    ///   `$(cat .env)` / 反引号 —— 命令替换，值会在写入前被读出来、还会回显；
+    ///   `|` 之后有读命令 —— `echo hi | cat .env` 的前缀是 echo，后段在读密钥。
+    /// dd 和 mv 单独处理：dd 本身就是读，mv 是改名的前置步骤。
+    private static func hasSubstitutionOrReadPipeline(_ command: String) -> Bool {
+        if command.contains("$(") || command.contains("`") { return true }
+        // 管道：只要任何一段命中读命令，就算读。
+        let segments = command.split(separator: "|", omittingEmptySubsequences: false)
+        if segments.count > 1 {
+            for segment in segments.dropFirst() {
+                if firstMatch(readCommandPatterns, in: String(segment)) != nil { return true }
+                // 后段是 `dd` 也算读
+                if firstMatch([#"\bdd\b"#], in: String(segment)) != nil { return true }
+            }
+        }
+        return false
+    }
+
     private static func secretReadHit(in command: String) -> String? {
         guard let secret = firstMatch(secretNamePatterns, in: command) else { return nil }
         let trimmed = command.trimmingCharacters(in: .whitespaces)
-        // 写入命令直接放行，不再看它像不像读命令（`cat > .env` 里就有 cat）。
-        if writerPrefixes.contains(where: { trimmed.hasPrefix($0) }) { return nil }
+
+        // [P1] 写入前缀只有「真的只写了这一下」才放行。
+        // `echo $(cat .env)` 以 echo 开头，以前整条放行——值直接被读出来回显。
+        if writerPrefixes.contains(where: { trimmed.hasPrefix($0) }),
+           !hasSubstitutionOrReadPipeline(command) {
+            return nil
+        }
+
+        // dd 读文件：`dd if=.env` 就是 cat，`dd if=.env of=/tmp/x` 还多一份拷贝。
+        if firstMatch([#"\bdd\b"#], in: command) != nil,
+           firstMatch([#"\bif\s*=\s*\S"#], in: command) != nil {
+            return secret
+        }
+
+        // mv 改名：`mv .env .env.bak && cat .env.bak` 能绕开名字规则。
+        // 改名本身不是读，但它把「密钥文件名」这个唯一的抓手弄没了，必须过问。
+        if trimmed.hasPrefix("mv ") { return secret }
+
         guard firstMatch(readCommandPatterns, in: command) != nil else { return nil }
         if ambiguousPrefixes.contains(where: { trimmed.hasPrefix($0) }) { return nil }
         return secret

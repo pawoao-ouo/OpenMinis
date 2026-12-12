@@ -89,7 +89,9 @@ extension AIChatViewModel {
         let f = "/tmp/.minis-exec-$$.sh"
         let wrapped = "command -v bash >/dev/null 2>&1 || exit \(Self.bashMissingSentinel); "
             + "printf %s '\(b64)' | base64 -d > \(f) && bash \(f); rc=$?; rm -f \(f); exit $rc"
-        let result = try await runRaw(wrapped, sessionId: sid, timeout: timeout, lineCallback: lineCallback)
+        // 账本记原脚本：wrapped 里是 base64，记下来等于没记。
+        let result = try await runRaw(wrapped, sessionId: sid, timeout: timeout,
+                                      lineCallback: lineCallback, auditCommand: script)
 
         // M5 self-heal: bash disappeared after we cached it available. Re-probe
         // and, once only, try to reinstall + rerun under bash inline so THIS
@@ -115,7 +117,8 @@ extension AIChatViewModel {
                 }
             }
             // Reinstall unavailable → degrade to sh so the script at least runs.
-            return try await runRaw(script, sessionId: sid, timeout: timeout, lineCallback: lineCallback)
+            return try await runRaw(script, sessionId: sid, timeout: timeout,
+                                    lineCallback: lineCallback, auditCommand: script)
         }
         return result
     }
@@ -131,6 +134,11 @@ extension AIChatViewModel {
     ///
     /// 只做一次重试：第二次还失败就是真失败（比如目录真有同名文件），
     /// 把原样的输出交回去，不掩盖真实错误。
+    /// 这个会话的人设，给账本用。解析不到返回 nil（记录进隔离区）。
+    private func auditPersonaId(for sid: String) async -> String? {
+        await ShellAuditLog.resolvePersonaId(sessionId: sid, cached: sessionPersonaId)
+    }
+
     private func runWithDeadEntryHeal(
         command: String,
         sessionId sid: String,
@@ -211,11 +219,20 @@ extension AIChatViewModel {
 
     /// The original coordinator call + output sanitation/truncation, factored
     /// out so the bash/sh/reminder wrappers share one implementation.
+    /// 跑一条命令。
+    ///
+    /// `auditCommand`：账本里记的那条命令文本。bash 路径传的是**原脚本**，
+    /// 不是 base64 包装串——包装串记下来等于什么都没记（人看不懂，也没法查）。
+    /// `correlationId`：同一条命令可能先在关卡里过一遍，把两处串起来用。
     private func runRaw(_ command: String, sessionId sid: String, timeout: TimeInterval,
-                        lineCallback: @escaping (String) -> Void) async throws -> CommandResult {
+                        lineCallback: @escaping (String) -> Void,
+                        auditCommand: String? = nil,
+                        correlationId: String? = nil) async throws -> CommandResult {
         let effectiveTimeout = timeout
 
-        let cmdIdx = await ShellCommandRingBuffer.shared.didStart(command: command, sessionId: sid)
+        let ringPersona = sessionPersonaId ?? PersonaStore.personaId(forSessionId: sid)
+        let cmdIdx = await ShellCommandRingBuffer.shared.didStart(
+            command: auditCommand ?? command, sessionId: sid, personaId: ringPersona)
 
         // [T-ios-shellring-counter-leak] Balance didStart on EVERY exit path.
         // The old code called didExit only on the normal-return path below, so a
@@ -255,9 +272,15 @@ extension AIChatViewModel {
         await ShellCommandRingBuffer.shared.didExit(index: cmdIdx, exitCode: result.exitCode)
 
         // [P1-2] 跑完记一条：谁、哪条命令、退出码、输出摘要（哈希 + 前 200 字）。
-        ShellAuditLog.shared.record(sessionId: sid, command: command,
-                                    decision: .executed, exitCode: result.exitCode,
-                                    output: result.output)
+        // ［persona］人设必带：解析不到就进隔离区，不进任何人的账本。
+        ShellAuditLog.shared.record(
+            personaId: await auditPersonaId(for: sid),
+            sessionId: sid,
+            command: auditCommand ?? command,
+            decision: .executed,
+            exitCode: result.exitCode,
+            output: result.output,
+            correlationId: correlationId)
 
         // Fold carriage-return sequences: simulate terminal line-overwrite behaviour.
         // Tools like yt-dlp emit "\r[download] X%" to overwrite the current line; without a TTY

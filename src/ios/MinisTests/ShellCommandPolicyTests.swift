@@ -27,6 +27,37 @@ final class ShellCommandPolicyTests: XCTestCase {
         XCTAssertEqual(kind(ShellCommandPolicy.evaluate("rm .env.local")), .allow)
     }
 
+    // MARK: - [P1] 绕法
+
+    func testCommandSubstitutionCannotBypassSecretRule() {
+        // 以 echo 开头不等于「只写了这一下」：$(...) 里的 cat 已经把值读出来了。
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("echo $(cat .env)")), .deny)
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("echo `cat .env`")), .deny)
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("echo $(cat ~/.ssh/id_rsa)")), .deny)
+    }
+
+    func testPipeAfterWriterPrefixIsJudged() {
+        // 前缀是 echo/cat >，但管道后段在读密钥。
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("echo hi | cat .env")), .deny)
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("cat > /tmp/x | tee .env")), .deny)
+    }
+
+    func testDdAndMvOnSecretAreBlocked() {
+        // dd 本身就是读；mv 把文件名这个唯一抓手弄没了，后面 cat 新名就绕过去了。
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("dd if=.env")), .deny)
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("dd if=.env of=/tmp/x")), .deny)
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("mv .env .env.bak")), .deny)
+    }
+
+    func testPlainWritesStillAllowed() {
+        // 堵绕法不能把正常运维也堵了。
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("echo 'A=1' > .env")), .allow)
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("printf 'A=1' > .env")), .allow)
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("cat > .env")), .allow)
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("rm .env")), .allow)
+        XCTAssertEqual(kind(ShellCommandPolicy.evaluate("echo done")), .allow)
+    }
+
     func testForkBombAndRootWipeAreDenied() {
         XCTAssertEqual(kind(ShellCommandPolicy.evaluate(":(){ :|:& };:")), .deny)
         XCTAssertEqual(kind(ShellCommandPolicy.evaluate("rm -rf /")), .deny)
