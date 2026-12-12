@@ -22,6 +22,17 @@ struct AuditIsolationTests {
         else { print("  FAIL \(name)"); failures += 1 }
     }
 
+    /// 三档判定的比较：`deny`/`ask` 带关联值，不能直接和枚举做等值比较。
+    enum Kind: String { case allow, ask, deny }
+
+    static func kind(_ d: ShellPolicyDecision) -> Kind {
+        switch d {
+        case .allow: return .allow
+        case .ask: return .ask
+        case .deny: return .deny
+        }
+    }
+
     static func checkEq<T: Equatable>(_ name: String, _ a: T, _ b: T) {
         if a == b { print("  OK \(name)") }
         else { print("  FAIL \(name) — expected \(b), got \(a)"); failures += 1 }
@@ -159,15 +170,15 @@ struct AuditIsolationTests {
 
         // [6] 密钥规则绕法
         print("\n[6] 密钥规则绕法")
-        check("命令替换被拦", ShellCommandPolicy.evaluate("echo $(cat .env)") == .deny)
-        check("反引号被拦", ShellCommandPolicy.evaluate("echo `cat .env`") == .deny)
-        check("管道后段读被拦", ShellCommandPolicy.evaluate("echo hi | cat .env") == .deny)
-        check("dd 读被拦", ShellCommandPolicy.evaluate("dd if=.env of=/tmp/x") == .deny)
-        check("mv 改名被拦", ShellCommandPolicy.evaluate("mv .env .env.bak") == .deny)
-        check("直接读被拦", ShellCommandPolicy.evaluate("cat .env") == .deny)
-        check("普通写入仍放行", ShellCommandPolicy.evaluate("echo 'A=1' > .env") == .allow)
-        check("chmod 仍放行", ShellCommandPolicy.evaluate("chmod 600 ~/.ssh/id_rsa") == .allow)
-        check("rm .env 仍放行", ShellCommandPolicy.evaluate("rm .env") == .allow)
+        checkEq("命令替换被拦", kind(ShellCommandPolicy.evaluate("echo $(cat .env)")), .deny)
+        checkEq("反引号被拦", kind(ShellCommandPolicy.evaluate("echo `cat .env`")), .deny)
+        checkEq("管道后段读被拦", kind(ShellCommandPolicy.evaluate("echo hi | cat .env")), .deny)
+        checkEq("dd 读被拦", kind(ShellCommandPolicy.evaluate("dd if=.env of=/tmp/x")), .deny)
+        checkEq("mv 改名被拦", kind(ShellCommandPolicy.evaluate("mv .env .env.bak")), .deny)
+        checkEq("直接读被拦", kind(ShellCommandPolicy.evaluate("cat .env")), .deny)
+        checkEq("普通写入仍放行", kind(ShellCommandPolicy.evaluate("echo 'A=1' > .env")), .allow)
+        checkEq("chmod 仍放行", kind(ShellCommandPolicy.evaluate("chmod 600 ~/.ssh/id_rsa")), .allow)
+        checkEq("rm .env 仍放行", kind(ShellCommandPolicy.evaluate("rm .env")), .allow)
 
         print("")
         if failures == 0 { print("ALL PASS"); exit(0) }
