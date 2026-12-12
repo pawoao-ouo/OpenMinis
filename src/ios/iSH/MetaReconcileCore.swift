@@ -295,10 +295,11 @@ enum MetaReconcileCore {
             // 开引号，把后面整段吞掉（实测过：一条都抓不出来）。
             var searchStart = text.startIndex
             while let open = text[searchStart...].range(of: "'/") {
-                let pathStart = open.lowerBound        // 指向 '
-                let afterSlash = text.index(after: open.upperBound)  // '/' 之后
-                guard let close = text[afterSlash...].firstIndex(of: "'") else { break }
-                let candidate = "/" + String(text[afterSlash..<close])
+                // open.upperBound 已经指向 '/' 之后的那一格——再多 index(after:)
+                // 会吃掉路径的第一个字符（曾经真吃过：'/root/.ssh' 变成 '/oot/.ssh'）。
+                let pathBodyStart = open.upperBound
+                guard let close = text[pathBodyStart...].firstIndex(of: "'") else { break }
+                let candidate = "/" + String(text[pathBodyStart..<close])
                 if !seen.contains(candidate) {
                     seen.insert(candidate)
                     result.append(candidate)

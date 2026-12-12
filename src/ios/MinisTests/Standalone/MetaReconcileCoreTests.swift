@@ -136,7 +136,7 @@ struct MetaReconcileCoreTests {
 
         // [1] 只清真死的，真文件一条不动
         print("\n[1] 只清「登记有、磁盘没有」")
-        var (meta, data) = makeFixture("basic")
+        let (meta, data) = makeFixture("basic")
         makeDirectory(data, "/root")
         makeFile(data, "/etc/passwd")
         register(meta, "/root")
@@ -236,6 +236,7 @@ struct MetaReconcileCoreTests {
         print("\n[9] 单条自愈只动真死的")
         let hl = makeFixture("heal")
         makeDirectory(hl.data, "/heal")
+        makeDirectory(hl.data, "/heal/ok")   // 磁盘上真的有，才谈得上「不动」
         register(hl.meta, "/heal/ok")
         register(hl.meta, "/heal/dead")
         check("磁盘上有 → 不动",
