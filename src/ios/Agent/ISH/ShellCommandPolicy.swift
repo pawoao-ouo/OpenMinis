@@ -75,23 +75,25 @@ enum ShellCommandPolicy {
     /// 出现这些形态也算「提到了密钥文件」。比逐字符精确匹配宽，因为
     /// 我们要的是「可能读到密钥就拦」，不是「精确证明它读了」。
     private static let secretNamePatterns: [String] = [
-        #"(^|[/\s(\[{=:,])\.env(\.[\w-]+)?($|[\s;|&>*?\[)}`])"#,
-        #"\.pem($|[\s;|&>`])"#,
-        #"\.key($|[\s;|&>`])"#,
-        #"\.p12($|[\s;|&>`])"#,
-        #"\.pfx($|[\s;|&>`])"#,
-        #"\.keystore($|[\s;|&>`])"#,
-        #"(^|[/\s])id_(rsa|dsa|ecdsa|ed25519)($|[\s;|&>`])"#,
-        #"(^|[/\s])\.netrc($|[\s;|&>`])"#,
+        // 结尾补 `$` 和 `{`：`cat .env${IFS}` 里 .env 后面紧跟 $，
+        // 以前不命中，变量展开就绕过去了。
+        #"(^|[/\s(\[{=:,])\.env(\.[\w-]+)?($|[\s;|&>*?\[)}`${])"#,
+        #"\.pem($|[\s;|&>`${])"#,
+        #"\.key($|[\s;|&>`${])"#,
+        #"\.p12($|[\s;|&>`${])"#,
+        #"\.pfx($|[\s;|&>`${])"#,
+        #"\.keystore($|[\s;|&>`${])"#,
+        #"(^|[/\s])id_(rsa|dsa|ecdsa|ed25519)($|[\s;|&>`${])"#,
+        #"(^|[/\s])\.netrc($|[\s;|&>`${])"#,
         #"credentials\.json"#,
         #"\.aws/credentials"#,
         #"\.ssh/id_"#,
         #"mobileprovision"#,
-        #"(^|[/\s(\[{=:,])secrets?\.(ya?ml|json|toml)($|[\s;|&>*?\[`])"#,
+        #"(^|[/\s(\[{=:,])secrets?\.(ya?ml|json|toml)($|[\s;|&>*?\[`${])"#,
         #"etc/shadow"#,
         #"\.config/gh/hosts\.ya?ml"#,
         #"\.docker/config\.json"#,
-        #"(^|[/\s])\.npmrc($|[\s;|&>`])"#,
+        #"(^|[/\s])\.npmrc($|[\s;|&>`${])"#,
         #"\.kube/config"#,
         #"\.git-credentials"#,
     ]
@@ -183,26 +185,97 @@ enum ShellCommandPolicy {
         guard let re = try? NSRegularExpression(
             pattern: #"(?:^|[;&|(\s])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=([^\s;&|)]+)"#) else { return names }
         let range = NSRange(command.startIndex..<command.endIndex, in: command)
+
+        // 按出现顺序累积求值，不是逐条独立看。
+        //
+        // 逐条独立看的话 `f=.e; f=${f}nv; cat $f` 三条都不像密钥名：
+        // `.e` 不是、`${f}nv` 也不是，但拼起来就是 `.env`。
+        // 这里维护一张变量表，赋值时把右边里的变量按当前值展开，
+        // 拼出的结果再判是不是密钥名。
+        var values: [String: String] = [:]
         for m in re.matches(in: command, options: [], range: range) {
             guard let nameRange = Range(m.range(at: 1), in: command),
                   let valueRange = Range(m.range(at: 2), in: command) else { continue }
-            let value = String(command[valueRange])
-            if firstMatch(secretNamePatterns, in: value) != nil
-                || globMatchesSecretName(value) {
-                names.insert(String(command[nameRange]))
+            let name = String(command[nameRange])
+            let rawValue = String(command[valueRange])
+            let resolved = resolveVariables(in: stripBenignTemplates(rawValue), values: values)
+            values[name] = resolved
+            if firstMatch(secretNamePatterns, in: resolved) != nil
+                || globMatchesSecretName(resolved)
+                || expandedCandidates(resolved).contains(where: {
+                    firstMatch(secretNamePatterns, in: $0) != nil && $0 != resolved
+                }) {
+                names.insert(name)
             }
         }
         return names
     }
 
+    /// 把 `$name` / `${name} / ${name}x` 按已知值展开。
+    /// 未知变量保留原样（不猜），展开后最多再走两轮，防止自引用打成死循环。
+    static func resolveVariables(in text: String, values: [String: String]) -> String {
+        var current = text
+        for _ in 0..<3 {
+            guard let re = try? NSRegularExpression(pattern: #"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?"#) else { return current }
+            let range = NSRange(current.startIndex..<current.endIndex, in: current)
+            let matches = re.matches(in: current, options: [], range: range)
+            if matches.isEmpty { return current }
+            var rebuilt = ""
+            var cursor = current.startIndex
+            var progressed = false
+            for m in matches {
+                guard let full = Range(m.range, in: current),
+                      let nameRange = Range(m.range(at: 1), in: current) else { continue }
+                rebuilt += String(current[cursor..<full.lowerBound])
+                let name = String(current[nameRange])
+                if let known = values[name] {
+                    rebuilt += known
+                    progressed = true
+                } else {
+                    rebuilt += String(current[full])
+                }
+                cursor = full.upperBound
+            }
+            rebuilt += String(current[cursor...])
+            current = rebuilt
+            if !progressed { return current }
+        }
+        return current
+    }
+
     /// 这一段有没有提到密钥文件（名字、通配、或已知别名变量）。
     /// 命中返回命中的那个东西，用来给拦下的理由。
+    /// `.env.example` / `.sample` / `.template` 是给人抄的样板，不含真值。
+    /// 把它们当成「提到了密钥名」是误伤——`cp .env.example .env` 是标准动作。
+    /// 判定前先把这几类整段剥掉，别的地方不受影响。
+    private static let benignTemplatePattern = #"\.env\.(example|sample|template|dist)(\b|$)"#
+
+    private static func stripBenignTemplates(_ text: String) -> String {
+        guard let re = try? NSRegularExpression(pattern: benignTemplatePattern, options: [.caseInsensitive]) else { return text }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        return re.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: " ")
+    }
+
+    /// 「只看存在、不读内容」的命令：`ls .env`、`test -f .env`、`stat .env`。
+    /// 这类不泄露值，降成放行。注意 `ls` 后面接的要是自己的参数——
+    /// `ls .env | xargs cat` 会在切段后的后段被管道判定接住。
+    private static let metadataCommandPrefixes = ["ls ", "test ", "[ ", "stat ", "du ", "df ", "file "]
+    private static let metadataCommandPattern = #"^\[?\s*(ls|test|stat|du|df|file)\b"#
+
     static func secretReference(in segment: String, aliases: Set<String>) -> String? {
-        if let hit = firstMatch(secretNamePatterns, in: segment) { return hit }
-        // 通配形态
-        for token in segment.split(whereSeparator: { " \t;|&()<>".contains($0) }) {
-            let t = String(token)
-            if globMatchesSecretName(t) { return t }
+        // 样板文件先剥掉：`.env.example` 不是密钥。
+        let text = stripBenignTemplates(segment)
+        if let hit = firstMatch(secretNamePatterns, in: text) { return hit }
+        // 命令拼接先整段还原：`cat $(echo .e)nv` 里的替换横跨 token 边界，
+        // 先切 token 就永远拼不回来。还原后再切。
+        for restored in substituteLiteralCommandSubstitutions(text) {
+            for token in restored.split(whereSeparator: { " \t;|&()<>".contains($0) }) {
+                let t = String(token)
+                for candidate in expandedCandidates(t) {
+                    if globMatchesSecretName(candidate) { return candidate }
+                    if firstMatch(secretNamePatterns, in: candidate) != nil { return candidate }
+                }
+            }
         }
         // 变量间接
         if !aliases.isEmpty {
@@ -224,6 +297,9 @@ enum ShellCommandPolicy {
     /// `export K=.env; echo $K` 会被当成「写」放行——它其实把密钥路径打出来了。
     private static func isPureWriteOfSecret(_ segment: String) -> Bool {
         let trimmed = segment.trimmingCharacters(in: .whitespaces)
+        // `cp .env.example .env` 是标准动作：拿样板生成真配置，写的是目标文件，
+        // 源文件是样板不含真值。它不以写命令开头，单独认。
+        if isCopyFromTemplate(trimmed) { return true }
         guard writerPrefixes.contains(where: { trimmed.hasPrefix($0) }) else { return false }
         guard writesIntoTargetFile(trimmed) else { return false }
         // 命令替换、反引号、进程替换都是「先读再写」。
@@ -244,6 +320,22 @@ enum ShellCommandPolicy {
             return false
         }
         return true
+    }
+
+    /// `cp .env.example .env` / `install .env.sample .env`：从样板拷成真配置。
+    /// 源是样板（不含真值），目标是密钥文件，算纯写。
+    private static func isCopyFromTemplate(_ segment: String) -> Bool {
+        guard let re = try? NSRegularExpression(pattern: #"^(cp|install)\s+(\S+)\s+(\S+)$"#) else { return false }
+        let range = NSRange(segment.startIndex..<segment.endIndex, in: segment)
+        guard let m = re.firstMatch(in: segment, options: [], range: range),
+              let srcRange = Range(m.range(at: 2), in: segment),
+              let dstRange = Range(m.range(at: 3), in: segment) else { return false }
+        let source = String(segment[srcRange])
+        let dest = String(segment[dstRange])
+        guard let benign = try? NSRegularExpression(pattern: benignTemplatePattern, options: [.caseInsensitive]) else { return false }
+        let sourceRange = NSRange(source.startIndex..<source.endIndex, in: source)
+        guard benign.firstMatch(in: source, options: [], range: sourceRange) != nil else { return false }
+        return firstMatch(secretNamePatterns, in: dest) != nil || globMatchesSecretName(dest)
     }
 
     /// 这段的输出目标里，有没有一个就是密钥文件（`> .env`、`>> .env`、`tee .env`）。
@@ -272,6 +364,25 @@ enum ShellCommandPolicy {
         return false
     }
 
+    /// 这一段是不是「只看存在 / 只列名字」——不读内容。
+    ///
+    /// `ls .env`、`test -f .env`、`stat .env`、`ls *.json` 都算。
+    /// 段里带管道或命令替换就不算了：`ls .env | xargs cat` 的读取在后段，
+    /// 但 `ls $(cat .env)` 是当场读，不能放。
+    private static func isMetadataOnly(_ segment: String) -> Bool {
+        let trimmed = segment.trimmingCharacters(in: .whitespaces)
+        guard let re = try? NSRegularExpression(pattern: metadataCommandPattern) else { return false }
+        let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
+        guard re.firstMatch(in: trimmed, options: [], range: range) != nil else { return false }
+        // 带命令替换/反引号/进程替换/管道 → 不是纯看
+        if trimmed.contains("$(") || trimmed.contains("`") { return false }
+        if trimmed.contains("<(") || trimmed.contains(">(") { return false }
+        if trimmed.contains("|") { return false }
+        // 带输入重定向读内容 → 不是纯看
+        if !redirectSources(trimmed).isEmpty { return false }
+        return true
+    }
+
     /// 这一段是不是「纯清理」——只动文件本身，不读内容。
     private static func isPureCleanup(_ segment: String) -> Bool {
         let trimmed = segment.trimmingCharacters(in: .whitespaces)
@@ -298,6 +409,95 @@ enum ShellCommandPolicy {
     /// 除了「纯写」和「纯清理」两种明确不读内容的形态，一律拦。
     /// 不再问「这条命令像不像读」——那条路补不完（解释器、xargs、ln、source、
     /// jq、base32……每发现一个补一个，永远差一个）。
+    /// 把命令里的「拼接」还原成可能的真实文件名。
+    ///
+    /// 覆盖三种拼法：
+    ///   · 花括号展开：`cat .{env,txt}` → `.env` / `.txt`
+    ///   · 命令替换拼名字：`cat $(echo .e)nv` → `.env`
+    ///   · 分段赋值拼名字：`f=.e; f=${f}nv; cat $f` → `.env`
+    /// 前两种在这里还原；第三种走 secretAliasNames 的累积求值。
+    static func expandedCandidates(_ token: String) -> [String] {
+        var out = [token]
+        // 花括号展开：逐个 {} 组替换成每个候选项
+        var changed = true
+        var guardCount = 0
+        while changed && guardCount < 8 {
+            changed = false
+            guardCount += 1
+            for current in out {
+                guard let open = current.firstIndex(of: "{"),
+                      let comma = current[open...].firstIndex(of: ","),
+                      let close = current[open...].firstIndex(of: "}") else { continue }
+                let prefix = String(current[current.startIndex..<open])
+                let suffix = String(current[current.index(after: close)...])
+                let body = String(current[current.index(after: open)..<close])
+                let options = body.split(separator: ",").map(String.init)
+                guard options.count >= 2 else { continue }
+                out.removeAll { $0 == current }
+                for option in options {
+                    out.append(prefix + option + suffix)
+                }
+                changed = true
+                break
+            }
+        }
+        // 命令替换：`$(echo .e)` / `` `echo .e` `` 这种「只输出一段字面量」的，
+        // 直接把那段字面量填回去。复杂替换不猜，后面的 ask 兜底。
+        var results: [String] = []
+        for candidate in out {
+            results.append(contentsOf: substituteLiteralCommandSubstitutions(candidate))
+        }
+        return results
+    }
+
+    /// `$(echo X)` → `X`，`` `echo X` `` → `X`。
+    /// 只处理内部是 printf/echo 且有输出的简单形态，别的不动。
+    static func substituteLiteralCommandSubstitutions(_ token: String) -> [String] {
+        var results = [token]
+        var guardCount = 0
+        while guardCount < 6 {
+            guardCount += 1
+            var progressed = false
+            for current in results {
+                // $(echo ...) / `echo ...`
+                if let r = firstLiteralSubstitution(in: current) {
+                    results.removeAll { $0 == current }
+                    results.append(String(current[current.startIndex..<r.lowerBound])
+                                   + r.literal
+                                   + String(current[r.upperBound...]))
+                    progressed = true
+                    break
+                }
+            }
+            if !progressed { break }
+        }
+        return results
+    }
+
+    private struct LiteralSubstitution {
+        let range: Range<String.Index>
+        let literal: String
+    }
+
+    private static func firstLiteralSubstitution(in text: String) -> LiteralSubstitution? {
+        guard let re = try? NSRegularExpression(
+            pattern: #"\$\(\s*(?:echo|printf)\s+['"]?([^'"')\s]+)['"]?\s*\)|`\s*(?:echo|printf)\s+([^`]+?)\s*`"#) else { return nil }
+        let range = NSRange(text.startIndex..<text.endIndex, in: text)
+        guard let m = re.firstMatch(in: text, options: [], range: range),
+              let full = Range(m.range, in: text) else { return nil }
+        let literal: String
+        if m.range(at: 1).location != NSNotFound, let r = Range(m.range(at: 1), in: text) {
+            literal = String(text[r])
+        } else if m.range(at: 2).location != NSNotFound, let r = Range(m.range(at: 2), in: text) {
+            literal = String(text[r])
+        } else {
+            return nil
+        }
+        // 只替换「纯字面量」：里面还有变量或管道就不猜。
+        if literal.contains("$") || literal.contains("|") { return nil }
+        return LiteralSubstitution(range: full, literal: literal)
+    }
+
     private static func secretReadHit(in command: String) -> String? {
         let aliases = secretAliasNames(in: command)
         for segment in commandSegments(command) {
@@ -308,6 +508,9 @@ enum ShellCommandPolicy {
             guard let ref = secretReference(in: segment, aliases: aliases) else { continue }
             if isPureWriteOfSecret(segment) { continue }
             if isPureCleanup(segment) { continue }
+            // 只看存在/列出名字，不读内容：`ls .env`、`test -f .env`、`stat .env`。
+            // 这类不泄露值，放行。`ls *.json` 同理——列个名字不是读。
+            if isMetadataOnly(segment) { continue }
             // 解释器带 -e/-c：整段就是一段代码，代码里出现密钥名直接拦，
             // 不管它「像不像」在读——`python3 -c "print(open('.env').read())"`
             // 这种以前靠 readCommandPatterns 里那条 open( 特判，太脆。

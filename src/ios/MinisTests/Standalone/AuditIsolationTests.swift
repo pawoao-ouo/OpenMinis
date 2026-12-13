@@ -130,7 +130,7 @@ struct AuditIsolationTests {
         append(legacy, #"{"session":"s-b","command":"cmd-b","decision":"executed"}"#)
         append(legacy, #"{"session":"s-gone","command":"cmd-orphan","decision":"executed"}"#)
 
-        let result = ShellAuditStoreCore.migrateLegacyFlatFiles(base: b4, lookup: { sid in
+        let result = ShellAuditStoreCore.migrateLegacyEntry(base: b4, lookup: { sid in
             switch sid {
             case "s-a": return "alice"
             case "s-b": return "bob"
@@ -163,7 +163,7 @@ struct AuditIsolationTests {
 
         // [5] 重复迁移是幂等的（旧文件已经没了）
         print("\n[5] 再迁一次不重复记账")
-        let again = ShellAuditStoreCore.migrateLegacyFlatFiles(base: b4, lookup: { _ in "alice" })
+        let again = ShellAuditStoreCore.migrateLegacyEntry(base: b4, lookup: { _ in "alice" })
         checkEq("没有新迁的", again.moved, 0)
         checkEq("alice 账本还是 1 条",
                 readLines(ShellAuditStoreCore.fileURL(base: b4, personaId: "alice", month: month)).count, 1)
@@ -203,6 +203,12 @@ struct AuditIsolationTests {
         checkEq("mv 改名被拦", kind(ShellCommandPolicy.evaluate("mv .env .env.bak")), .deny)
         checkEq("grep 读被拦", kind(ShellCommandPolicy.evaluate("grep FOO .env")), .deny)
         checkEq("cp 读被拦", kind(ShellCommandPolicy.evaluate("cp .env /tmp/x")), .deny)
+        // [P1] 后缀展开 / 花括号 / 拼接 / 分段赋值
+        checkEq("${IFS} 后缀被拦", kind(ShellCommandPolicy.evaluate("cat .env${IFS}")), .deny)
+        checkEq("花括号展开被拦", kind(ShellCommandPolicy.evaluate("cat .{env,txt}")), .deny)
+        checkEq("命令拼接被拦", kind(ShellCommandPolicy.evaluate("cat $(echo .e)nv")), .deny)
+        checkEq("分段赋值拼名被拦", kind(ShellCommandPolicy.evaluate("f=.e; f=${f}nv; cat $f")), .deny)
+
         // 正常干活不能误伤
         checkEq("普通写入仍放行", kind(ShellCommandPolicy.evaluate("echo 'A=1' > .env")), .allow)
         checkEq("printf 写入仍放行", kind(ShellCommandPolicy.evaluate("printf 'A=1' > .env")), .allow)
@@ -215,6 +221,20 @@ struct AuditIsolationTests {
         checkEq("普通命令仍放行", kind(ShellCommandPolicy.evaluate("echo done")), .allow)
         checkEq("ls 仍放行", kind(ShellCommandPolicy.evaluate("ls -la")), .allow)
         checkEq("解释器无密钥名仍放行", kind(ShellCommandPolicy.evaluate(#"python3 -c "import os; print(os.environ)""#)), .allow)
+        // [P2] 样板文件不是密钥
+        checkEq(".env.example 放行", kind(ShellCommandPolicy.evaluate("cat .env.example")), .allow)
+        checkEq("cp 样板成真配置放行", kind(ShellCommandPolicy.evaluate("cp .env.example .env")), .allow)
+        checkEq("cat .env.sample 放行", kind(ShellCommandPolicy.evaluate("cat .env.sample")), .allow)
+        checkEq("cat .env.template 放行", kind(ShellCommandPolicy.evaluate("cat .env.template")), .allow)
+        // [P2] 只看存在 / 只列名字，不读内容
+        checkEq("ls .env 放行", kind(ShellCommandPolicy.evaluate("ls .env")), .allow)
+        checkEq("test -f .env 放行", kind(ShellCommandPolicy.evaluate("test -f .env")), .allow)
+        checkEq("stat .env 放行", kind(ShellCommandPolicy.evaluate("stat .env")), .allow)
+        checkEq("ls *.json 放行", kind(ShellCommandPolicy.evaluate("ls *.json")), .allow)
+        checkEq("ls -la 放行", kind(ShellCommandPolicy.evaluate("ls -la")), .allow)
+        // 但它们挡不住真读
+        checkEq("ls 后接 cat 仍拦", kind(ShellCommandPolicy.evaluate("ls .env | cat")), .deny)
+        checkEq("见证 .env.example 再接真读仍拦", kind(ShellCommandPolicy.evaluate("cat .env.example .env")), .deny)
 
         // [7] 迁移走入口层：幂等 + 无 session 也封存
         print("\n[7] 迁移（入口层）幂等 与 无 session 行封存")
@@ -224,15 +244,15 @@ struct AuditIsolationTests {
         let legacy7 = audit7.appendingPathComponent("\(month).jsonl")
         append(legacy7, #"{"session":"s-a","command":"cmd-a1"}"#)
         append(legacy7, #"{"command":"cmd-no-session"}"#)
-        // 走 ShellAuditStoreCore.migrateLegacy —— 生产入口也是这一个函数。
-        let first = ShellAuditStoreCore.migrateLegacy(base: b7, personaBySession: ["s-a": "alice"])
+        // 走 ShellAuditStoreCore.migrateLegacyEntry —— 生产入口也是这一个函数。
+        let first = ShellAuditStoreCore.migrateLegacyEntry(base: b7, lookup: { $0 == "s-a" ? "alice" : nil })
         checkEq("第一次迁 1 条", first.moved, 1)
         checkEq("无 session 行封存 1 条", first.sealed, 1)
         check("旧文件删了", !FileManager.default.fileExists(atPath: legacy7.path))
 
         // 再造一份同样的旧文件（模拟上次写失败没删），重迁不能重复记账
         append(legacy7, #"{"session":"s-a","command":"cmd-a1"}"#)
-        let second = ShellAuditStoreCore.migrateLegacy(base: b7, personaBySession: ["s-a": "alice"])
+        let second = ShellAuditStoreCore.migrateLegacyEntry(base: b7, lookup: { $0 == "s-a" ? "alice" : nil })
         checkEq("重迁不再追加（幂等）", second.moved, 0)
         let aliceAfter = readLines(ShellAuditStoreCore.fileURL(base: b7, personaId: "alice", month: month))
         checkEq("alice 账本还是 1 条", aliceAfter.count, 1)
@@ -245,7 +265,7 @@ struct AuditIsolationTests {
         let legacyDup = auditDup.appendingPathComponent("\(month).jsonl")
         append(legacyDup, #"{"session":"s-a","command":"same"}"#)
         append(legacyDup, #"{"session":"s-a","command":"same"}"#)
-        let dupResult = ShellAuditStoreCore.migrateLegacy(base: bDup, personaBySession: ["s-a": "alice"])
+        let dupResult = ShellAuditStoreCore.migrateLegacyEntry(base: bDup, lookup: { $0 == "s-a" ? "alice" : nil })
         checkEq("两条内容相同的真记录都迁走", dupResult.moved, 2)
         let dupLines = readLines(ShellAuditStoreCore.fileURL(base: bDup, personaId: "alice", month: month))
         checkEq("账本里也是 2 条", dupLines.count, 2)
@@ -258,7 +278,8 @@ struct AuditIsolationTests {
         append(legacy8, #"{"command":"orphan-1"}"#)
         append(legacy8, #"{"command":"orphan-2"}"#)
         // 空字典 = 一个 session 都查不到，正是以前会被 guard 早退掉的那种情况
-        let r8 = ShellAuditStoreCore.migrateLegacy(base: b8, personaBySession: [:])
+        // 空 lookup = 一个 session 都查不到，正是以前会被入口早退掉的那种情况
+        let r8 = ShellAuditStoreCore.migrateLegacyEntry(base: b8, lookup: { _ in nil })
         checkEq("两条都封存", r8.sealed, 2)
         checkEq("没有一条迁进人设", r8.moved, 0)
         check("平铺的旧文件已删", !FileManager.default.fileExists(atPath: legacy8.path))

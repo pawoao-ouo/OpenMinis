@@ -235,24 +235,17 @@ final class ShellAuditLog {
     ///
     /// 查得到人设的迁进对应目录；查不到的封存到隔离区，不发给任何人。
     /// 旧文件只有在全部内容都落好之后才删；写失败就整份留着，下次再迁。
+    /// 移进入口（生产）。真正「收 session → 查人设 → 拆账」的整条逻辑在
+    /// `ShellAuditStoreCore.migrateLegacyEntry`，测试调的就是那一个。
+    /// 这里只做两件纯逻辑层做不到的事：定位 Documents、await 查库。
     @discardableResult
     func migrateLegacyIfNeeded() async -> ShellAuditStoreCore.MigrationResult {
         guard let base = documentsBase() else { return ShellAuditStoreCore.MigrationResult() }
-        // 先把旧文件里出现过的 session 收集出来，再逐个查人设。
-        // 查库是 actor 调用（异步），纯逻辑那层只吃一个同步 lookup 闭包，
-        // 这样它还能在 CI 里编成可执行文件真跑。
-        // 读旧文件和拆账都是纯文件活，丢到后台做——账本可能有几十兆，
-        // 在启动链上同步读会把界面卡住。
+        // 读旧文件的 session 名单是纯文件活，丢后台做。
+        // 早退没有了：sessions 为空也照样调入口，无 session 的行要封存。
         let sessions = await Task.detached(priority: .utility) {
             ShellAuditStoreCore.legacySessionIds(base: base)
         }.value
-        // [P2] sessions 为空也必须往下走。
-        //
-        // 以前这里 `guard !sessions.isEmpty else { return }` 直接返回，
-        // 于是「旧文件里一行 session 字段都没有」的情况永远不会被处理——
-        // 那份文件就永远平铺在 shell-audit/ 根下，谁也读不到（读路径已经按人
-        // 分了），但也永远没人清。查不到 session 的行本来就该封存进隔离区，
-        // 那条路不需要任何 session 名单。
         var personaBySession: [String: String] = [:]
         for sid in sessions {
             if let pid = await ChatStore.shared.personaId(for: sid) {
@@ -260,8 +253,7 @@ final class ShellAuditLog {
             }
         }
         return await Task.detached(priority: .utility) {
-            // 走共享的入口函数：测试调的也是它，不会出现「测试绕开了生产那段 guard」。
-            ShellAuditStoreCore.migrateLegacy(base: base, personaBySession: personaBySession)
+            ShellAuditStoreCore.migrateLegacyEntry(base: base, lookup: { personaBySession[$0] })
         }.value
     }
 

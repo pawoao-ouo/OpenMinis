@@ -209,10 +209,20 @@ enum ShellAuditStoreCore {
     ///
     /// `personaBySession` 可以传空字典：查不到任何会话也要往下走，
     /// 因为无 session 的行本来就该封存。
-    static func migrateLegacy(base: URL,
-                              personaBySession: [String: String],
-                              fileManager: FileManager = .default) -> MigrationResult {
-        migrateLegacyFlatFiles(base: base, lookup: { personaBySession[$0] }, fileManager: fileManager)
+    static func migrateLegacyEntry(base: URL,
+                                   lookup: (String) -> String?,
+                                   fileManager: FileManager = .default) -> MigrationResult {
+        // 先收旧文件里出现过的 session，再逐条问人设，最后拆账。
+        // 这三步都在这里，测试调的这一个函数就是生产入口走的那一段——
+        // 以前「收 session」和「是否早退」在 ShellAuditLog 里，测试碰不到。
+        let sessions = legacySessionIds(base: base, fileManager: fileManager)
+        var personaBySession: [String: String] = [:]
+        for sid in sessions {
+            if let pid = lookup(sid) { personaBySession[sid] = pid }
+        }
+        // sessions 为空也照样往下走：无 session 的行要封存，不能永远平铺在根下。
+        return migrateLegacyFlatFiles(base: base, lookup: { personaBySession[$0] },
+                                      fileManager: fileManager)
     }
 
     /// 把旧版平铺的 `<base>/shell-audit/YYYY-MM.jsonl` 按人拆开。
@@ -251,12 +261,16 @@ enum ShellAuditStoreCore {
             let targetMonth = monthOK ? month : monthString(for: Date())
             if !monthOK { result.unparsable += 1 }
 
-            // 桶里存「源文件里的行号 + 行内容」。
+            // 桶里存「这一行在**非空行序列**里的序号 + 行内容」。
             //
-            // 行号必须是**源文件里的绝对行号**，不能是桶内下标：三个桶各有一条时，
-            // 桶内下标都是 0，而迁移标记是按源文件记的——第二个桶就会被判成
-            // 「这行迁过了」直接跳过，整条链只迁走第一条。CI 上就是这么红
-            // （迁走 2 条 expected 2, got 1），本地模拟没抓到是因为只测了单桶。
+            // 注意：这里不是文件绝对行号，是跳过空行之后的序号
+            // （`split(omittingEmptySubsequences: true)` 之后再 enumerated）。
+            // 幂等只要求「同一份文件、同样的内容 → 同样的键」，这个口径满足：
+            // 旧文件内容不变，序号就不变。中间插空行也一样跳过后对齐。
+            //
+            // 但不能用「桶内下标」：三个桶各有一条时下标都是 0，而迁移标记
+            // 按源文件记——第二个桶就会被判成「这行迁过了」跳过，只迁走第一条。
+            // CI 上就是这么红的（expected 2, got 1），本地只测单桶没抓到。
             var buckets: [String: [(lineNumber: Int, line: String)]] = [:]
             var sawAnyLine = false
             for (lineNumber, rawLine) in text.split(separator: "\n", omittingEmptySubsequences: true).enumerated() {
