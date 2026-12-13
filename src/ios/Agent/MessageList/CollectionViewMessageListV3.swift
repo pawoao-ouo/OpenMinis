@@ -152,6 +152,8 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
         // （那一步有 ComposerShrinkAbsorption 在管，抢跑会弹）。
         // composerLiveHeight 为 0（还没报过）时 max 退化成原值，行为不变。
         let liveBarHeight = max(inputBarHeight, composerLiveHeight?.value ?? 0)
+        // 记下 base 里含了多少实时增量：上报路径只补差额时要用它对齐。
+        coord.composerLiveExtra = max(0, liveBarHeight - inputBarHeight)
         let bottomPad: CGFloat = liveBarHeight + floatingBarHeight + 8 - coord.composerShrink.absorbed
         let baseChanged = abs(coord.baseBottomInset - bottomPad) > 0.5
         if baseChanged {
@@ -4976,6 +4978,13 @@ extension CollectionViewMessageListV3 {
         var composerShrink = ComposerShrinkAbsorption()
         /// The composer's undebounced height, wired to `ComposerLiveHeight.onChange`.
         var composerLiveHeight: ComposerLiveHeight?
+
+        /// baseBottomInset 里目前已经含了多少「实时高度超出已提交高度」的增量。
+        ///
+        /// [实时高度累加过头] 实时高度是分步上报的（100 → 120 → 130…），如果每次
+        /// 都把 live-committed 再加进 base，三步就会累成 20+30，比实际多补一截，
+        /// 最后一格被顶得飘起来。记下已补量，每次只补差额。
+        var composerLiveExtra: CGFloat = 0
         /// Set on every send: rows appended within this window may take the
         /// composer's released space instead of scrolling the content up.
         var composerShrinkAbsorbDeadline: CFAbsoluteTime = 0
@@ -5146,16 +5155,24 @@ extension CollectionViewMessageListV3 {
             // [底部遮挡] 输入栏当场变高了（一行 → 两行、挂上附件预览），
             // 去抖还要 300ms 才提交。这段时间 inset 跟不上，最后一条消息就被
             // 正在变高的输入栏压住。这里立刻把差额补进 inset，并 pin 到底。
-            // 增量法：updateUIViewController 那边算的是
-            // max(committed, live) + 固定项，所以这里加的正是它下次会算出来的
-            // 同一个值，两处不会互相打架。
+            //
+            // [实时高度累加过头] 目标值是「绝对」的：base 应该等于
+            // max(committed, live) + 固定项。实时高度分步上报（100→120→130），
+            // 每次补 (live-committed) 会补成 20+30=50，比实际多一截，最后一格
+            // 被顶飘。所以记 composerLiveExtra = 已经补进去的量，每次只补差额。
+            // 只在「变高」这个方向当场补；变矮仍等去抖提交（SettleJitter 那边
+            // 有 ComposerShrinkAbsorption 在管，抢跑会让列表弹一下）。
             if live > composerShrink.committed + 0.5 {
-                let extra = live - composerShrink.committed
-                let wasPlainGrow = abs(cv.contentInset.bottom - baseBottomInset) <= 0.5
-                baseBottomInset += extra
-                if wasPlainGrow { cv.contentInset.bottom = baseBottomInset }
-                AppLogger(category: "ScrollDiag").info("[ScrollDiag][composerLiveGrow] extra=\(String(format: "%.1f", extra)) live=\(String(format: "%.1f", live)) committed=\(String(format: "%.1f", composerShrink.committed)) base=\(String(format: "%.1f", baseBottomInset))")
-                if scrollMode == .autoScrolling { scrollToBottomNow(animated: false, smooth: glideSmallStep(in: cv)) }
+                let targetExtra = live - composerShrink.committed
+                if abs(targetExtra - composerLiveExtra) > 0.5 {
+                    let delta = targetExtra - composerLiveExtra
+                    let wasPlainGrow = abs(cv.contentInset.bottom - baseBottomInset) <= 0.5
+                    baseBottomInset += delta
+                    composerLiveExtra = targetExtra
+                    if wasPlainGrow { cv.contentInset.bottom = baseBottomInset }
+                    AppLogger(category: "ScrollDiag").info("[ScrollDiag][composerLiveGrow] delta=\(String(format: "%+.1f", delta)) live=\(String(format: "%.1f", live)) committed=\(String(format: "%.1f", composerShrink.committed)) extra=\(String(format: "%.1f", targetExtra)) base=\(String(format: "%.1f", baseBottomInset))")
+                    if scrollMode == .autoScrolling { scrollToBottomNow(animated: false, smooth: glideSmallStep(in: cv)) }
+                }
                 return
             }
 
@@ -5163,6 +5180,7 @@ extension CollectionViewMessageListV3 {
             guard give > 0 else { return }
             let wasPlain = abs(cv.contentInset.bottom - baseBottomInset) <= 0.5
             baseBottomInset += give
+            composerLiveExtra = 0
             if wasPlain { cv.contentInset.bottom = baseBottomInset }
             AppLogger(category: "ScrollDiag").info("[ScrollDiag][composerShrinkRelease] gave=\(String(format: "%.1f", give)) live=\(String(format: "%.1f", live)) committed=\(String(format: "%.1f", composerShrink.committed)) absorbed=\(String(format: "%.1f", composerShrink.absorbed)) base=\(String(format: "%.1f", baseBottomInset))")
             if scrollMode == .autoScrolling { scrollToBottomNow(animated: false, smooth: glideSmallStep(in: cv)) }

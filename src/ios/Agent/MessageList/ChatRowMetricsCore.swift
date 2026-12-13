@@ -36,6 +36,44 @@ enum ChatRowMetricsCore {
         containerWidth - 2 * cellPadding - leadingSpacer - gap - avatarColumn
     }
 
+    /// 高度修正时要补多少滚动偏移。
+    ///
+    /// 只补「长到视口上沿以上的那一截」：格子整个在上沿以上补全量；跨过上沿
+    /// 按露出比例补；整个在视口内（含下沿以下）不补。整段补 Δ 会把视口推走
+    /// 一截，滚动中反复跳——这是上一版的问题。
+    ///
+    /// - Parameters:
+    ///   - delta: 这一格的高度变化（正=长高，负=收缩）
+    ///   - cellTop: 这一格顶边在内容坐标系里的 y
+    ///   - cellHeight: 这一格原来的高度（用来算比例；≤1 时按「在上沿以上就全补」）
+    ///   - viewportTop: 视口上沿在内容坐标系里的 y（= contentOffset.y）
+    static func compensatedDelta(delta: CGFloat,
+                                 cellTop: CGFloat,
+                                 cellHeight: CGFloat,
+                                 viewportTop: CGFloat) -> CGFloat {
+        guard delta != 0 else { return 0 }
+        // 这一格露出在视口上沿以上的高度。负值（整格在视口内）夹到 0。
+        let aboveHeight = min(cellTop + cellHeight, viewportTop) - cellTop
+        let ratio: CGFloat
+        if cellHeight > 1 {
+            ratio = min(max(aboveHeight / cellHeight, 0), 1)
+        } else {
+            // 零高/极矮格子没法算比例：整格在上沿以上就全补，否则不补。
+            // 注意判 cellTop 而不是 aboveHeight——零高格子的 aboveHeight 恒为 0。
+            ratio = cellTop < viewportTop ? 1 : 0
+        }
+        return delta * ratio
+    }
+
+    /// 实时高度要补的差额。
+    ///
+    /// 目标值是绝对的：base 应该等于 max(已提交高度, 实时高度) + 固定项。
+    /// 实时高度分步上报（100→120→130），每次补 (live-committed) 会补成
+    /// 20+30=50，比实际多一截——最后一格被顶飘。只补差额。
+    static func incrementalDelta(target: CGFloat, applied: CGFloat) -> CGFloat {
+        target - applied
+    }
+
     /// 我的气泡里文字可排版的最大宽度。
     static func userTextWidth(containerWidth: CGFloat,
                               cellPadding: CGFloat,

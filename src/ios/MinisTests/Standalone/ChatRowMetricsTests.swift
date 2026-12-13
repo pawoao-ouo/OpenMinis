@@ -98,7 +98,55 @@ struct ChatRowMetricsTests {
             checkEq("容器 \(Int(w)) → 正文 \(Int(t))", t, w - 2 * cell - avatar - 2 * aPad)
         }
 
-        // [6] 常量变化必须两边一起动（同一函数只能有一个结果）
+        // [6] 滚动偏移补偿：只补视口上沿以上那一截
+        print("\n[6] 高度修正的偏移补偿")
+        // 整格在上沿以上（格子 100..200，视口上沿 300）→ 全量补
+        checkEq("整格在上沿以上补全量",
+                ChatRowMetricsCore.compensatedDelta(delta: 20, cellTop: 100, cellHeight: 100, viewportTop: 300), 20)
+        // 整格在视口内（格子 300..400，上沿 300）→ 不补
+        checkEq("整格在视口内不补",
+                ChatRowMetricsCore.compensatedDelta(delta: 20, cellTop: 300, cellHeight: 100, viewportTop: 300), 0)
+        checkEq("整格在视口内收缩也不补",
+                ChatRowMetricsCore.compensatedDelta(delta: -20, cellTop: 350, cellHeight: 100, viewportTop: 300), 0)
+        // 跨过上沿（格子 250..350，上沿 300）：露出 50/100 → 补一半
+        checkEq("跨上沿补露出的比例（一半）",
+                ChatRowMetricsCore.compensatedDelta(delta: 20, cellTop: 250, cellHeight: 100, viewportTop: 300), 10)
+        // 跨上沿露出 1/4
+        checkEq("跨上沿补露出的比例（四分之一）",
+                ChatRowMetricsCore.compensatedDelta(delta: 40, cellTop: 275, cellHeight: 100, viewportTop: 300), 10)
+        // 收缩方向同样按比例（符号跟着 delta 走）
+        checkEq("收缩也按比例补负数",
+                ChatRowMetricsCore.compensatedDelta(delta: -20, cellTop: 250, cellHeight: 100, viewportTop: 300), -10)
+        checkEq("没变化不补", ChatRowMetricsCore.compensatedDelta(delta: 0, cellTop: 100, cellHeight: 100, viewportTop: 300), 0)
+        // 零高格子：在上沿以上就全补，否则不补
+        checkEq("零高格子在上沿以上全补",
+                ChatRowMetricsCore.compensatedDelta(delta: 8, cellTop: 100, cellHeight: 0, viewportTop: 300), 8)
+        checkEq("零高格子不在上沿以上不补",
+                ChatRowMetricsCore.compensatedDelta(delta: 8, cellTop: 400, cellHeight: 0, viewportTop: 300), 0)
+        // 越界输入不许把补偿算成比 Δ 还大
+        check("补偿永远不超过 Δ 的绝对值",
+              (0..<50).allSatisfy { i in
+                  let top = CGFloat(i) * 37
+                  let c = ChatRowMetricsCore.compensatedDelta(delta: 12, cellTop: top, cellHeight: 120, viewportTop: 300)
+                  return abs(c) <= 12.001
+              })
+
+        // [7] 实时高度按绝对目标补差额
+        print("\n[7] 实时高度只补差额")
+        // 分步上报 100→120→130，已提交 100：目标 20 / 30，只补 20 再补 10
+        var applied: CGFloat = 0
+        var total: CGFloat = 0
+        for live in [120.0, 130.0, 130.0] as [CGFloat] {
+            let target = live - 100
+            let d = ChatRowMetricsCore.incrementalDelta(target: target, applied: applied)
+            applied = target
+            total += d
+        }
+        checkEq("三步上报累计正好等于目标（不是累加过头）", total, 30)
+        checkEq("重复上报同值不补", ChatRowMetricsCore.incrementalDelta(target: 30, applied: 30), 0)
+        checkEq("变矮的目标也按差额退回", ChatRowMetricsCore.incrementalDelta(target: 10, applied: 30), -20)
+
+        // [8] 常量变化必须两边一起动（同一函数只能有一个结果）
         print("\n[6] 同一输入只有一个答案")
         let a1 = ChatRowMetricsCore.assistantTextWidth(
             containerWidth: W, cellPadding: cell, avatarColumn: avatar,

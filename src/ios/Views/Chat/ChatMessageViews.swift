@@ -188,9 +188,7 @@ struct UserMessageText: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .id(appearanceStudio.themePackRevision)
         }
-        .padding(.horizontal, AppearanceChatDisplay.parse(
-            AppearanceStudio.shared.currentThemePack().chatDisplay) == .bubbles
-            ? MinisThemeShape.userPadding : 14)
+        .padding(.horizontal, ChatRowMetrics.userBubbleHorizontalPadding)
         .padding(.vertical, 10)
         .modifier(UserBubbleSurface(isQueued: isQueued))
         .modifier(QueuedStatusDot(isQueued: isQueued, isDelivering: isDelivering))
@@ -596,7 +594,9 @@ struct ChatMessageRow: View {
         HStack(alignment: .top, spacing: MinisThemeShape.avatarGap) {
             // [T-avatar-size 12-07 醒醒] 头像收小、间距收窄，气泡能多让出一点
             // 宽度；两边共用同一个 avatarGap。
-            Spacer(minLength: 12)
+            // [宽度账单源] 这个 12 也是估算层要用的一边，改读共用常量，
+            // 别再各写一份——改一处两边一起动。
+            Spacer(minLength: ChatRowMetrics.userLeadingSpacer)
 
             VStack(alignment: .trailing, spacing: 6) {
                 // User-attached files above the text bubble
@@ -628,9 +628,7 @@ struct ChatMessageRow: View {
                                     Text(cleanUserText)
                                         .font(MinisThemeShape.messageFont(size: FontSettings.shared.scaledMessage(16.5)))
                                         .foregroundStyle(ChatColors.bubbleText)
-                                        .padding(.horizontal, AppearanceChatDisplay.parse(
-                                            AppearanceStudio.shared.currentThemePack().chatDisplay) == .bubbles
-                                            ? MinisThemeShape.userPadding : 14)
+                                        .padding(.horizontal, ChatRowMetrics.userBubbleHorizontalPadding)
                                         .padding(.vertical, 10)
                                         .modifier(UserBubbleSurface(isQueued: message.isQueued))
                                         .modifier(QueuedStatusDot(isQueued: message.isQueued,
@@ -647,9 +645,7 @@ struct ChatMessageRow: View {
                                     Text(cleanUserText)
                                         .font(MinisThemeShape.messageFont(size: FontSettings.shared.scaledMessage(16.5)))
                                         .foregroundStyle(ChatColors.bubbleText)
-                                        .padding(.horizontal, AppearanceChatDisplay.parse(
-                                            AppearanceStudio.shared.currentThemePack().chatDisplay) == .bubbles
-                                            ? MinisThemeShape.userPadding : 14)
+                                        .padding(.horizontal, ChatRowMetrics.userBubbleHorizontalPadding)
                                         .padding(.vertical, 10)
                                         .modifier(UserBubbleSurface(isQueued: message.isQueued))
                                         .modifier(QueuedStatusDot(isQueued: message.isQueued,
@@ -729,7 +725,8 @@ struct ChatMessageRow: View {
                 .padding(.top, 2)
                 .offset(y: MinisThemeShape.avatarPlacement == .overlapping ? -6 : 0)
         }
-        .padding(.horizontal, 16)
+        // [宽度账单源] cell 左右边距和估算层共用一份。
+        .padding(.horizontal, ChatRowMetrics.cellHorizontalPadding)
         .padding(.vertical, 4)
         // [T-ios-delete-from-message] Suffix deletion is irreversible and takes
         // the following replies with it, so it gets an explicit confirmation
@@ -859,7 +856,7 @@ struct ChatMessageRow: View {
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 16)
+        .padding(.horizontal, ChatRowMetrics.cellHorizontalPadding)
         .padding(.vertical, 6)
         // [T-ios-geometry-observer-crash] THE crasher from the v1.8b13 IPS:
         // onChange(of: geo.frame(in: .global)) wrote state inside the

@@ -430,6 +430,14 @@ final class MessageListLayout: UICollectionViewLayout {
                 if preferred <= original + 0.5 {
                     if abs(preferred - original) > 0.5 {
                         deferredHeights[index] = preferred
+                        // [缩小下限要含种子] 地板以前只在「长高」那条路上记，
+                        // 种子高度（这一格现在真正占着的 frame 高，也就是缓存
+                        // 里的值）从来没进过地板。于是一次推迟的缩小被应用到
+                        // settle 时，没有任何下限拦它，frame 能一路收到比内容还
+                        // 矮。这里把「当前缓存高度」也种进下限，缩小最多回到
+                        // 它原本占的位置，不会压到内容。
+                        let current = heightCache[index] ?? original
+                        growthFloor[index] = max(growthFloor[index] ?? 0, current)
                     }
                     return false
                 }
@@ -579,17 +587,32 @@ final class MessageListLayout: UICollectionViewLayout {
         // 所以滚动中和停手后一视同仁。
         if let cv = collectionView, !suppressContentOffsetAdjustment {
             let cellTop = originalAttributes.frame.minY
-            let cellBottom = originalAttributes.frame.maxY
             let viewportTop = cv.contentOffset.y
-            let viewportBottom = viewportTop + cv.bounds.height
-            if cellTop < viewportTop && cellBottom <= viewportTop {
-                ctx.contentOffsetAdjustment = CGPoint(x: 0, y: appliedDelta)
-            } else if cellTop >= viewportTop && cellTop < viewportBottom && !isStreamingCell(index) {
-                // Cell is visible and NOT the actively streaming cell —
-                // adjust offset so content below doesn't jump (e.g. image
-                // finished loading and changed the cell's height).
-                ctx.contentOffsetAdjustment = CGPoint(x: 0, y: appliedDelta)
-            } else if isStreamingCell(index) && isAutoScrollPinning && appliedDelta > 0 {
+
+            // [补偿要按上沿切] 只补「跑到视口上沿以上的那一截」。
+            //
+            // 上一版整段补 Δ：可见格子长高一点点，视口也被推走整段，滚动中
+            // 反复跳。实际上只有长在上沿以上的那部分会把下面的内容整体往下
+            // 挤，长在视口里的那部分是用户正看着的内容自己在长，不该动视口。
+            //
+            //   • 格子整个在上沿以上      → 全量 Δ
+            //   • 格子跨过上沿（顶部在上、底在下）→ 只补"上沿以上"占这一格的比例
+            //   • 格子整个在视口内（含下沿以下）→ 不补
+            //
+            // 比例算法：这一格露出在上沿以上的高度 ÷ 它自己的高度，乘 Δ。
+            // 用比例而不是绝对值，是因为一格的长高会按同一个倍数摊到它整段
+            // 内容上（换行多了，整块都变高），上沿以上的部分自然也按比例涨。
+            // 算法本体在 ChatRowMetricsCore.compensatedDelta，CI 真跑钉住。
+            let compensated = ChatRowMetricsCore.compensatedDelta(
+                delta: appliedDelta,
+                cellTop: cellTop,
+                cellHeight: oldHeight,
+                viewportTop: viewportTop)
+
+            if compensated != 0 {
+                ctx.contentOffsetAdjustment = CGPoint(x: 0, y: compensated)
+            }
+            if isStreamingCell(index) && isAutoScrollPinning && appliedDelta > 0 {
                 // [T-ios-stream-natural-transitions] Actively streaming cell
                 // growing at the bottom WHILE pinned to bottom: adjust the
                 // offset by the growth delta IN THIS SAME layout pass so the

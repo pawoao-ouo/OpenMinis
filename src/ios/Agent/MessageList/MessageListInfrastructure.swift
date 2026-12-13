@@ -96,7 +96,8 @@ enum MessageListItem: Hashable {
 /// 纯算术部分拆在 ChatRowMetricsCore，那份不隔离，所以能进 CI 真跑。
 @MainActor
 enum ChatRowMetrics {
-    /// cell 左右外边距（渲染层 CollectionViewMessageListV3 的 .padding(.horizontal, 16)）。
+    /// cell 左右外边距。渲染层（CollectionViewMessageListV3 的 block cell、
+    /// ChatMessageViews 的 userRow / assistantRow）全部读这一个值。
     static let cellHorizontalPadding: CGFloat = 16
 
     /// 头像那一列的总宽：头像本身 + 头像和气泡之间的间距。
@@ -267,9 +268,11 @@ class SelfSizingCell: UICollectionViewCell {
         seededHeight = nil
         seededWidth = nil
         if wasHidden {
+            let generation = revealGeneration
             CATransaction.begin()
             CATransaction.setCompletionBlock { [weak self] in
-                self?.contentView.alpha = 1
+                guard let self, self.revealGeneration == generation else { return }
+                self.contentView.alpha = 1
             }
             CATransaction.commit()
         }
@@ -829,14 +832,22 @@ class SelfSizingCell: UICollectionViewCell {
     /// 变透明，applyContentConfiguration 提交后由 CATransaction 完成回调恢复。
     func hideContentForIncomingChange() {
         contentView.alpha = 0
+        // [显形代次] 每次藏都领一个号；显形时必须确认号码没变，否则说明这期间
+        // 又换了一次内容（又藏了一次），旧的显形回调不能把新藏的格子掀开——
+        // 那一掀就是别人的字露一帧。
+        revealGeneration &+= 1
+        let generation = revealGeneration
         // 兜底：configureCell 里有几个 guard 会在提交配置之前 return（消息或
         // block 已经不在快照里）。那种情况下没有 applyContentConfiguration 来
-        // 恢复可见，格子会一直隐形。下一轮 runloop 无条件显回来——那时候要么
-        // 新内容已经上屏，要么这一格本来就没内容，露出空白也好过露出别人的字。
+        // 恢复可见，格子会一直隐形。下一轮 runloop 显回来——只显自己这一代。
         DispatchQueue.main.async { [weak self] in
-            self?.contentView.alpha = 1
+            guard let self, self.revealGeneration == generation else { return }
+            self.contentView.alpha = 1
         }
     }
+
+    /// 显形代次：只有最新一次「藏」对应的恢复才允许把格子显出来。
+    private var revealGeneration: UInt = 0
 
     /// 这一格现在装的是「哪一条」（只认身份，不认内容长度）。
     ///
