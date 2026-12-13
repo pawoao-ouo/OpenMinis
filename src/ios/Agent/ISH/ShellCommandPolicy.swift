@@ -186,7 +186,13 @@ enum ShellCommandPolicy {
         var names = Set<String>()
         guard let re = try? NSRegularExpression(
             pattern: #"(?:^|[;&|(\s])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)(\+?)=([^\s;&|)]+)"#) else { return names }
-        let range = NSRange(command.startIndex..<command.endIndex, in: command)
+        // 先把反斜杠转义还原掉再收集别名。
+        //
+        // `f=\.env; cat $f` 里，值在文本上是 `\.env`，直接判命中不了名字规则，
+        // 别名就登记不上；可 shell 真正赋给 f 的是 `.env`。
+        // `f=.e; f+=\nv` 同理，追加片段 `\nv` 还原成 `nv` 才拼得出 `.env`。
+        let plain = unescapeBackslashes(command)
+        let range = NSRange(plain.startIndex..<plain.endIndex, in: plain)
 
         // 按出现顺序累积求值，不是逐条独立看。
         //
@@ -195,13 +201,13 @@ enum ShellCommandPolicy {
         // 这里维护一张变量表，赋值时把右边里的变量按当前值展开，
         // 拼出的结果再判是不是密钥名。
         var values: [String: String] = [:]
-        for m in re.matches(in: command, options: [], range: range) {
-            guard let nameRange = Range(m.range(at: 1), in: command),
-                  let opRange = Range(m.range(at: 2), in: command),
-                  let valueRange = Range(m.range(at: 3), in: command) else { continue }
-            let name = String(command[nameRange])
-            let isAppend = !command[opRange].isEmpty
-            let rawValue = String(command[valueRange])
+        for m in re.matches(in: plain, options: [], range: range) {
+            guard let nameRange = Range(m.range(at: 1), in: plain),
+                  let opRange = Range(m.range(at: 2), in: plain),
+                  let valueRange = Range(m.range(at: 3), in: plain) else { continue }
+            let name = String(plain[nameRange])
+            let isAppend = !plain[opRange].isEmpty
+            let rawValue = String(plain[valueRange])
             let fragment = resolveVariables(in: stripBenignTemplates(rawValue), values: values)
             // `+=` 是追加：`f=.e; f+=nv` 拼出 `.env`。
             // 只认 `=` 的话，第二条会被当成把 f 重新赋成 `nv`，
@@ -364,7 +370,10 @@ enum ShellCommandPolicy {
     /// 源是样板（不含真值），目标是密钥文件，算纯写。
     private static func isCopyFromTemplate(_ segment: String) -> Bool {
         // 允许选项：`cp -f .env.example .env` 是标准动作，不能因为多了个 -f 就误拦。
-        guard let re = try? NSRegularExpression(pattern: #"^(cp|install)\s+(?:-\S+\s+)*([^-\s]\S*)\s+([^\s]+)$"#) else { return false }
+        // 选项可以带参数：`install -m 600 .env.example .env` 里 `-m 600` 是
+        // 两段。先试「带参数选项」，再试「纯开关选项」，两个都不行就不认。
+        let optionAware = #"^(cp|install)\s+(?:(?:-\S+\s+\S+)\s+|(?:-\S+)\s+)*([^-\s]\S*)\s+([^\s]+)$"#
+        guard let re = try? NSRegularExpression(pattern: optionAware) else { return false }
         let range = NSRange(segment.startIndex..<segment.endIndex, in: segment)
         guard let m = re.firstMatch(in: segment, options: [], range: range),
               let srcRange = Range(m.range(at: 2), in: segment),

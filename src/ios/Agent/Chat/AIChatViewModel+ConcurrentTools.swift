@@ -518,7 +518,9 @@ extension AIChatViewModel {
             do {
                 var lineBuffer: [String] = []
                 var lastFlush = Date.distantPast
-                let kMaxStreamingDisplayChars = 30_000
+                // 上限统一在 ISHCommandLimits 里定义（第四个关于输出长度的数：
+                // 这个是流式显示用的，和跑完回给模型的 toolResultCharLimit 不同）。
+                let kMaxStreamingDisplayChars = ISHCommandLimits.streamingDisplayCharLimit
                 let flushLines: () -> Void = { [weak self] in
                     guard let self, !lineBuffer.isEmpty else { return }
                     let joined = lineBuffer.joined(separator: "\n")

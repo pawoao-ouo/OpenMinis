@@ -128,6 +128,14 @@ jobs:
             ../../Agent/ISH/ShellCommandRingBuffer.swift \
             AuditIsolationTests.swift
           /tmp/audit-isolation-tests
+          # [iSH 收口] 命令限额 / 超时部分输出 / 容器 DNS。这三块都是纯逻辑，
+          # 原来只有 XCTest 用例（CI 里只编译不执行），现在真跑：
+          # 四个输出长度数、模型 timeout 收敛、部分输出留尾部、DNS 解析与两档。
+          swiftc -O -o /tmp/limits-tests \
+            ../../Agent/ISH/ISHCommandLimitCore.swift \
+            ../../Shared/ContainerDnsSettings.swift \
+            CommandLimitCoreTests.swift
+          /tmp/limits-tests
 
       - name: Archive OpenMinis clone app unsigned
         run: |

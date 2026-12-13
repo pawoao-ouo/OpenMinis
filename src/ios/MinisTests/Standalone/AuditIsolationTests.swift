@@ -213,6 +213,8 @@ struct AuditIsolationTests {
         checkEq("反斜杠转义被拦", kind(ShellCommandPolicy.evaluate(#"cat \.env"#)), .deny)
         checkEq("反斜杠插进名字被拦", kind(ShellCommandPolicy.evaluate(#"cat .e\nv"#)), .deny)
         checkEq("+= 拼接被拦", kind(ShellCommandPolicy.evaluate("f=.e; f+=nv; cat $f")), .deny)
+        checkEq("别名带反斜杠被拦", kind(ShellCommandPolicy.evaluate(#"f=\.env; cat $f"#)), .deny)
+        checkEq("+= 片段带反斜杠被拦", kind(ShellCommandPolicy.evaluate(#"f=.e; f+=\nv; cat $f"#)), .deny)
         checkEq("样板备份仍拦", kind(ShellCommandPolicy.evaluate("cat .env.example.bak")), .deny)
         checkEq("sample 备份仍拦", kind(ShellCommandPolicy.evaluate("cat .env.sample.bak")), .deny)
 
@@ -233,6 +235,10 @@ struct AuditIsolationTests {
         checkEq("cp 样板成真配置放行", kind(ShellCommandPolicy.evaluate("cp .env.example .env")), .allow)
         checkEq("cp -f 带选项放行", kind(ShellCommandPolicy.evaluate("cp -f .env.example .env")), .allow)
         checkEq("cp -r 带选项放行", kind(ShellCommandPolicy.evaluate("cp -r .env.example .env")), .allow)
+        checkEq("install -m 600 带参数选项放行", kind(ShellCommandPolicy.evaluate("install -m 600 .env.example .env")), .allow)
+        checkEq("install -m600 紧凑写法放行", kind(ShellCommandPolicy.evaluate("install -m600 .env.example .env")), .allow)
+        checkEq("cp -rf 组合选项放行", kind(ShellCommandPolicy.evaluate("cp -rf .env.example .env")), .allow)
+        checkEq("拷贝样板备份仍拦", kind(ShellCommandPolicy.evaluate("cp .env.example.bak .env")), .deny)
         checkEq("cat .env.sample 放行", kind(ShellCommandPolicy.evaluate("cat .env.sample")), .allow)
         checkEq("cat .env.template 放行", kind(ShellCommandPolicy.evaluate("cat .env.template")), .allow)
         // [P2] 只看存在 / 只列名字，不读内容

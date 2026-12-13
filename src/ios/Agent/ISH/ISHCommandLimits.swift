@@ -11,15 +11,32 @@ import Foundation
 // 显式传值，所以把默认统一成 900，行为不变。
 enum ISHCommandLimits {
 
+    // 数值本身在 ISHCommandLimitCore 里（只依赖 Foundation，CI 能真跑测试）。
+    // 这里只做转调，不是第二份定义。
+
     /// 一条 shell_execute 命令的默认超时。
-    static let defaultTimeout: TimeInterval = 900
+    static let defaultTimeout: TimeInterval = ISHCommandLimitCore.defaultTimeout
 
     /// 回给模型的输出上限。超过就只留头尾，全文落文件。
-    static let toolResultCharLimit = 15_000
+    static let toolResultCharLimit = ISHCommandLimitCore.toolResultCharLimit
+
+    /// 流式显示时的字符上限：边跑边显示的那份内容超过这个长度就只留尾部。
+    ///
+    /// 这是第四个「关于输出多长」的数，以前硬写在 ConcurrentTools 里
+    /// （`kMaxStreamingDisplayChars = 30_000`）。它和 toolResultCharLimit 不是
+    /// 一回事：那个是**跑完之后**回给模型的，这个是**跑的过程中**给界面看的。
+    /// 两者生命周期不同、消费者不同，所以分成两个常量，但都收在这里，
+    /// 改的时候一眼能看到全貌。
+    static let streamingDisplayCharLimit = ISHCommandLimitCore.streamingDisplayCharLimit
 
     /// 超时时保留的部分输出上限（按字符算，保留的是尾部）。
-    /// 一个死循环命令在它整个超时期间疯狂打印，不能让它把内存吃满。
-    static let partialOutputCharLimit = 256_000
+    static let partialOutputCharLimit = ISHCommandLimitCore.partialOutputCharLimit
+
+    /// 模型传 timeout 时的上限与收敛。数值定义在 ISHCommandLimitCore。
+    static let maxToolTimeout: TimeInterval = ISHCommandLimitCore.maxToolTimeout
+    static func clampTimeout(_ raw: TimeInterval?) -> TimeInterval {
+        ISHCommandLimitCore.clampTimeout(raw)
+    }
 
     /// 把超长输出全文写到工作区，返回给模型看的路径。
     ///
@@ -45,40 +62,5 @@ enum ISHCommandLimits {
         } catch {
             return nil
         }
-    }
-}
-
-/// 超时路径用的部分输出镜子。
-///
-/// 协调器的行回调在主队列上，但超时块也在主队列 —— 两边都会碰它，所以还是加锁，
-/// 不去赌调度顺序。只留尾部：命令超时多半是卡在最后一步，前面的输出参考价值低。
-final class ISHPartialOutputBox {
-    private let lock = NSLock()
-    private var text = ""
-    private let cap: Int
-    private var dropped = false
-
-    init(cap: Int = ISHCommandLimits.partialOutputCharLimit) {
-        self.cap = cap
-    }
-
-    func append(_ line: String) {
-        lock.lock()
-        defer { lock.unlock() }
-        text += line
-        text += "\n"
-        if text.count > cap {
-            // 保留尾部，多切一点避免每次都切
-            let over = text.count - cap
-            text.removeFirst(over)
-            dropped = true
-        }
-    }
-
-    /// 拿一份快照，顺便告诉调用方中间有没有被丢掉。
-    func snapshot() -> (text: String, dropped: Bool) {
-        lock.lock()
-        defer { lock.unlock() }
-        return (text, dropped)
     }
 }

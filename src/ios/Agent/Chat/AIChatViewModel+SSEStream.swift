@@ -1294,7 +1294,11 @@ extension AIChatViewModel {
               let command = dict["command"] as? String else {
             return ("", defaultCommandTimeout, 0)
         }
-        let timeout = (dict["timeout"] as? NSNumber).map { TimeInterval($0.doubleValue) } ?? defaultCommandTimeout
+        // [收口] 模型传的 timeout 必须收敛。工具 schema 里这个字段没有上限，
+        // 模型可以传 `timeout: 86400`，一条命令就把 App 后台挂一整天。
+        // ISHCommandLimits.clampTimeout 封顶 1800 秒，非正数/解析不出来走默认。
+        let rawTimeout = (dict["timeout"] as? NSNumber).map { TimeInterval($0.doubleValue) }
+        let timeout = ISHCommandLimits.clampTimeout(rawTimeout)
         let delay = (dict["delay"] as? NSNumber).map { TimeInterval($0.doubleValue) } ?? 0
         return (command, timeout, delay)
     }
