@@ -1299,7 +1299,11 @@ extension AIChatViewModel {
         // ISHCommandLimits.clampTimeout 封顶 1800 秒，非正数/解析不出来走默认。
         let rawTimeout = (dict["timeout"] as? NSNumber).map { TimeInterval($0.doubleValue) }
         let timeout = ISHCommandLimits.clampTimeout(rawTimeout)
-        let delay = (dict["delay"] as? NSNumber).map { TimeInterval($0.doubleValue) } ?? 0
+        // [收口] delay 同样必须收敛。下游有一处 `Int(delay)` 转换：
+        // `delay: 1e30` 在 Double 里合法，转 Int 直接 trap 崩掉；
+        // `delay: 86400` 则让流程挂一整天。非正数/NaN/无穷走 0（不等待）。
+        let rawDelay = (dict["delay"] as? NSNumber).map { TimeInterval($0.doubleValue) }
+        let delay = ISHCommandLimits.clampDelay(rawDelay)
         return (command, timeout, delay)
     }
 

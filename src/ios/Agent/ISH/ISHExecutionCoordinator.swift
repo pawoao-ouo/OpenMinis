@@ -407,8 +407,14 @@ actor ISHExecutionCoordinator {
         pidCallback: @escaping (Int32) -> Void,
         resumeBox: ISHCommandResumeBox
     ) async throws -> ISHCommandResult {
-        // [P1-1] 默认超时只在一处定义，别在这里写死数字
-        let effectiveTimeout = timeout ?? ISHCommandLimits.defaultTimeout
+        // [P1-1] 默认超时只在一处定义，别在这里写死数字。
+        //
+        // [纵深防御] 这里再夹一层上限，不只靠 parseToolInput。
+        // 这个入口还有别的调用方（OnDemandBash、HelperRunner、内部探测），
+        // 它们不都经过工具的 JSON 解析；将来谁传进来一个 86400 或者
+        // Double.nan，也应该被这里挡住而不是让命令挂一整天。
+        // clampTimeout 对 nil 返回默认值，对超上限压到 1800，对非正数/NaN 走默认。
+        let effectiveTimeout = ISHCommandLimits.clampTimeout(timeout)
 
         // Load user-defined env vars (nonisolated, reads from disk + Keychain)
         let customEnv = EnvVarStore.shared.allAsDict()

@@ -38,6 +38,12 @@ enum ISHCommandLimits {
         ISHCommandLimitCore.clampTimeout(raw)
     }
 
+    /// 模型传 delay 时的上限与收敛。
+    static let maxToolDelay: TimeInterval = ISHCommandLimitCore.maxToolDelay
+    static func clampDelay(_ raw: TimeInterval?) -> TimeInterval {
+        ISHCommandLimitCore.clampDelay(raw)
+    }
+
     /// 把超长输出全文写到工作区，返回给模型看的路径。
     ///
     /// 上游的做法也是截断 + 留文件：上下文里塞十万字，既贵又会把别的东西挤掉。

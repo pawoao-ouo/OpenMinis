@@ -43,6 +43,26 @@ enum ISHCommandLimitCore {
         guard let raw, raw.isFinite, raw > 0 else { return defaultTimeout }
         return min(raw, maxToolTimeout)
     }
+
+    /// 模型传的 delay 上限：10 分钟。
+    ///
+    /// 为什么是 600：delay 的用途是「等一会儿再跑」（等文件写完、等下载落盘），
+    /// 正常都在几秒到几十秒。600 秒已经远超任何合理等待，再长就是模型写错了。
+    /// 取 10 分钟还有个实际理由——它是「先等一下」和「干脆别跑」之间的分界，
+    /// 超过这个数的等待，用户早就在等界面了。
+    static let maxToolDelay: TimeInterval = 600
+
+    /// 把模型传的 delay 收进合理区间。
+    ///
+    /// 非正数、NaN、无穷、解析不出来一律当 0（不等待，立刻跑）。
+    ///
+    /// 必须收敛，不只是为了「别挂一天」：下游有一处 `Int(delay)` 转换，
+    /// `delay: 1e30` 在 Double 里是合法的，转 Int 直接 trap 崩掉。
+    /// 收敛发生在解析层，崩溃点就在下游，所以这里必须先挡住。
+    static func clampDelay(_ raw: TimeInterval?) -> TimeInterval {
+        guard let raw, raw.isFinite, raw > 0 else { return 0 }
+        return min(raw, maxToolDelay)
+    }
 }
 
 /// 超时路径用的部分输出镜子。

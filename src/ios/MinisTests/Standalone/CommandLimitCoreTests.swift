@@ -56,6 +56,36 @@ struct CommandLimitCoreTests {
         checkEq("1800 照用（正好是上限）", ISHCommandLimitCore.clampTimeout(1800), 1800)
         checkEq("86400 被压到 1800", ISHCommandLimitCore.clampTimeout(86_400), 1800)
         checkEq("一天零一秒也压到 1800", ISHCommandLimitCore.clampTimeout(86_401), 1800)
+        checkEq("1e30 被压到 1800", ISHCommandLimitCore.clampTimeout(1e30), 1800)
+        check("timeout 收敛后能安全转 Int",
+              Int(ISHCommandLimitCore.clampTimeout(1e30)) == 1800)
+
+        // [2b] 模型传的 delay 收敛
+        print("\n[2b] 模型传的 delay 收进上限")
+        checkEq("delay 上限 600 秒", ISHCommandLimitCore.maxToolDelay, 600)
+        checkEq("不给 → 0", ISHCommandLimitCore.clampDelay(nil), 0)
+        checkEq("0 → 0", ISHCommandLimitCore.clampDelay(0), 0)
+        checkEq("负数 → 0", ISHCommandLimitCore.clampDelay(-5), 0)
+        checkEq("NaN → 0", ISHCommandLimitCore.clampDelay(.nan), 0)
+        checkEq("正无穷 → 0", ISHCommandLimitCore.clampDelay(.infinity), 0)
+        checkEq("负无穷 → 0", ISHCommandLimitCore.clampDelay(-Double.infinity), 0)
+        checkEq("3 秒照用", ISHCommandLimitCore.clampDelay(3), 3)
+        checkEq("600 照用（正好是上限）", ISHCommandLimitCore.clampDelay(600), 600)
+        checkEq("86400 被压到 600", ISHCommandLimitCore.clampDelay(86_400), 600)
+        // 1e30 是复审点名会崩的那个值：Double 里合法，转 Int 会 trap。
+        // 收敛之后它变成 600，下游 Int(600) 没问题。
+        checkEq("1e30 被压到 600（不崩）", ISHCommandLimitCore.clampDelay(1e30), 600)
+        check("1e30 收敛后能安全转 Int",
+              Int(ISHCommandLimitCore.clampDelay(1e30)) == 600)
+        check("Double.greatestFiniteMagnitude 也被压住",
+              Int(ISHCommandLimitCore.clampDelay(.greatestFiniteMagnitude)) == 600)
+        // 收敛后的值一定落在 Int 安全区，下游怎么转都不崩
+        let probe: [TimeInterval?] = [nil, 0, -1, .nan, .infinity, 1e30, 1e300, 86400, 600, 5]
+        check("所有输入收敛后都在 Int 安全区",
+              probe.allSatisfy { raw in
+                  let v = ISHCommandLimitCore.clampDelay(raw)
+                  return v.isFinite && v >= 0 && v <= 600
+              })
 
         // [3] 超时部分输出：留尾部、标丢弃
         print("\n[3] 超时路径的部分输出镜子")
