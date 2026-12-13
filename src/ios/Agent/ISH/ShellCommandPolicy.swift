@@ -462,9 +462,9 @@ enum ShellCommandPolicy {
                 // $(echo ...) / `echo ...`
                 if let r = firstLiteralSubstitution(in: current) {
                     results.removeAll { $0 == current }
-                    results.append(String(current[current.startIndex..<r.lowerBound])
+                    results.append(String(current[current.startIndex..<r.range.lowerBound])
                                    + r.literal
-                                   + String(current[r.upperBound...]))
+                                   + String(current[r.range.upperBound...]))
                     progressed = true
                     break
                 }
