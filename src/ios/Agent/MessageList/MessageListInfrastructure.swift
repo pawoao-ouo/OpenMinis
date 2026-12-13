@@ -90,6 +90,11 @@ enum MessageListItem: Hashable {
 /// 各写各的（cell 边 16、头像列写成"32+60"、Spacer 写成 60、气泡内边距写成 28），
 /// 渲染层一改常量估算就跟不上——估出来的文字宽度偏窄，行数算多，种子高度和真
 /// 高度对不上，滚动时格子先按错高度占位、再被纠正，看起来就是叠字和双影。
+///
+/// @MainActor：这里读 MinisThemeShape（主题是主线程状态），调用方
+/// （消息列表 Coordinator、各 cell 的 View body）本来都在主线程。
+/// 纯算术部分拆在 ChatRowMetricsCore，那份不隔离，所以能进 CI 真跑。
+@MainActor
 enum ChatRowMetrics {
     /// cell 左右外边距（渲染层 CollectionViewMessageListV3 的 .padding(.horizontal, 16)）。
     static let cellHorizontalPadding: CGFloat = 16
