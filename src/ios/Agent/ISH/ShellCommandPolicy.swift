@@ -77,7 +77,9 @@ enum ShellCommandPolicy {
     private static let secretNamePatterns: [String] = [
         // 结尾补 `$` 和 `{`：`cat .env${IFS}` 里 .env 后面紧跟 $，
         // 以前不命中，变量展开就绕过去了。
-        #"(^|[/\s(\[{=:,])\.env(\.[\w-]+)?($|[\s;|&>*?\[)}`${])"#,
+        // 结尾字符集里的 `.` 是给「改名/备份」留的：`.env.example.bak`
+        // 后面跟的是点，旧字符集不认，于是整条命令在正则这步就漏了。
+        #"(^|[/\s(\[{=:,])\.env(\.[\w-]+)?($|[\s;|&>*?\[)}`${.])"#,
         #"\.pem($|[\s;|&>`${])"#,
         #"\.key($|[\s;|&>`${])"#,
         #"\.p12($|[\s;|&>`${])"#,
@@ -183,7 +185,7 @@ enum ShellCommandPolicy {
     static func secretAliasNames(in command: String) -> Set<String> {
         var names = Set<String>()
         guard let re = try? NSRegularExpression(
-            pattern: #"(?:^|[;&|(\s])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=([^\s;&|)]+)"#) else { return names }
+            pattern: #"(?:^|[;&|(\s])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)(\+?)=([^\s;&|)]+)"#) else { return names }
         let range = NSRange(command.startIndex..<command.endIndex, in: command)
 
         // 按出现顺序累积求值，不是逐条独立看。
@@ -195,10 +197,16 @@ enum ShellCommandPolicy {
         var values: [String: String] = [:]
         for m in re.matches(in: command, options: [], range: range) {
             guard let nameRange = Range(m.range(at: 1), in: command),
-                  let valueRange = Range(m.range(at: 2), in: command) else { continue }
+                  let opRange = Range(m.range(at: 2), in: command),
+                  let valueRange = Range(m.range(at: 3), in: command) else { continue }
             let name = String(command[nameRange])
+            let isAppend = !command[opRange].isEmpty
             let rawValue = String(command[valueRange])
-            let resolved = resolveVariables(in: stripBenignTemplates(rawValue), values: values)
+            let fragment = resolveVariables(in: stripBenignTemplates(rawValue), values: values)
+            // `+=` 是追加：`f=.e; f+=nv` 拼出 `.env`。
+            // 只认 `=` 的话，第二条会被当成把 f 重新赋成 `nv`，
+            // 于是两条单看都不像密钥名，拼起来的那个真名就漏了。
+            let resolved = isAppend ? ((values[name] ?? "") + fragment) : fragment
             values[name] = resolved
             if firstMatch(secretNamePatterns, in: resolved) != nil
                 || globMatchesSecretName(resolved)
@@ -245,10 +253,37 @@ enum ShellCommandPolicy {
 
     /// 这一段有没有提到密钥文件（名字、通配、或已知别名变量）。
     /// 命中返回命中的那个东西，用来给拦下的理由。
+    /// 去掉 shell 的反斜杠转义：`\.env` → `.env`、`.e\nv` → `.env`。
+    ///
+    /// 反斜杠在 shell 里就是「下一个字符照字面算」，所以 `cat \.env` 读的
+    /// 就是 `.env`。判定前必须先还原，否则一条 `\` 就能让所有名字规则失效。
+    static func unescapeBackslashes(_ text: String) -> String {
+        var out = ""
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if ch == "\\" {
+                let next = text.index(after: idx)
+                if next < text.endIndex {
+                    out.append(text[next])
+                    idx = text.index(after: next)
+                    continue
+                }
+            }
+            out.append(ch)
+            idx = text.index(after: idx)
+        }
+        return out
+    }
+
     /// `.env.example` / `.sample` / `.template` 是给人抄的样板，不含真值。
     /// 把它们当成「提到了密钥名」是误伤——`cp .env.example .env` 是标准动作。
     /// 判定前先把这几类整段剥掉，别的地方不受影响。
-    private static let benignTemplatePattern = #"\.env\.(example|sample|template|dist)(\b|$)"#
+    ///
+    /// 后缀后面必须是空白、分隔符或结尾。`cat .env.example.bak` 不能被剥：
+    /// 它是样板文件的一份**备份**，可能已经被人填进了真值。
+    /// 只剥 `.env.example` 本身，不剥它的衍生物。
+    private static let benignTemplatePattern = #"\.env\.(example|sample|template|dist)(?=$|[\s;|&()<>\]}])"#
 
     private static func stripBenignTemplates(_ text: String) -> String {
         guard let re = try? NSRegularExpression(pattern: benignTemplatePattern, options: [.caseInsensitive]) else { return text }
@@ -263,8 +298,11 @@ enum ShellCommandPolicy {
     private static let metadataCommandPattern = #"^\[?\s*(ls|test|stat|du|df|file)\b"#
 
     static func secretReference(in segment: String, aliases: Set<String>) -> String? {
+        // 先还原反斜杠转义：`cat \.env` 读的就是 `.env`。
+        // 必须放在所有匹配之前，否则一个 `\` 就能让所有名字规则失效。
+        let unescaped = unescapeBackslashes(segment)
         // 样板文件先剥掉：`.env.example` 不是密钥。
-        let text = stripBenignTemplates(segment)
+        let text = stripBenignTemplates(unescaped)
         if let hit = firstMatch(secretNamePatterns, in: text) { return hit }
         // 命令拼接先整段还原：`cat $(echo .e)nv` 里的替换横跨 token 边界，
         // 先切 token 就永远拼不回来。还原后再切。
@@ -325,7 +363,8 @@ enum ShellCommandPolicy {
     /// `cp .env.example .env` / `install .env.sample .env`：从样板拷成真配置。
     /// 源是样板（不含真值），目标是密钥文件，算纯写。
     private static func isCopyFromTemplate(_ segment: String) -> Bool {
-        guard let re = try? NSRegularExpression(pattern: #"^(cp|install)\s+(\S+)\s+(\S+)$"#) else { return false }
+        // 允许选项：`cp -f .env.example .env` 是标准动作，不能因为多了个 -f 就误拦。
+        guard let re = try? NSRegularExpression(pattern: #"^(cp|install)\s+(?:-\S+\s+)*([^-\s]\S*)\s+([^\s]+)$"#) else { return false }
         let range = NSRange(segment.startIndex..<segment.endIndex, in: segment)
         guard let m = re.firstMatch(in: segment, options: [], range: range),
               let srcRange = Range(m.range(at: 2), in: segment),

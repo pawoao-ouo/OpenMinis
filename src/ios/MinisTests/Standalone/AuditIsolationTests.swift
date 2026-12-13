@@ -209,6 +209,13 @@ struct AuditIsolationTests {
         checkEq("命令拼接被拦", kind(ShellCommandPolicy.evaluate("cat $(echo .e)nv")), .deny)
         checkEq("分段赋值拼名被拦", kind(ShellCommandPolicy.evaluate("f=.e; f=${f}nv; cat $f")), .deny)
 
+        // [本轮] 反斜杠转义 / += 拼接 / 样板备份
+        checkEq("反斜杠转义被拦", kind(ShellCommandPolicy.evaluate(#"cat \.env"#)), .deny)
+        checkEq("反斜杠插进名字被拦", kind(ShellCommandPolicy.evaluate(#"cat .e\nv"#)), .deny)
+        checkEq("+= 拼接被拦", kind(ShellCommandPolicy.evaluate("f=.e; f+=nv; cat $f")), .deny)
+        checkEq("样板备份仍拦", kind(ShellCommandPolicy.evaluate("cat .env.example.bak")), .deny)
+        checkEq("sample 备份仍拦", kind(ShellCommandPolicy.evaluate("cat .env.sample.bak")), .deny)
+
         // 正常干活不能误伤
         checkEq("普通写入仍放行", kind(ShellCommandPolicy.evaluate("echo 'A=1' > .env")), .allow)
         checkEq("printf 写入仍放行", kind(ShellCommandPolicy.evaluate("printf 'A=1' > .env")), .allow)
@@ -224,6 +231,8 @@ struct AuditIsolationTests {
         // [P2] 样板文件不是密钥
         checkEq(".env.example 放行", kind(ShellCommandPolicy.evaluate("cat .env.example")), .allow)
         checkEq("cp 样板成真配置放行", kind(ShellCommandPolicy.evaluate("cp .env.example .env")), .allow)
+        checkEq("cp -f 带选项放行", kind(ShellCommandPolicy.evaluate("cp -f .env.example .env")), .allow)
+        checkEq("cp -r 带选项放行", kind(ShellCommandPolicy.evaluate("cp -r .env.example .env")), .allow)
         checkEq("cat .env.sample 放行", kind(ShellCommandPolicy.evaluate("cat .env.sample")), .allow)
         checkEq("cat .env.template 放行", kind(ShellCommandPolicy.evaluate("cat .env.template")), .allow)
         // [P2] 只看存在 / 只列名字，不读内容
