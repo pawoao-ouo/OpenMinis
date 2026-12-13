@@ -324,6 +324,16 @@ final class MessageListLayout: UICollectionViewLayout {
         deferredHeights.removeAll()
     }
 
+    /// 本次 settle 以来每个格子「内容真正需要过」的最大高度。
+    ///
+    /// [缩小修正不压内容] 滚动中收到一次偏小的测量时，如果直接写进
+    /// heightCache，prepare() 就会按这个偏小值把 frame 做矮——而内容其实
+    /// 还需要之前那个高度（测量和内容增长在两条线上跑，给到的值会滞后），
+    /// 结果 frame 小于内容，字被裁、下一行被压。这里把内容报过的最大高度
+    /// 记下来，缩小修正只能收到这个地板为止；settle（applyDeferredHeights）
+    /// 和快照重排时清空，正常收缩不受影响。
+    private var growthFloor: [Int: CGFloat] = [:]
+
     /// Move deferred heights into the real cache.  Call after scrolling ends.
     /// Only writes if the cache doesn't already have a value (GeometryReader
     /// may have reported a more precise height while we were deferring).
@@ -357,21 +367,25 @@ final class MessageListLayout: UICollectionViewLayout {
             // was waiting for. The GeometryReader concern the old guard cites is
             // moot — `setCachedHeight` (its only writer) has no callers, so
             // `geometryReaderConfirmed` is always empty.
-            if heightCache[idx] == nil || abs((heightCache[idx] ?? 0) - h) > 0.5 {
-                heightCache[idx] = h
-                let delta = h - old
+            // [缩小修正不压内容] settle 吐出来的收缩同样夹一下地板，
+            // 不然「推迟应用 + 一次收过头」会绕过上面的保护。
+            let floor = growthFloor[idx] ?? 0
+            let applied = h < floor ? floor : h
+            if heightCache[idx] == nil || abs((heightCache[idx] ?? 0) - applied) > 0.5 {
+                heightCache[idx] = applied
+                let delta = applied - old
                 let frame = idx < itemAttributes.count ? itemAttributes[idx].frame : .zero
                 let pos: String
                 if frame.maxY <= viewportTop { pos = "above"; aboveSum += delta }
                 else if frame.minY < viewportBottom { pos = "inside"; insideSum += delta }
                 else { pos = "below" }
                 if abs(delta) > 0.5 {
-                    detail.append("idx\(idx) \(pos) \(String(format: "%+.1f", delta)) (\(String(format: "%.0f", old))→\(String(format: "%.0f", h)))")
+                    detail.append("idx\(idx) \(pos) \(String(format: "%+.1f", delta)) (\(String(format: "%.0f", old))→\(String(format: "%.0f", applied)))")
                 }
                 #if DEBUG
                 // [T-ios-scroll-metrics-ring]
                 ScrollMetricsRecorder.shared.record(
-                    kind: "flush", idx: idx, a: old, b: h,
+                    kind: "flush", idx: idx, a: old, b: applied,
                     key: String(contentKeyByIndex[idx]?.prefix(2) ?? ""),
                     pos: pos, offset: viewportTop,
                     tag: metricsTagByIndex[idx] ?? "")
@@ -384,6 +398,8 @@ final class MessageListLayout: UICollectionViewLayout {
             AppLogger(category: "SettleJitter").info("[SettleJitter][flush] n=\(deferredHeights.count) dropped=\(dropped) aboveΣ=\(String(format: "%+.1f", aboveSum)) insideΣ=\(String(format: "%+.1f", insideSum)) :: \(detail.prefix(12).joined(separator: " | "))")
         }
         deferredHeights.removeAll()
+        // settle 了，内容已经稳定，地板作废——之后真正的收缩照常应用。
+        growthFloor.removeAll()
     }
 
     override func shouldInvalidateLayout(
@@ -417,7 +433,12 @@ final class MessageListLayout: UICollectionViewLayout {
                     }
                     return false
                 }
-                // Growing while deferred + has cache — allow through
+                // Growing while deferred + has cache — allow through.
+                // [滚动重叠] 长高必须当场应用：压到松手后一次性补，格子会先按
+                // 矮的高度画、内容溢出到下一行，看起来就是两行字叠在一起。
+                // 当场应用之后，下面的 invalidationContext 会按同样条件做
+                // contentOffsetAdjustment，把「内容长高」和「视口不动」两件事
+                // 放在同一个 layout pass 里完成，屏幕上不产生位移。
             } else {
                 // First measurement (no cached height) — allow it through so
                 // the cell isn't truncated when scrolled into view.
@@ -498,13 +519,25 @@ final class MessageListLayout: UICollectionViewLayout {
             : (precalcHeights[index] != nil ? "pre"
             : (estimatedHeights[index] != nil ? "est" : "def"))
 
-        // Cache the new height. prepare() will use this to compute correct totalHeight.
-        heightCache[index] = newHeight
+        // [缩小修正不压内容] 缩小修正有个下限：本次 settle 以来内容报过的
+        // 最大高度。测量比内容慢半步的时候，disallow 一次过头的收缩，
+        // frame 就不会小于内容（裁字、压下一行）。
+        var appliedHeight = newHeight
+        var appliedDelta = delta
+        if delta > 0.5 {
+            growthFloor[index] = max(growthFloor[index] ?? 0, newHeight)
+        } else if delta < -0.5, let floor = growthFloor[index], newHeight < floor {
+            appliedHeight = floor
+            appliedDelta = floor - oldHeight
+        }
 
-        // [SettleJitter] Evidence log (H2): a correction passing through DURING
-        // deceleration gets NO contentOffsetAdjustment (the !isDecelerating
-        // guard below skips compensation to protect momentum), so an
-        // above/inside-viewport height change shifts visible content mid-glide.
+        // Cache the new height. prepare() will use this to compute correct totalHeight.
+        heightCache[index] = appliedHeight
+
+        // [SettleJitter] Evidence log (H2): 以前这一条记录的是「减速中通过的
+        // 修正拿不到 contentOffsetAdjustment，所以可见内容会滑一下」。现在
+        // 补偿在滚动中也做（见下面的 [滚动重叠]），这条日志留着当经验值：
+        // decel 期间出现的大 Δ 仍然是可疑的，说明某个高度账还没对齐。
         if let cv = collectionView {
             let cellTop = originalAttributes.frame.minY
             let viewportTop = cv.contentOffset.y
@@ -516,13 +549,13 @@ final class MessageListLayout: UICollectionViewLayout {
             // so the full delta distribution — including negatives and sub-2pt
             // values the log gate hides — is retrievable via debug.scrollMetrics.
             ScrollMetricsRecorder.shared.record(
-                kind: "inv", idx: index, a: oldHeight, b: newHeight,
+                kind: "inv", idx: index, a: oldHeight, b: appliedHeight,
                 key: contentKeyByIndex[index] ?? "",
                 src: estimateSrc, pos: pos, offset: viewportTop, note: phase,
                 tag: metricsTagByIndex[index] ?? "")
             #endif
-            if cv.isDecelerating, abs(delta) > 2 {
-                AppLogger(category: "SettleJitter").debug("[SettleJitter][decel-inv] idx=\(index) \(pos) Δ\(String(format: "%+.1f", delta)) (\(String(format: "%.0f", oldHeight))→\(String(format: "%.0f", newHeight))) key=\(contentKeyByIndex[index]?.prefix(2) ?? "??") src=\(estimateSrc) offset=\(String(format: "%.0f", viewportTop))")
+            if cv.isDecelerating, abs(appliedDelta) > 2 {
+                AppLogger(category: "SettleJitter").debug("[SettleJitter][decel-inv] idx=\(index) \(pos) Δ\(String(format: "%+.1f", appliedDelta)) (\(String(format: "%.0f", oldHeight))→\(String(format: "%.0f", newHeight))) key=\(contentKeyByIndex[index]?.prefix(2) ?? "??") src=\(estimateSrc) offset=\(String(format: "%.0f", viewportTop))")
             }
         }
 
@@ -535,25 +568,28 @@ final class MessageListLayout: UICollectionViewLayout {
 
         // If the resized cell is above the current viewport, shift the offset
         // so the visible content stays in place.
-        // Skip the adjustment while the user is actively scrolling (tracking
-        // or decelerating) — UIKit applies contentOffsetAdjustment directly
-        // inside the layout cycle, bypassing scrollViewDidScroll, which
-        // disrupts the natural deceleration momentum and causes visible jitter.
-        if let cv = collectionView, !cv.isTracking, !cv.isDecelerating, !suppressContentOffsetAdjustment {
+        //
+        // [滚动重叠] 这里原来只在「没在拖、没在减速」时补偿，滚动中整段跳过。
+        // 跳过的理由是不想打断惯性，但代价更大：上面一格高度变了 Δ，它下面
+        // 每一格的 frame 都平移 Δ，视口却没动——屏幕上看就是整屏错位、行与行
+        // 叠在一起、字叠字双影，一停手（settle）才归位。
+        //
+        // contentOffsetAdjustment 补的是「这一帧的坐标」，不是改写滚动位置：
+        // UIScrollView 把它当作同一次 layout 的一部分吸收掉，减速速度不受影响。
+        // 所以滚动中和停手后一视同仁。
+        if let cv = collectionView, !suppressContentOffsetAdjustment {
             let cellTop = originalAttributes.frame.minY
             let cellBottom = originalAttributes.frame.maxY
             let viewportTop = cv.contentOffset.y
             let viewportBottom = viewportTop + cv.bounds.height
             if cellTop < viewportTop && cellBottom <= viewportTop {
-                // Cell entirely above viewport — always adjust to keep
-                // visible content in place.
-                ctx.contentOffsetAdjustment = CGPoint(x: 0, y: delta)
+                ctx.contentOffsetAdjustment = CGPoint(x: 0, y: appliedDelta)
             } else if cellTop >= viewportTop && cellTop < viewportBottom && !isStreamingCell(index) {
                 // Cell is visible and NOT the actively streaming cell —
                 // adjust offset so content below doesn't jump (e.g. image
                 // finished loading and changed the cell's height).
-                ctx.contentOffsetAdjustment = CGPoint(x: 0, y: delta)
-            } else if isStreamingCell(index) && isAutoScrollPinning && delta > 0 {
+                ctx.contentOffsetAdjustment = CGPoint(x: 0, y: appliedDelta)
+            } else if isStreamingCell(index) && isAutoScrollPinning && appliedDelta > 0 {
                 // [T-ios-stream-natural-transitions] Actively streaming cell
                 // growing at the bottom WHILE pinned to bottom: adjust the
                 // offset by the growth delta IN THIS SAME layout pass so the
@@ -563,8 +599,10 @@ final class MessageListLayout: UICollectionViewLayout {
                 // chasing it a frame later (the "grow-then-catch-up" jitter).
                 // Browse mode keeps the historical skip (isAutoScrollPinning
                 // is false), so streaming growth never yanks a reading user.
-                ctx.contentOffsetAdjustment = CGPoint(x: 0, y: delta)
+                ctx.contentOffsetAdjustment = CGPoint(x: 0, y: appliedDelta)
             }
+            // 浏览态里正在长的流式格子：不动视口（老行为），它在长的那一行
+            // 由 pin 逻辑负责，别和用户的滚动抢。
         }
 
         // [T-ios-footer-float-firstlayout] First-entry footer-float fix.
@@ -621,7 +659,7 @@ final class MessageListLayout: UICollectionViewLayout {
         // unchanged — real delta, not a streaming cell (its position is owned
         // by the pin logic), and coalesced to at most one `prepare()` per
         // runloop tick so a burst of N corrections cannot go O(N²).
-        if abs(delta) > 0.5, !isStreamingCell(index), !pendingFooterReflow {
+        if abs(appliedDelta) > 0.5, !isStreamingCell(index), !pendingFooterReflow {
             pendingFooterReflow = true
             // [T-ios-steadystate-reflow-gap] Rate evidence: a full prepare() is
             // O(items), so if this fired per correction during a fast scroll it
@@ -805,6 +843,8 @@ final class MessageListLayout: UICollectionViewLayout {
         // 快照重排后 index 变了，动画锁不再可信；直接清掉，宁可让
         // 中途测量纠正一次，也不留下一个永远锁死的格子。
         transitionLocked.removeAll()
+        // index 全换了，地板跟着作废，不然会套到别的格子上。
+        growthFloor.removeAll()
         deferredHeights = newDeferred
     }
 
@@ -814,6 +854,9 @@ final class MessageListLayout: UICollectionViewLayout {
         heightCache.removeValue(forKey: index)
         geometryReaderConfirmed.remove(index)
         transitionLocked.remove(index)
+        // 显式作废 = 内容确实变了（折叠、图片加载、流式重测），地板跟着作废，
+        // 不然真正的收缩会被按到 settle 才生效。
+        growthFloor.removeValue(forKey: index)
         // [T-ios-scroll-decel-height-drift] Belt-and-suspenders: also drop the
         // content-keyed memo for this index. The content-versioned key already
         // makes a height change miss the old entry, but an explicit invalidate
@@ -836,6 +879,7 @@ final class MessageListLayout: UICollectionViewLayout {
     func invalidateHeightKeepingPlaceholder(at index: Int) {
         geometryReaderConfirmed.remove(index)
         transitionLocked.remove(index)
+        growthFloor.removeValue(forKey: index)
         // precalc/estimate 是更早、更不准的旧值，留着只会成为回落候选。
         precalcHeights.removeValue(forKey: index)
         estimatedHeights.removeValue(forKey: index)

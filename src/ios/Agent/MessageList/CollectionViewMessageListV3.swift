@@ -143,7 +143,16 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
             composerLiveHeight?.onChange = { [weak coord] in coord?.composerLiveHeightDidChange() }
         }
         coord.composerShrink.noteCommitted(inputBarHeight)
-        let bottomPad: CGFloat = inputBarHeight + floatingBarHeight + 8 - coord.composerShrink.absorbed
+        // [底部遮挡] inset 吃「去抖高度」和「实时高度」里大的那个。
+        //
+        // inputBarHeight 是 300ms 去抖后的值，稳但慢。输入栏从一行变两行的
+        // 那一下，实时高度已经报了新值，去抖还没提交——这中间 inset 还是旧
+        // 的，最后一条消息就被正在变高的输入栏压住。
+        // 取 max 只补「变高」这个方向：变高立刻吃进来，变矮仍等去抖
+        // （那一步有 ComposerShrinkAbsorption 在管，抢跑会弹）。
+        // composerLiveHeight 为 0（还没报过）时 max 退化成原值，行为不变。
+        let liveBarHeight = max(inputBarHeight, composerLiveHeight?.value ?? 0)
+        let bottomPad: CGFloat = liveBarHeight + floatingBarHeight + 8 - coord.composerShrink.absorbed
         let baseChanged = abs(coord.baseBottomInset - bottomPad) > 0.5
         if baseChanged {
             let cv = vc.collectionView!
@@ -321,7 +330,8 @@ private struct BridgedAssistantBlockV3: View {
         blockContent
         .frame(maxWidth: maxWidth > 0 ? maxWidth : nil, alignment: .leading)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 16)
+        // [宽度账统一] 左右边距走 ChatRowMetrics，估算层读的是同一个数。
+        .padding(.horizontal, ChatRowMetrics.cellHorizontalPadding)
         .opacity(message.isCompactedHistory ? 0.5 : 1.0)
         .accessibilityIdentifier(blockAccessibilityId)
         // Context menu on zero-size overlay so it doesn't inflate self-sizing
@@ -517,8 +527,8 @@ private struct BridgedAssistantFooterV3: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .frame(maxWidth: maxWidth > 0 ? maxWidth : nil, alignment: .leading)
         .frame(maxWidth: .infinity)
-        .padding(.leading, hasFooterContent ? 16 + MinisThemeShape.avatarSize + MinisThemeShape.avatarGap : 0)
-        .padding(.trailing, hasFooterContent ? 16 : 0)
+        .padding(.leading, hasFooterContent ? ChatRowMetrics.assistantFooterLeading : 0)
+        .padding(.trailing, hasFooterContent ? ChatRowMetrics.cellHorizontalPadding : 0)
         .padding(.vertical, hasFooterContent ? 2 : 0)
         .opacity(message.isCompactedHistory ? 0.5 : 1.0)
         .accessibilityIdentifier("assistantFooter")
@@ -1331,7 +1341,23 @@ extension CollectionViewMessageListV3 {
                 firstCellConfigTime = CFAbsoluteTimeGetCurrent()
             }
             let messages = snapshotMessages.isEmpty ? vm.messages : snapshotMessages
-            let width = maxContentWidth
+            // [宽度账统一] 和 applySnapshot / prefetch 同一份：cell 真正能用的宽
+            // 是 min(cv 宽, maxContentWidth)。
+            let rawW = viewController?.collectionView.bounds.width ?? 390
+            let width = maxContentWidth > 0 ? min(rawW, maxContentWidth) : rawW
+
+            // [复用双影] 这一格要装的内容和它现在装着的不一样时，先把旧画面藏掉。
+            //
+            // dequeue 返回的可能是别的消息用过的 cell，宿主视图里还留着那一条的
+            // 字。新配置提交到上屏之间有若干帧，这段时间它已经在新位置了——不
+            // 藏就会看到两条消息的字叠在一起。只有「内容真换了」才藏：同一格
+            // 流式重配时 key 不变，藏了反而每节新字都闪一下。
+            let incomingKey = Self.contentKey(for: item, messages: messages, messageIndex: messageIndex)
+            let incomingIdentity = Self.identityKey(for: item)
+            if let old = cell.contentIdentity, old != incomingIdentity {
+                cell.hideContentForIncomingChange()
+            }
+            cell.contentIdentity = incomingIdentity
 
             // [T-viewgraph-race-lifetime 2026-05-20] All 4 cell config sites
             // route through `cell.applyContentConfiguration(_:)` (not raw
@@ -1442,7 +1468,7 @@ extension CollectionViewMessageListV3 {
                     )
                     .frame(maxWidth: width > 0 ? width : nil, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, ChatRowMetrics.cellHorizontalPadding)
                     .opacity(message.isCompactedHistory ? 0.5 : 1.0)
                     .transaction { $0.disablesAnimations = true }
                     .environmentObject(vm)
@@ -1482,7 +1508,7 @@ extension CollectionViewMessageListV3 {
                     )
                     .frame(maxWidth: width > 0 ? width : nil, alignment: .leading)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 16)
+                    .padding(.horizontal, ChatRowMetrics.cellHorizontalPadding)
                     .opacity(message.isCompactedHistory ? 0.5 : 1.0)
                     .transaction { $0.disablesAnimations = true }
                     .environmentObject(vm)
@@ -1529,8 +1555,13 @@ extension CollectionViewMessageListV3 {
             // Width-matched inside the memo so a stale portrait height isn't
             // reused after rotation. No measurement is performed here.
             if let layout = viewController?.messageListLayout {
+                // 种子 memo 的宽度配对统一用 cv 宽：写入端
+                // （SelfSizingCell 的 recordMeasuredHeight）拿的就是
+                // cv.bounds.width，读取端必须同一个数，否则永远不命中。
+                // 注意这与「估算宽度」不是一件事——估算用的是渲染宽度
+                // width（见上面归一化），memo 只是缓存，两边用同一个键即可。
                 let cvW = viewController?.collectionView.bounds.width ?? 390
-                let key = Self.contentKey(for: item, messages: messages, messageIndex: messageIndex)
+                let key = incomingKey
 
                 // [T-ios-scroll-decel-height-drift] Register the index→key map
                 // on EVERY cell config, not just snapshot apply. The memo write
@@ -3367,7 +3398,15 @@ extension CollectionViewMessageListV3 {
                 // per cell.
                 streamGeneration &+= 1
 
-                let cvWidth = viewController?.collectionView.bounds.width ?? 390
+                // [宽度账统一] 估宽必须用「渲染真正拿到的宽度」。
+                //
+                // cell 的宽 = min(cv 宽, maxContentWidth)（BridgedAssistantBlockV3
+                // 上的 .frame(maxWidth:) 就是 maxContentWidth）。以前这里直接拿
+                // cv 宽估算：iPad / 横屏上 cv 比 maxContentWidth 宽，估出来的
+                // 文字宽度偏大、行数算少、种子高度系统性偏矮——格子先按矮的
+                // 占位，再撑开，就是她看到的滚动重叠和双影。
+                let rawCvWidth = viewController?.collectionView.bounds.width ?? 390
+                let cvWidth = maxContentWidth > 0 ? min(rawCvWidth, maxContentWidth) : rawCvWidth
                 for (i, item) in newItems.enumerated() {
                     // [T-ios-scroll-decel-height-drift] Register the stable
                     // content key for this index so a later self-size writes the
@@ -3621,12 +3660,9 @@ extension CollectionViewMessageListV3 {
                         // estimator for compactDivider / systemInfo / empty.
                         if let msg = messages.first(where: { $0.id == msgId }),
                            msg.role == .user {
-                            // Real wrap is bounded by maxContentWidth (the
-                            // .frame(maxWidth:) on BridgedWholeMessageV3); using
-                            // the wider cvWidth would under-wrap → under-estimate
-                            // on iPad. Use the effective width.
-                            let effWidth = maxContentWidth > 0 ? min(cvWidth, maxContentWidth) : cvWidth
-                            let h = Self.measureUserBubbleHeight(for: msg, cvWidth: effWidth,
+                            // cvWidth 已是「渲染真正拿到的宽度」（见上面
+                            // maxContentWidth 归一化），直接用。
+                            let h = Self.measureUserBubbleHeight(for: msg, cvWidth: cvWidth,
                                                                  cache: &userBubbleHeightCache)
                             if let h {
                                 layout.setPrecalcHeight(h, at: i)
@@ -4134,11 +4170,13 @@ extension CollectionViewMessageListV3 {
             // 给它预留 28pt：以前那颗 22pt 红叉 + 6pt 间距是量高里单独减掉
             // 的，按钮没了，宽度要还给文字，不然排队气泡会按窄了量、多换行。
             let withdrawButtonWidth: CGFloat = 0
-            let usableTextWidth = max(cvWidth - 32 /*cell*/ - 60 /*Spacer*/ - 28 /*bubble pad*/ - withdrawButtonWidth, 80)
+            // [宽度账统一] 文字可用宽度走 ChatRowMetrics，和 userRow 渲染同一份
+            // 常量（cell 16 / Spacer / 头像列 / 气泡内边距）。
+            let usableTextWidth = ChatRowMetrics.userTextWidth(containerWidth: cvWidth) - withdrawButtonWidth
 
             let attachH = UserAttachmentTileMetrics.blockHeight(
                 count: attachCount,
-                availableWidth: cvWidth - 32 /*cell*/ - 60 /*Spacer*/
+                availableWidth: ChatRowMetrics.userBubbleMaxWidth(containerWidth: cvWidth)
             )
 
             guard !text.isEmpty else {
@@ -4358,6 +4396,19 @@ extension CollectionViewMessageListV3 {
         }
         #endif
 
+        /// 只认身份、不认内容长度的键。见 SelfSizingCell.contentIdentity。
+        static func identityKey(for item: MessageListItem) -> String {
+            switch item {
+            case .wholeMessage(let id): return "w:\(id.uuidString)"
+            case .assistantHeader(let id): return "h:\(id.uuidString)"
+            case .assistantFooter(let id): return "f:\(id.uuidString)"
+            case .timeDivider(let id): return "t:\(id.uuidString)"
+            case .assistantBlock(let mid, let bid): return "b:\(mid.uuidString):\(bid.uuidString)"
+            case .assistantToolGroup(let mid, let gk): return "g:\(mid.uuidString):\(gk)"
+            case .assistantTurnSummary(let mid, let gk): return "s:\(mid.uuidString):\(gk)"
+            }
+        }
+
         static func contentKey(for item: MessageListItem, messages: [ChatMessage], messageIndex: [UUID: Int]) -> String {
             func msg(_ id: UUID) -> ChatMessage? {
                 guard let i = messageIndex[id], i < messages.count else { return nil }
@@ -4426,10 +4477,10 @@ extension CollectionViewMessageListV3 {
             // [T-ai-bubble-avatar 12-07 醒醒] 每条回复左边多了一列头像
             // （头像宽 + 间距），文本可排版的宽度要同步扣掉，不然预估值偏矮、
             // 滚回旧消息时会看到格子先矮后撑。
-            let avatarColumn = MinisThemeShape.avatarSize + MinisThemeShape.avatarGap
-            let width = bubbled
-                ? max(containerWidth - 32 - avatarColumn - 2 * MinisThemeShape.assistantPadding, 100)
-                : max(containerWidth - 32 - avatarColumn, 100)
+            // [宽度账统一] 这几个数不再本地写死，走 ChatRowMetrics —— 渲染层
+            // 和估算层共用一份，改一个常量两边一起动。
+            let width = ChatRowMetrics.assistantTextWidth(
+                containerWidth: containerWidth, bubbled: bubbled)
             let vertical: CGFloat = bubbled ? 16 : 8
 
             let parts = content.components(separatedBy: "\n\n").filter {
@@ -4495,7 +4546,7 @@ extension CollectionViewMessageListV3 {
                         ? msg.inputAttachments.count : msg.attachments.count
                     let imgH = UserAttachmentTileMetrics.blockHeight(
                         count: attachCount,
-                        availableWidth: width - 32 /*cell*/ - 60 /*Spacer*/
+                        availableWidth: ChatRowMetrics.userBubbleMaxWidth(containerWidth: width)
                     )
                     return imgH + 44
                 case .assistant: return 200
@@ -4599,9 +4650,12 @@ extension CollectionViewMessageListV3 {
             // (EmptyView) — the one-line floor below is only for non-empty
             // streaming placeholders whose first delta is about to land.
             guard !content.isEmpty else { return 0 }
-            // 80 = 左右 cell 16 + 气泡内边距；再扣掉头像列（头像宽 + 10 间距）。
-            let hPad: CGFloat = 80 + MinisThemeShape.avatarSize + MinisThemeShape.avatarGap
-            let tw = max(width - hPad, 100)
+            // [宽度账统一] 可排版宽度和渲染层共用 ChatRowMetrics，不再本地
+            // 拼「80 + 头像列」这种算术——那正是估算偏窄的来源。
+            let display = AppearanceChatDisplay.parse(
+                AppearanceStudio.shared.currentThemePack().chatDisplay)
+            let tw = ChatRowMetrics.assistantTextWidth(
+                containerWidth: width, bubbled: display != .flat && display != .document)
             let cpl = tw / (scale * 0.5)
             var total: CGFloat = 4
 
@@ -5088,6 +5142,23 @@ extension CollectionViewMessageListV3 {
         func composerLiveHeightDidChange() {
             guard let cv = viewController?.collectionView,
                   let live = composerLiveHeight?.value else { return }
+
+            // [底部遮挡] 输入栏当场变高了（一行 → 两行、挂上附件预览），
+            // 去抖还要 300ms 才提交。这段时间 inset 跟不上，最后一条消息就被
+            // 正在变高的输入栏压住。这里立刻把差额补进 inset，并 pin 到底。
+            // 增量法：updateUIViewController 那边算的是
+            // max(committed, live) + 固定项，所以这里加的正是它下次会算出来的
+            // 同一个值，两处不会互相打架。
+            if live > composerShrink.committed + 0.5 {
+                let extra = live - composerShrink.committed
+                let wasPlainGrow = abs(cv.contentInset.bottom - baseBottomInset) <= 0.5
+                baseBottomInset += extra
+                if wasPlainGrow { cv.contentInset.bottom = baseBottomInset }
+                AppLogger(category: "ScrollDiag").info("[ScrollDiag][composerLiveGrow] extra=\(String(format: "%.1f", extra)) live=\(String(format: "%.1f", live)) committed=\(String(format: "%.1f", composerShrink.committed)) base=\(String(format: "%.1f", baseBottomInset))")
+                if scrollMode == .autoScrolling { scrollToBottomNow(animated: false, smooth: glideSmallStep(in: cv)) }
+                return
+            }
+
             let give = composerShrink.release(live: live)
             guard give > 0 else { return }
             let wasPlain = abs(cv.contentInset.bottom - baseBottomInset) <= 0.5
@@ -5849,7 +5920,9 @@ extension CollectionViewMessageListV3 {
             // or a concurrent loadSession() swap makes every lookup miss and
             // estimates collapse to the 44pt fallback. [T-ios-blocks-lost-render]
             let messages = snapshotMessages.isEmpty ? vm.messages : snapshotMessages
-            let width = maxContentWidth
+            // [宽度账统一] 和 applySnapshot 用同一份宽度归一化。
+            let rawW = collectionView.bounds.width
+            let width = maxContentWidth > 0 ? min(rawW, maxContentWidth) : rawW
             for indexPath in indexPaths {
                 let index = indexPath.item
                 // Skip if we already have a measured or precalculated height.

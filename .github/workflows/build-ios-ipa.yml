@@ -136,6 +136,14 @@ jobs:
             ../../Shared/ContainerDnsSettings.swift \
             CommandLimitCoreTests.swift
           /tmp/limits-tests
+          # [消息行宽度账] 估算和渲染必须用同一份宽度常量。这几条减法以前
+          # 两边各写一份，估出来偏窄→行数算多→滚动时格子先矮后撑（叠字双影）。
+          # 抽成 ChatRowMetricsCore 后在这里真跑：气泡/平铺两种形态的宽度、
+          # 我的气泡外宽与文字宽度互相吻合、窄屏地板、iPad 线性跟随、
+          # 头像变大方向不能反。
+          swiftc -O -o /tmp/row-metrics-tests \
+            ../../Agent/MessageList/ChatRowMetricsCore.swift ChatRowMetricsTests.swift
+          /tmp/row-metrics-tests
 
       - name: Archive OpenMinis clone app unsigned
         run: |

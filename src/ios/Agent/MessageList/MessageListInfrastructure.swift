@@ -81,6 +81,83 @@ enum MessageListItem: Hashable {
 }
 
 
+// MARK: - 行宽账（估算与渲染共用一份）
+
+/// 消息行里所有和宽度有关的常量，只在这里写一遍。
+///
+/// 估算种子（estimateItemHeight / assistantTextMetrics / estimateTextBlockHeight /
+/// measureUserBubbleHeight）和各 cell 渲染层的 padding 都从这里取值。以前这几处
+/// 各写各的（cell 边 16、头像列写成"32+60"、Spacer 写成 60、气泡内边距写成 28），
+/// 渲染层一改常量估算就跟不上——估出来的文字宽度偏窄，行数算多，种子高度和真
+/// 高度对不上，滚动时格子先按错高度占位、再被纠正，看起来就是叠字和双影。
+enum ChatRowMetrics {
+    /// cell 左右外边距（渲染层 CollectionViewMessageListV3 的 .padding(.horizontal, 16)）。
+    static let cellHorizontalPadding: CGFloat = 16
+
+    /// 头像那一列的总宽：头像本身 + 头像和气泡之间的间距。
+    static var avatarColumn: CGFloat {
+        MinisThemeShape.avatarSize + MinisThemeShape.avatarGap
+    }
+
+    /// 我的气泡左边那个 Spacer(minLength: 12) 的最小宽度（ChatMessageViews.userRow）。
+    static let userLeadingSpacer: CGFloat = 12
+
+    /// 助手气泡里正文可排版的宽度。
+    ///
+    /// 渲染链：cell 左右 16 → HStack(spacing: avatarGap){ 头像, 气泡 }
+    /// → 气泡 .padding(.horizontal, assistantPadding)。平铺/文稿形态没有气泡底，
+    /// 也就不吃这层内边距。
+    static func assistantTextWidth(containerWidth: CGFloat, bubbled: Bool) -> CGFloat {
+        ChatRowMetricsCore.assistantTextWidth(
+            containerWidth: containerWidth,
+            cellPadding: cellHorizontalPadding,
+            avatarColumn: avatarColumn,
+            bubblePadding: MinisThemeShape.assistantPadding,
+            bubbled: bubbled)
+    }
+
+    /// 我的气泡这一列的最大外宽（不含气泡内边距）。
+    ///
+    /// 渲染链：cell 左右 16 → Spacer(minLength: 12) → 间距 avatarGap → 气泡
+    /// → 间距 avatarGap → 头像。头像列已含"气泡↔头像"那一个 gap，所以这里只再加
+    /// Spacer 和气泡之间那一个。
+    static func userBubbleMaxWidth(containerWidth: CGFloat) -> CGFloat {
+        ChatRowMetricsCore.userBubbleMaxWidth(
+            containerWidth: containerWidth,
+            cellPadding: cellHorizontalPadding,
+            leadingSpacer: userLeadingSpacer,
+            gap: MinisThemeShape.avatarGap,
+            avatarColumn: avatarColumn)
+    }
+
+    /// 我的气泡左右内边距。
+    ///
+    /// 渲染层（UserMessageText）只有气泡形态吃 pack 的 userPadding；
+    /// 平铺/文稿形态固定 14。估算必须跟着走，否则差 1–6pt，长消息正好
+    /// 卡在换行边界时会多算一行。
+    static var userBubbleHorizontalPadding: CGFloat {
+        let display = AppearanceChatDisplay.parse(
+            AppearanceStudio.shared.currentThemePack().chatDisplay)
+        return display == .bubbles ? MinisThemeShape.userPadding : 14
+    }
+
+    /// 我的气泡里文字可排版的最大宽度（再扣气泡左右内边距）。
+    static func userTextWidth(containerWidth: CGFloat) -> CGFloat {
+        ChatRowMetricsCore.userTextWidth(
+            containerWidth: containerWidth,
+            cellPadding: cellHorizontalPadding,
+            leadingSpacer: userLeadingSpacer,
+            gap: MinisThemeShape.avatarGap,
+            avatarColumn: avatarColumn,
+            bubblePadding: userBubbleHorizontalPadding)
+    }
+
+    /// 助手 footer 内容的左缩进：跳过 cell 边距和头像列，和正文左缘对齐。
+    static var assistantFooterLeading: CGFloat {
+        cellHorizontalPadding + avatarColumn
+    }
+}
+
 // MARK: - Self-Sizing Cell
 
 /// A plain UICollectionViewCell that correctly reports its preferred size
@@ -170,6 +247,10 @@ class SelfSizingCell: UICollectionViewCell {
     /// (UICollectionViewCell.contentConfiguration is declared in an extension
     /// on newer SDKs and cannot be overridden).
     func applyContentConfiguration(_ config: any UIContentConfiguration) {
+        // [复用双影] hideContentForIncomingChange 把旧画面藏成透明了，新配置
+        // 提交后在这一帧结束时显回来——当场设 1 等于没藏（宿主视图这会儿还
+        // 在按旧内容排版）。下一轮 runloop 的兜底恢复仍留着，两条路谁先到都行。
+        let wasHidden = contentView.alpha == 0
         contentConfiguration = config
         configGeneration &+= 1
         lastComputedHeight = nil
@@ -180,6 +261,13 @@ class SelfSizingCell: UICollectionViewCell {
         // re-seeds (from the memo, keyed by the NEW content) right after this.
         seededHeight = nil
         seededWidth = nil
+        if wasHidden {
+            CATransaction.begin()
+            CATransaction.setCompletionBlock { [weak self] in
+                self?.contentView.alpha = 1
+            }
+            CATransaction.commit()
+        }
     }
 
     private static let sizingLogger = AppLogger(category: "CellSizing")
@@ -721,7 +809,36 @@ class SelfSizingCell: UICollectionViewCell {
         // the destroyed graph, causing a use-after-free crash
         // (EXC_BAD_ACCESS in AG::Subgraph::invalidate_now).
         // Let UIKit manage the UIHostingConfiguration lifecycle naturally.
+        //
+        // 旧内容的遮挡不放在这里：同一格流式重配时 prepareForReuse 也可能被
+        // 调用，在这里藏会让每一节新字都闪一下。改由 configureCell 判断
+        // 「内容 key 真的换了」再藏（见 hideContentForIncomingChange）。
     }
+
+    /// 内容要换人了：先把上一份画面藏掉。
+    ///
+    /// [复用双影] dequeue 给出来的是别人的 cell，宿主视图里还是上一条消息的
+    /// 字；UIKit 把它摆到新位置、新配置又还没渲染出来之前的那一帧，屏幕上就
+    /// 会露出别人的字——滚动时看到的「两行字叠在一起/双影」有一半来自这里。
+    /// 不动 contentConfiguration（会炸，见 prepareForReuse），只把 contentView
+    /// 变透明，applyContentConfiguration 提交后由 CATransaction 完成回调恢复。
+    func hideContentForIncomingChange() {
+        contentView.alpha = 0
+        // 兜底：configureCell 里有几个 guard 会在提交配置之前 return（消息或
+        // block 已经不在快照里）。那种情况下没有 applyContentConfiguration 来
+        // 恢复可见，格子会一直隐形。下一轮 runloop 无条件显回来——那时候要么
+        // 新内容已经上屏，要么这一格本来就没内容，露出空白也好过露出别人的字。
+        DispatchQueue.main.async { [weak self] in
+            self?.contentView.alpha = 1
+        }
+    }
+
+    /// 这一格现在装的是「哪一条」（只认身份，不认内容长度）。
+    ///
+    /// contentKey 含字数，流式时每节新字都变——拿它判断"换人了"会把每一节
+    /// 新字都当成换人，画面一直闪。身份键只含 message/block id，同一格
+    /// 流式重配时不变，换到别的消息才变。
+    var contentIdentity: String?
 }
 
 // MARK: - NoAnimationCollectionView
