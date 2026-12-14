@@ -133,7 +133,13 @@ extension AIChatViewModel {
         chatMsg.queuedPromptId = prompt.id
         chatMsg.inputAttachments = pendingAttachments
         messages.append(chatMsg)
-        scrollToBottomSignal.send()
+        // [用户发送必跳底] 排队也是用户发送：append 之后再发信号，必跳底。
+        // 程序化排队（overrideText）不算用户动作，仍尊重浏览态。
+        if overrideText == nil {
+            userSentScrollSignal.send()
+        } else {
+            scrollToBottomSignal.send()
+        }
         // [S1-fix] An override enqueue leaves the composer entirely alone.
         if overrideText == nil {
             inputText = ""

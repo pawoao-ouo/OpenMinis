@@ -142,7 +142,10 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
             coord.composerLiveHeight = composerLiveHeight
             composerLiveHeight?.onChange = { [weak coord] in coord?.composerLiveHeightDidChange() }
         }
-        coord.composerShrink.noteCommitted(inputBarHeight)
+        // [长高提交不清吸收] 把实时高度一起给进去：只有提交值追到实时高度
+        // （收缩真落定了）才清吸收；这次是输入栏长高的提交就不清。
+        coord.composerShrink.noteCommitted(inputBarHeight,
+                                           live: composerLiveHeight?.value ?? 0)
         // [底部遮挡] inset 吃「去抖高度」和「实时高度」里大的那个。
         //
         // inputBarHeight 是 300ms 去抖后的值，稳但慢。输入栏从一行变两行的
@@ -154,7 +157,10 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
         let liveBarHeight = max(inputBarHeight, composerLiveHeight?.value ?? 0)
         // 记下 base 里含了多少实时增量：上报路径只补差额时要用它对齐。
         coord.composerLiveExtra = max(0, liveBarHeight - inputBarHeight)
-        let bottomPad: CGFloat = liveBarHeight + floatingBarHeight + 8 - coord.composerShrink.absorbed
+        // [底部留白] 写死的 +8 改走 ChatRowMetrics 一处定义（也是她提的
+        // 「最新消息离输入栏远一点」）。只动留白常量，不进格子高度。
+        let bottomPad: CGFloat = liveBarHeight + floatingBarHeight
+            + ChatRowMetrics.bottomBreathingRoom - coord.composerShrink.absorbed
         let baseChanged = abs(coord.baseBottomInset - bottomPad) > 0.5
         if baseChanged {
             let cv = vc.collectionView!
@@ -2312,6 +2318,11 @@ extension CollectionViewMessageListV3 {
                     // the layout's own compensation. What this call must not do
                     // is pin while the keyboard is still moving — see
                     // pinAfterKeyboardSettles.
+                    //
+                    // [浏览态不抢] 这条信号流式出字也在用（每节内容变长都会
+                    // 发一次），所以浏览态的守卫必须留着——不然她正上滑看历史，
+                    // 流式一长又把视口拽回底部。真正「用户发送」那条路走的是
+                    // userSentScrollSignal（见 2a），那条不看浏览态、必跳底。
                     guard let self, self.scrollMode == .autoScrolling else { return }
                     // [send-absorb 12-06 醒醒] 发送这条路只有 scrollToBottomSignal，
                     // 没有 forceScrollToBottom；而「输入栏变矮、新气泡吃掉这段高度」
@@ -2324,11 +2335,34 @@ extension CollectionViewMessageListV3 {
                 }
                 .store(in: &subscriptions)
 
+            // 2a. [用户发送必跳底] 她点了发送/回车/排队，不管当时是不是在
+            // 上滑看历史，都要重新获取 pin 并跳到底——新消息长在视口下方、
+            // 要自己滑下去才看得见，就是这条被浏览态守卫丢掉造成的。
+            // 普通发送和排队发送现在走同一条信号，语义统一；排队那条以前在
+            // append 之前就发 force，现在也改到 append 之后由这里统一处理。
+            vm.userSentScrollSignal
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] in
+                    guard let self else { return }
+                    self.scrollMode = .autoScrolling
+                    self.lastJumpedUserId = nil
+                    // 吸收窗口 + 当场落定：输入栏这次收缩一次吃进 inset，
+                    // 不等 380ms 去抖提交（那一步会把 inset 再掉一次）。
+                    self.composerShrinkAbsorbDeadline = CFAbsoluteTimeGetCurrent() + 2.0
+                    self.settleComposerShrinkForSend()
+                    self.pinAfterKeyboardSettles(animated: false)
+                }
+                .store(in: &subscriptions)
+
             // 2b. Force scroll
             vm.forceScrollToBottom
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] in
                     guard let self else { return }
+                    // [浏览态强制跳底] 排队发送、重试、恢复这些路已经是 force
+                    // 语义，这里本来就不看浏览态；补上输入栏收缩的当场吸收，
+                    // 和 scrollToBottomSignal 那条「发送落定」对齐。
+                    self.settleComposerShrinkForSend()
                     let cv = self.viewController?.collectionView
                     let layout = self.viewController?.messageListLayout
                     let cachedCount = layout?.debugCachedHeightCount ?? 0
@@ -3565,7 +3599,14 @@ extension CollectionViewMessageListV3 {
                                 // 各 4（共 8）。多段正文还要补每段自己的
                                 // padding 和段间 spacing。以前这里一律只加 4，
                                 // 气泡每块矮 12pt，正好吃掉 10pt 的 itemSpacing。
-                                layout.setPrecalcHeight(height + textMetrics.vertical + textMetrics.segmentExtra, at: i)
+                                layout.setPrecalcHeight(
+                                    ChatRowMetricsCore.textBlockSeedHeight(
+                                        textHeight: height,
+                                        textInsets: 0,   // height 已含文本视图 insets
+                                        bubbleVertical: textMetrics.vertical,
+                                        segmentExtra: textMetrics.segmentExtra,
+                                        avatarFloor: ChatRowMetrics.assistantAvatarRowMinHeight),
+                                    at: i)
                                 #if DEBUG
                                 // [T-ios-scroll-metrics-ring] Record content
                                 // features at the seed site (the only place the
@@ -3636,8 +3677,9 @@ extension CollectionViewMessageListV3 {
                         layout.setEstimatedHeight(Self.estimateItemHeight(item, messages: messages, width: cvWidth), at: i)
 
                     case .assistantTurnSummary:
-                        // Turn summary row: fixed 44pt (8+8 padding + 14pt text + 10 bottom margin).
-                        layout.setEstimatedHeight(44, at: i)
+                        // [种子高度对齐实测] 以前写死 44，实测约 47——图标 21
+                        // 比 14pt 文字高，上下各 8、底部 10，从行常量推。
+                        layout.setEstimatedHeight(ChatRowMetrics.turnSummaryHeight, at: i)
 
                     case .timeDivider:
                         // [10-20 醒醒] 时间胶囊：胶囊 22pt + 上下 6pt 内边距。
@@ -4005,13 +4047,11 @@ extension CollectionViewMessageListV3 {
                     // forceRelax bypasses the monotonic guard.
                     applySubViewportCompensation(caller: "snapshot-shrink", forceRelax: true)
                 } else if scrollMode == .autoScrolling && maxOff > 0 {
-                    cv.contentOffset.y = maxOff
-                    // Deferred pin-to-bottom: UIHostingConfiguration self-sizing may
-                    // complete asynchronously after layoutIfNeeded(), updating contentSize
-                    // via KVO. But if another applySnapshot starts before that KVO fires,
-                    // isFlushing suppresses it. The coalesced scroll (80ms) catches the
-                    // final contentSize and corrects any undershoot.
-                    scheduleCoalescedScroll()
+                    // [快照钉底走统一出口] 以前这里直接写 cv.contentOffset.y：
+                    // 键盘还在动的时候视口高度是半路的，写出来的底是错的；
+                    // 钉底动画在飞的时候硬改坐标还会把 UIKit 的插值冲掉。
+                    // 统一出口自己查这两个守卫，该等的等、该合并的合并。
+                    pinAfterSnapshotInsert()
                 } else {
                     // Sub-viewport (rawMaxOff <= 0) or non-autoScrolling: keep
                     // the top-inset compensation tracking contentSize so the
@@ -4502,8 +4542,6 @@ extension CollectionViewMessageListV3 {
         }
 
         static func estimateItemHeight(_ item: MessageListItem, messages: [ChatMessage], width: CGFloat) -> CGFloat {
-            let scale = FontSettings.shared.scaledMessage(16)
-            let lineHeight = scale * 1.4
             // [T-ios-user-attach-estimate-mismatch] The former `hPad` local died
             // with the `.user` branch's coarse tile arithmetic — the attachment
             // block now comes from UserAttachmentTileMetrics, which derives its
@@ -4579,9 +4617,14 @@ extension CollectionViewMessageListV3 {
                         // 气泡上下各 8（共 16）或平铺上下各 4（共 8）；
                         // 多段正文再补每段的 padding 与段间 spacing。
                         // 以前一律 +12，气泡形态同样矮 12pt。
-                        return textH + 8 + textMetrics.vertical + textMetrics.segmentExtra
+                        return ChatRowMetricsCore.textBlockSeedHeight(
+                            textHeight: textH,
+                            textInsets: ChatRowMetrics.textViewVerticalInsets,
+                            bubbleVertical: textMetrics.vertical,
+                            segmentExtra: textMetrics.segmentExtra,
+                            avatarFloor: ChatRowMetrics.assistantAvatarRowMinHeight)
                     }
-                    return Self.estimateTextBlockHeight(block.content, width: width, scale: scale, lineHeight: lineHeight)
+                    return Self.estimateTextBlockHeight(block.content, width: width)
                 case .thinking:
                     // Header (icon 14pt or label 13pt) + vPad 10·2 + capsule border ≈ 36pt,
                     // + 4pt block-wrapper vertical padding = 40 (same calibration as tool
@@ -4637,8 +4680,9 @@ extension CollectionViewMessageListV3 {
                 let visible = expanded ? memberCount : min(2, memberCount)
                 return 44 + CGFloat(visible) * 42
             case .assistantTurnSummary:
-                // Turn summary row: fixed 44pt (8+8 padding + 14pt text + 10 bottom margin).
-                return 44
+                // [种子高度对齐实测] 从行常量推（图标 21 比 14pt 文字高），
+                // 不再写死 44。
+                return ChatRowMetrics.turnSummaryHeight
             case .assistantFooter:
                 return 4
             case .timeDivider:
@@ -4647,19 +4691,23 @@ extension CollectionViewMessageListV3 {
             }
         }
 
-        static func estimateTextBlockHeight(_ content: String, width: CGFloat, scale: CGFloat, lineHeight: CGFloat) -> CGFloat {
+        static func estimateTextBlockHeight(_ content: String, width: CGFloat) -> CGFloat {
             // [T-ios-empty-textblock-gap] An empty text block renders nothing
             // (EmptyView) — the one-line floor below is only for non-empty
             // streaming placeholders whose first delta is about to land.
             guard !content.isEmpty else { return 0 }
-            // [宽度账统一] 可排版宽度和渲染层共用 ChatRowMetrics，不再本地
-            // 拼「80 + 头像列」这种算术——那正是估算偏窄的来源。
-            let display = AppearanceChatDisplay.parse(
-                AppearanceStudio.shared.currentThemePack().chatDisplay)
-            let tw = ChatRowMetrics.assistantTextWidth(
-                containerWidth: width, bubbled: display != .flat && display != .document)
-            let cpl = tw / (scale * 0.5)
-            var total: CGFloat = 4
+            // [种子高度对齐 precalc] 和 precalc 那条路读同一份垂直账：
+            // 文本视图 insets 8、气泡上下留白、多段额外、贴纸额外。
+            // 以前这里只有「行数 × 行高 + 4」，单行种子 30 对实测 47——
+            // 首块先吃掉 8pt 的间距再压下一格，就是气泡粘在一起。
+            // 可排版宽度和垂直账都从同一个 metrics 取，不再本地各算一份。
+            let textMetrics = Self.assistantTextMetrics(containerWidth: width, content: content)
+            let tw = textMetrics.width
+            // 字号/行高：用渲染层真正用的那一份（正文 16.5 基准），
+            // 不再拿估算层的 16 去凑。
+            let fontSize = ChatRowMetrics.messageBodyFontSize
+            let bodyLine = ChatRowMetrics.messageBodyFontLineHeight
+            var total: CGFloat = 0
 
             let lines = content.split(separator: "\n", omittingEmptySubsequences: false)
             var i = 0
@@ -4723,26 +4771,37 @@ extension CollectionViewMessageListV3 {
 
                 // Regular text
                 if trimmed.isEmpty {
-                    total += lineHeight * 0.5
+                    // 空行在 markdown 里是段间距（渲染层是 12pt），
+                    // 不是半个行高。以前按 0.5×行高算，多段内容每段少 4pt。
+                    total += ChatRowMetricsCore.paragraphGap
                 } else {
-                    let charCount = CGFloat(trimmed.count)
-                    let wrappedLines = max(1, ceil(charCount / cpl))
-                    total += wrappedLines * lineHeight
+                    // [中英文分开算] 以前一律按半角（0.5 字宽/字）折行，
+                    // 中文每字实际占一个字宽，行数少算一倍。宽字按全角、
+                    // 窄字按半角，先累成「列」再除；行高和行距的计算式
+                    // 抽进 Core，CI 真跑。
+                    var units = 0
+                    for scalar in trimmed.unicodeScalars {
+                        units += ChatRowMetricsCore.columnUnits(of: scalar)
+                    }
+                    total += ChatRowMetricsCore.paragraphHeight(
+                        columnUnits: units,
+                        availableWidth: tw,
+                        fontSize: fontSize,
+                        fontLineHeight: bodyLine,
+                        lineSpacing: ChatRowMetrics.messageBodyLineSpacing)
                 }
                 i += 1
             }
 
-            // [T-ios-stream-bubble-spacing] +4 to match the measured-path baseline
-            // (cachedAttributedString branch returns usedRect + 8; this heuristic
-            // seeds total = 4, so it ran 4pt short). Centralizing the compensation
-            // HERE — rather than at one applySnapshot call site — means EVERY
-            // consumer (applySnapshot precalc, configureCell's estimate, and the
-            // prefetch estimate) gets the padded height. The earlier per-call-site
-            // +4 didn't stick because configureCell re-set the estimate from this
-            // function WITHOUT the +4, overwriting it; a streaming cell then laid
-            // out ~4pt short and SwiftUI clipped the bubble's .padding(.vertical, 2),
-            // so the text looked glued to the bubble edges until a real measure ran.
-            return max(total, lineHeight + 4) + 4
+            // [种子高度对齐 precalc] 和 precalc 同一条算式：
+            // 文本高度 + 文本视图 insets + 气泡/平铺上下留白 + 多段/贴纸额外，
+            // 再兜一个头像行下限（气泡不可能比头像还矮）。
+            return ChatRowMetricsCore.textBlockSeedHeight(
+                textHeight: total,
+                textInsets: ChatRowMetrics.textViewVerticalInsets,
+                bubbleVertical: textMetrics.vertical,
+                segmentExtra: textMetrics.segmentExtra,
+                avatarFloor: ChatRowMetrics.assistantAvatarRowMinHeight)
         }
 
         /// Estimate height for a Markdown image line by checking the image cache.
@@ -4975,7 +5034,7 @@ extension CollectionViewMessageListV3 {
         /// [T-send-composer-shrink-absorb] Shrink bookkeeping — see
         /// `ComposerShrinkAbsorption`. `baseBottomInset` is the committed value
         /// minus whatever `composerShrink.absorbed` has taken out of it.
-        var composerShrink = ComposerShrinkAbsorption()
+        var composerShrink = ChatRowMetricsCore.ComposerShrinkAbsorption()
         /// The composer's undebounced height, wired to `ComposerLiveHeight.onChange`.
         var composerLiveHeight: ComposerLiveHeight?
 
@@ -4988,6 +5047,9 @@ extension CollectionViewMessageListV3 {
         /// Set on every send: rows appended within this window may take the
         /// composer's released space instead of scrolling the content up.
         var composerShrinkAbsorbDeadline: CFAbsoluteTime = 0
+        /// 发送后等输入栏第一次报变矮的窗口。发送那一刻输入栏还没重新排版，
+        /// 很多时候 live 还是旧高度；那次「变矮」的报告一到就按已落定吃掉。
+        var composerSendSettleDeadline: CFAbsoluteTime = 0
 
         /// Base contentInset.bottom = inputBarHeight + floatingBarHeight + 8.
         /// Set by updateUIViewController; the actual cv.contentInset.bottom
@@ -5133,16 +5195,62 @@ extension CollectionViewMessageListV3 {
                   let cv = viewController?.collectionView,
                   let live = composerLiveHeight?.value,
                   composerShrink.pending(live: live) > 0.5 else { return }
-            // Only from the plain pinned state: with sub-viewport compensation
-            // inflating the inset, that function owns it.
-            guard abs(cv.contentInset.bottom - baseBottomInset) <= 0.5 else { return }
-            let reach = cv.contentSize.height - cv.bounds.height
-                + cv.adjustedContentInset.bottom - cv.contentOffset.y
-            let take = composerShrink.absorb(live: live, reach: reach)
+            // [短会话也要吸收] 这里以前要求「当前 inset 正好等于 base」才算
+            // 干净状态，理由是补偿开着的时候 inset 归补偿管。可短会话里 inset
+            // 被 sub-viewport 补偿抬高过，这个条件永远不成立——吸收直接放弃，
+            // 380ms 后去抖提交时 inset 一次掉下来，就是二次落位。
+            //
+            // 改成只对 baseBottomInset 记账：reach 也按 base 算（用被补偿抬高
+            // 的 adjustedContentInset 算，短会话里永远是负的，吸收量恒为 0）。
+            // 吸收只动 base，然后让补偿按新 base 重算 inset——直接写
+            // cv.contentInset.bottom 会把补偿值覆盖掉。
+            let baseMaxOff = cv.contentSize.height - cv.bounds.height
+                + baseBottomInset + cv.safeAreaInsets.bottom
+            let reach = max(0, baseMaxOff - cv.contentOffset.y)
+            // 短会话（内容比视口还短）：没有可滚的余量，把整段收缩都吸掉，
+            // 新行正好填进输入栏让出来的空间。
+            let effectiveReach = reach > 0.5 ? reach : composerShrink.pending(live: live)
+            let take = composerShrink.absorb(live: live, reach: effectiveReach)
             guard take > 0 else { return }
-            baseBottomInset -= take
-            cv.contentInset.bottom = baseBottomInset
+            baseBottomInset = max(0, baseBottomInset - take)
+            // 补偿接管 inset 时归它算；没接管（短会话/未触发）就按新 base 落，
+            // 免得 inset 停在旧值等下一次提交。
+            if !applySubViewportCompensation(caller: "absorb"),
+               abs(cv.contentInset.bottom - baseBottomInset) > 0.5 {
+                cv.contentInset.bottom = baseBottomInset
+            }
             AppLogger(category: "ScrollDiag").info("[ScrollDiag][composerShrinkAbsorb] from=\(caller) took=\(String(format: "%.1f", take)) of reach=\(String(format: "%.1f", reach)) live=\(String(format: "%.1f", live)) committed=\(String(format: "%.1f", composerShrink.committed)) absorbed=\(String(format: "%.1f", composerShrink.absorbed)) base=\(String(format: "%.1f", baseBottomInset))")
+        }
+
+        /// [发送落定] 发送信号一到，把输入栏还没落定的收缩一次吃进 inset。
+        ///
+        /// 发完消息输入框清空、输入栏变矮，380ms 后去抖才提交。等提交就是两段
+        /// 落位：新行先吃掉一段、提交时 inset 再掉一段。发送时全额吸收，提交
+        /// 落地时 base 已经等于新高度，第二段就没了。
+        ///
+        /// 发送这一刻输入栏可能还没重新排版（live 还是旧高度），所以除了当场
+        /// 吸收，还留一个短窗口：发送后第一次「变矮」的报告也按已落定处理。
+        func settleComposerShrinkForSend() {
+            composerSendSettleDeadline = CFAbsoluteTimeGetCurrent() + 1.5
+            absorbComposerShrinkRemainder(caller: "sendSettle")
+        }
+
+        /// 把还没落定的收缩整段吃进 inset。返回是否真的动过。
+        @discardableResult
+        private func absorbComposerShrinkRemainder(caller: String) -> Bool {
+            guard let cv = viewController?.collectionView,
+                  let live = composerLiveHeight?.value, live > 0 else { return false }
+            let take = composerShrink.absorbRemainder(live: live)
+            guard take > 0.5 else { return false }
+            baseBottomInset = max(0, baseBottomInset - take)
+            composerLiveExtra = 0
+            // 补偿开着的时候 inset 归它算；没开就按新 base 直接落。
+            if !applySubViewportCompensation(caller: caller),
+               abs(cv.contentInset.bottom - baseBottomInset) > 0.5 {
+                cv.contentInset.bottom = baseBottomInset
+            }
+            AppLogger(category: "ScrollDiag").info("[ScrollDiag][composerSendSettle] from=\(caller) took=\(String(format: "%.1f", take)) live=\(String(format: "%.1f", live)) committed=\(String(format: "%.1f", composerShrink.committed)) absorbed=\(String(format: "%.1f", composerShrink.absorbed)) base=\(String(format: "%.1f", baseBottomInset))")
+            return true
         }
 
         /// The composer reported a new height. If it grew back above what was
@@ -5163,6 +5271,15 @@ extension CollectionViewMessageListV3 {
             // 只在「变高」这个方向当场补；变矮仍等去抖提交（SettleJitter 那边
             // 有 ComposerShrinkAbsorption 在管，抢跑会让列表弹一下）。
             if live > composerShrink.committed + 0.5 {
+                // [长高要把吸收还回去] 输入栏长回到吸收之前的高度以上时，
+                // 之前从 inset 里扣掉的那段必须还回来，否则最后一条消息会被
+                // 长高的输入栏压住一截。
+                let giveBack = composerShrink.release(live: live)
+                if giveBack > 0.5 {
+                    baseBottomInset += giveBack
+                    composerLiveExtra = 0
+                    AppLogger(category: "ScrollDiag").info("[ScrollDiag][composerGrowRelease] gave=\(String(format: "%.1f", giveBack)) live=\(String(format: "%.1f", live)) committed=\(String(format: "%.1f", composerShrink.committed)) base=\(String(format: "%.1f", baseBottomInset))")
+                }
                 let targetExtra = live - composerShrink.committed
                 if abs(targetExtra - composerLiveExtra) > 0.5 {
                     let delta = targetExtra - composerLiveExtra
@@ -5174,6 +5291,20 @@ extension CollectionViewMessageListV3 {
                     if scrollMode == .autoScrolling { scrollToBottomNow(animated: false, smooth: glideSmallStep(in: cv)) }
                 }
                 return
+            }
+
+            // [发送落定] 发送之后第一次「变矮」的报告：当已落定处理，
+            // 整段吃进 inset，不等 380ms 去抖提交（那会二次落位）。
+            // 必须放在 release 之前——release 会改 absorbed，先算会把该吃的量漏掉。
+            if live < composerShrink.committed - 0.5,
+               CFAbsoluteTimeGetCurrent() < composerSendSettleDeadline {
+                composerSendSettleDeadline = 0
+                if absorbComposerShrinkRemainder(caller: "sendShrinkReport") {
+                    if scrollMode == .autoScrolling {
+                        scrollToBottomNow(animated: false, smooth: glideSmallStep(in: cv))
+                    }
+                    return
+                }
             }
 
             let give = composerShrink.release(live: live)
@@ -5222,6 +5353,38 @@ extension CollectionViewMessageListV3 {
             DispatchQueue.main.asyncAfter(deadline: .now() + kb.duration) { [weak self] in
                 guard let self, self.scrollMode == .autoScrolling else { return }
                 self.scrollToBottomIfNotThere(animated: animated)
+            }
+        }
+
+        /// [快照插入后的统一钉底] 快照插入走这里，不再直接写 contentOffset。
+        ///
+        /// 三道守卫：
+        ///   • 键盘动画还没落定 → 等它落定再算底（半路视口算出来的底是错的）
+        ///   • 钉底动画正在飞 → 交给合并滚动，别硬改坐标冲掉插值
+        ///   • 都不在 → 立即钉底，然后下一帧再算一次；插入那一帧的
+        ///     contentSize 可能还没算进刚插入格子的真实高度（自测是异步落下来的），
+        ///     等一帧真实高度落定再算底，不靠 80ms 猜。
+        private func pinAfterSnapshotInsert() {
+            guard let cv = viewController?.collectionView else { return }
+            if keyboardAnimationInFlight() != nil {
+                pinAfterKeyboardSettles(animated: false)
+                return
+            }
+            if isAnimatingScrollToBottom {
+                scheduleCoalescedScroll()
+                return
+            }
+            scrollToBottomNow(animated: false)
+            // 插入后自测是异步落的：下一帧再按真实 contentSize 算一次底。
+            // 已经在底上就什么都不做（scrollToBottomIfNotThere 有 1pt 门槛）。
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.scrollMode == .autoScrolling else { return }
+                guard self.keyboardAnimationInFlight() == nil,
+                      !self.isAnimatingScrollToBottom else { return }
+                guard let cv = self.viewController?.collectionView else { return }
+                let maxOff = cv.contentSize.height - cv.bounds.height + cv.adjustedContentInset.bottom
+                guard maxOff > 0, maxOff - cv.contentOffset.y > 1 else { return }
+                self.scrollToBottomNow(animated: false)
             }
         }
 

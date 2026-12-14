@@ -162,6 +162,130 @@ struct ChatRowMetricsTests {
         check("头像变大 → 正文变窄", biggerAvatar < a1)
         checkEq("头像大 8 → 正文窄 8", a1 - biggerAvatar, 8)
 
+        // [9] 流式首块种子高度：和 precalc 同一份垂直账
+        print("\n[9] 流式首块种子高度")
+        // 默认 13pt 正文：字体行高约 15.5，段内行距 13*0.25 = 3.25。
+        let fs: CGFloat = 13
+        let fontLH: CGFloat = 15.5
+        let spacing: CGFloat = 3.25
+        // 单行中文 3 个字，宽 294 → 一行
+        let oneLineUnits = 3 * 2
+        let oneLineH = ChatRowMetricsCore.paragraphHeight(
+            columnUnits: oneLineUnits, availableWidth: 294,
+            fontSize: fs, fontLineHeight: fontLH, lineSpacing: spacing)
+        checkEq("单行中文行高 = 字体行高", oneLineH, 15.5)
+        // precalc 口径：文本高 + insets 8 + 气泡上下 16
+        let oneLineSeed = ChatRowMetricsCore.textBlockSeedHeight(
+            textHeight: oneLineH, textInsets: 8, bubbleVertical: 16,
+            segmentExtra: 0, avatarFloor: 34)
+        checkEq("单行种子 = 15.5+8+16", oneLineSeed, 39.5)
+        check("单行种子远高于旧启发式（旧：行高+8 ≈ 26）", oneLineSeed > 34)
+
+        // 三行中文（每行 3 个字，三行独立）
+        let threeLines = ChatRowMetricsCore.paragraphHeight(
+                columnUnits: 6, availableWidth: 294,
+                fontSize: fs, fontLineHeight: fontLH, lineSpacing: spacing)
+            + ChatRowMetricsCore.paragraphHeight(
+                columnUnits: 6, availableWidth: 294,
+                fontSize: fs, fontLineHeight: fontLH, lineSpacing: spacing)
+            + ChatRowMetricsCore.paragraphHeight(
+                columnUnits: 6, availableWidth: 294,
+                fontSize: fs, fontLineHeight: fontLH, lineSpacing: spacing)
+        checkEq("三行中文 = 3×15.5", threeLines, 46.5)
+        // 一段里三行（长句折行）：3 行 + 2 段行距
+        // 294 宽、13pt 下每行约 45 个半角位，135 位正好折 3 行。
+        let wrapped3 = ChatRowMetricsCore.paragraphHeight(
+            columnUnits: 135, availableWidth: 294,
+            fontSize: fs, fontLineHeight: fontLH, lineSpacing: spacing)
+        checkEq("折 3 行含 2 条行距", wrapped3, 3 * 15.5 + 2 * 3.25)
+
+        // 中文行数必须按全角算：6 个字在 294 宽 13pt 下是 1 行，
+        // 旧的半角算法会算成 78 字/行，同样 1 行但 40 字就会分家。
+        checkEq("全角 40 字 = 2 行",
+                CGFloat(ChatRowMetricsCore.wrappedLineCount(
+                    columnUnits: 80, availableWidth: 294, fontSize: 13)), 2)
+        checkEq("半角 40 字 = 1 行（旧的错法）",
+                CGFloat(ChatRowMetricsCore.wrappedLineCount(
+                    columnUnits: 40, availableWidth: 294, fontSize: 13)), 1)
+
+        // 头像下限：极短内容时行高不能比头像矮
+        checkEq("头像下限兜底",
+                ChatRowMetricsCore.textBlockSeedHeight(
+                    textHeight: 5, textInsets: 8, bubbleVertical: 16,
+                    segmentExtra: 0, avatarFloor: 34), 34)
+
+        // [10] 回合摘要行高度：从行常量推导（图标 21 比文字高）
+        print("\n[10] 摘要行高度")
+        checkEq("21 + 8×2 + 10 = 47",
+                ChatRowMetricsCore.turnSummaryHeight(
+                    iconSide: 21, textLineHeight: 16, verticalPadding: 8, bottomGap: 10), 47)
+        checkEq("文字比图标高时取文字",
+                ChatRowMetricsCore.turnSummaryHeight(
+                    iconSide: 21, textLineHeight: 30, verticalPadding: 8, bottomGap: 10), 56)
+
+        // [11] 底部留白：max(16, messageSpacing + 8)
+        print("\n[11] 底部留白")
+        checkEq("间距 8 → 16", ChatRowMetricsCore.bottomBreathingRoom(messageSpacing: 8), 16)
+        checkEq("间距 24 → 32", ChatRowMetricsCore.bottomBreathingRoom(messageSpacing: 24), 32)
+
+        // [12] 输入栏收缩吸收：长高提交不清吸收，发送一次吃掉
+        print("\n[12] 收缩吸收账")
+        var absorb = ChatRowMetricsCore.ComposerShrinkAbsorption()
+        absorb.noteCommitted(115)                     // 输入栏一行变两行后的提交值
+        checkEq("还没收缩 → 无待吸收", absorb.pending(live: 115), 0)
+        absorb.noteCommitted(115, live: 58)           // 发送：变矮到 58
+        checkEq("待吸收 = 115-58", absorb.pending(live: 58), 57)
+        // [长高提交] 她回复期间又打一句，输入栏长高、去抖提交一个新高度：
+        // 吸收量要被夹住，绝不能让「提交值 - 吸收量」掉到实时高度以下
+        // （那等于 inset 比输入栏还矮，最后一条被压住）。
+        var grow = ChatRowMetricsCore.ComposerShrinkAbsorption()
+        grow.noteCommitted(115, live: 58)
+        _ = grow.absorbRemainder(live: 58)            // 发送时吃满 57
+        grow.noteCommitted(130, live: 90)             // 输入栏长到 90 并提交
+        checkEq("长高提交后 base 不低于实时高度", grow.committed - grow.absorbed, 90)
+        // 发送落定：整段吃掉
+        var absorb2 = ChatRowMetricsCore.ComposerShrinkAbsorption()
+        absorb2.noteCommitted(115, live: 58)
+        let took = absorb2.absorbRemainder(live: 58)
+        checkEq("发送一次吃完整段", took, 57)
+        checkEq("吃完没有待吸收", absorb2.pending(live: 58), 0)
+        // 提交追到实时值：吸收作废（新高度已经算过收缩）
+        absorb2.noteCommitted(58, live: 58)
+        checkEq("提交追到实时 → 吸收清零", absorb2.absorbed, 0)
+        // 按 reach 吃完就停
+        var absorb3 = ChatRowMetricsCore.ComposerShrinkAbsorption()
+        absorb3.noteCommitted(115, live: 58)
+        checkEq("reach 只够 20", absorb3.absorb(live: 58, reach: 20), 20)
+        checkEq("剩 37", absorb3.pending(live: 58), 37)
+        // 长回去要还
+        checkEq("长回 100 → 只还回多吸的 5（窗口 15）", absorb3.release(live: 100), 5)
+
+        // [13] 两条路（启发式 / precalc）的垂直账必须逐项相等
+        print("\n[13] 启发式与 precalc 垂直账不分家")
+        // precalc：textHeight 已含文本视图 insets，所以 insets 传 0；
+        // 启发式：textHeight 是纯行高，insets 补 8。
+        // 同一个内容下，两式只差「文本高度本身」，其余每一项都必须相同。
+        let verticalPart = { (insets: CGFloat, textH: CGFloat) -> CGFloat in
+            ChatRowMetricsCore.textBlockSeedHeight(
+                textHeight: textH, textInsets: insets, bubbleVertical: 16,
+                segmentExtra: 0, avatarFloor: 0)
+        }
+        let precalcNonText = verticalPart(0, 0)      // = 16
+        let heuristicNonText = verticalPart(8, 0)    // = 24
+        checkEq("precalc 只加气泡留白", precalcNonText, 16)
+        checkEq("启发式多补文本视图 insets 8", heuristicNonText, 24)
+        // 等价性：给定同一段文字的实测文本高度 M（含 insets），
+        // precalc = M + 16；启发式在 M 上减 8 再补 8 → 完全相等。
+        let measured = CGFloat(40)
+        let precalcTotal = verticalPart(0, measured)
+        let heuristicTotal = verticalPart(8, measured - 8)
+        checkEq("同一实测文本高度下两式完全相等", precalcTotal, heuristicTotal)
+        // 多段/贴纸额外项两条路都只加一次（不许一边加两遍）
+        let seg = ChatRowMetricsCore.textBlockSeedHeight(
+            textHeight: 20, textInsets: 0, bubbleVertical: 16,
+            segmentExtra: 24, avatarFloor: 0)
+        checkEq("段落额外只算一次", seg, 20 + 16 + 24)
+
         print("")
         if failures == 0 { print("ALL PASS"); exit(0) }
         print("\(failures) FAILURE(S)"); exit(1)

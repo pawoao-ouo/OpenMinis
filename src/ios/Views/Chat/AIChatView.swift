@@ -5260,7 +5260,10 @@ struct AIChatView: View {
             UIApplication.shared.sendAction(
                 #selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         }
-        vm.forceScrollToBottom.send()
+        // [用户发送必跳底] 这里原来在 enqueuePrompt() 之前发 force 信号：
+        // 那时新行还没 append，算出来的底是旧的，跳过去再被新行顶一次。
+        // 现在改到 append 之后，由 enqueuePrompt 统一发 userSentScrollSignal
+        // （不看浏览态、必跳底），这条不再重复发。
         if speechManager.state == .recording {
             speechManager.stopRecording()
         }

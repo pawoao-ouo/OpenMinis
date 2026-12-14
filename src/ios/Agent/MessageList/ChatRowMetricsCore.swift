@@ -88,4 +88,194 @@ enum ChatRowMetricsCore {
                                avatarColumn: avatarColumn)
             - 2 * bubblePadding, 80)
     }
+
+    // MARK: - 流式首块的种子高度
+
+    /// 文本视图自己的上下内边距（UITextView textContainerInset 4+4）。
+    /// precalc 的测高值已含这部分，启发式也必须加同一笔，否则种子比实测矮 8。
+    static let textViewVerticalInsets: CGFloat = 8
+
+    /// 一个字符占几个「半角单位」。全角（中日韩、全角标点）2，半角 1。
+    ///
+    /// 以前启发式一律按半角算行数：中文每字实际占一个字宽，按半个算就少算
+    /// 一倍行数，三行中文估成两行——首块种子系统性偏矮的另一半在这。
+    static func columnUnits(of scalar: Unicode.Scalar) -> Int {
+        let v = scalar.value
+        switch v {
+        case 0x1100...0x115F,      // Hangul Jamo
+             0x2E80...0x2EFF,      // CJK 部首补充
+             0x2F00...0x2FDF,      // 康熙部首
+             0x3000...0x303E,      // CJK 标点
+             0x3041...0x33FF,      // 假名 / 注音 / CJK 兼容
+             0x3400...0x4DBF,      // CJK 扩展 A
+             0x4E00...0x9FFF,      // CJK 基本区
+             0xA000...0xA4CF,      // 彝文
+             0xAC00...0xD7A3,      // 韩文音节
+             0xF900...0xFAFF,      // CJK 兼容汉字
+             0xFE10...0xFE19,      // 竖排标点
+             0xFE30...0xFE6F,      // CJK 兼容形式
+             0xFF00...0xFF60,      // 全角 ASCII
+             0xFFE0...0xFFE6,      // 全角符号
+             0x1F300...0x1FAFF,    // emoji
+             0x20000...0x3FFFD:    // CJK 扩展 B 以后
+            return 2
+        default:
+            return 1
+        }
+    }
+
+    /// 一行文字折成几个排版行。
+    ///
+    /// 半角字的宽度按 0.5 个字号算（和以前 `tw/(scale*0.5)` 同一个经验值），
+    /// 全角字按 1 个字号。换算成「列」以后一次除法就够，不再逐字累加。
+    static func wrappedLineCount(columnUnits: Int,
+                                 availableWidth: CGFloat,
+                                 fontSize: CGFloat) -> Int {
+        guard availableWidth > 0, fontSize > 0, columnUnits > 0 else { return 1 }
+        // 半角一列 = 0.5 个字号宽。
+        let columnsPerLine = availableWidth / (fontSize * 0.5)
+        return max(1, Int(ceil(CGFloat(columnUnits) / columnsPerLine)))
+    }
+
+    /// 空行（markdown 段落分隔）在渲染层的实际高度。
+    ///
+    /// MarkdownNSRenderer 的段落 bottomMargin 是 12，段间 spacing 取
+    /// `max(当前 topMargin, 上一段 bottomMargin)`，所以两个段落之间实际是
+    /// 12pt 空隙。以前启发式把空行算成「半个行高」（13pt 字号下 7.75pt），
+    /// 多段流式内容每多一段就少算 4pt 多。
+    static let paragraphGap: CGFloat = 12
+
+    /// 一段正文占的高度：折出来的行数 × 字体行高 + 行间行距。
+    ///
+    /// 和渲染层同一条账：UITextView 的一行就是字体 lineHeight，行与行之间
+    /// 再吃 paragraphStyle.lineSpacing（最后一行后面没有）。以前启发式用
+    /// `scale * 1.4` 凑行高、还只算 `行数 × 行高`，两头都对不上。
+    static func paragraphHeight(columnUnits: Int,
+                                availableWidth: CGFloat,
+                                fontSize: CGFloat,
+                                fontLineHeight: CGFloat,
+                                lineSpacing: CGFloat) -> CGFloat {
+        let n = wrappedLineCount(columnUnits: columnUnits,
+                                 availableWidth: availableWidth,
+                                 fontSize: fontSize)
+        return CGFloat(n) * fontLineHeight + CGFloat(n - 1) * max(0, lineSpacing)
+    }
+
+    /// 流式首块的种子高度，和 precalc 用同一份垂直账。
+    ///
+    /// precalc（已有 attributed string 那条路）算的是：
+    ///   `文本高度(含 textView insets 8) + 气泡上下留白 + 多段/贴纸额外`
+    /// 启发式以前只算「行数 × 行高 + 4」，气泡留白、多段、贴纸全没算，
+    /// 单行种子 30pt 对实测 47pt——首块先吃间距再压下一格，就是气泡粘连。
+    ///
+    /// 头像列下限：气泡那一行是 HStack{头像(顶部再留 2pt), 气泡}，行高不可能
+    /// 比头像还矮。空/极短内容时这条下限就是真实高度。
+    static func textBlockSeedHeight(textHeight: CGFloat,
+                                    textInsets: CGFloat,
+                                    bubbleVertical: CGFloat,
+                                    segmentExtra: CGFloat,
+                                    avatarFloor: CGFloat) -> CGFloat {
+        max(textHeight + textInsets + bubbleVertical + segmentExtra, avatarFloor)
+    }
+
+    /// 回合摘要行（TurnSummaryRow）的高度：上下各 `verticalPadding`
+    /// + 图标/文字里高的那个 + 底部 `bottomGap`。
+    /// 以前写死 44，实测约 47——差的就是这 3pt 没进种子。
+    static func turnSummaryHeight(iconSide: CGFloat,
+                                  textLineHeight: CGFloat,
+                                  verticalPadding: CGFloat,
+                                  bottomGap: CGFloat) -> CGFloat {
+        max(iconSide, textLineHeight) + 2 * verticalPadding + bottomGap
+    }
+
+    /// 底部留白：最后一条消息和输入栏之间的呼吸距离。
+    ///
+    /// 以前裸写 +8，她看首块粘连时提议「最新消息离输入栏远一点」。
+    /// 只调留白常量，不往格子高度里加——粘不粘是种子高度的事，不是留白的事。
+    static func bottomBreathingRoom(messageSpacing: CGFloat) -> CGFloat {
+        max(16, messageSpacing + 8)
+    }
+
+    /// Which part of a composer shrink that the debounce has not committed yet has
+    /// already been taken out of the list's bottom inset.
+    ///
+    /// With the inset still at the pre-send height, each appended row was pinned
+    /// against a line that no longer existed and pushed the conversation up by its
+    /// own height; when the debounce landed, the whole shrink was applied in one
+    /// frame and the conversation dropped back.
+    ///
+    /// Rule: when a pin is about to scroll the content up by `reach` points and the
+    /// composer is known to be shorter than the inset assumes, take up to `reach`
+    /// points of that shrink out of the inset first. The new rows then fill the
+    /// space the composer released and the content above them stays where it is.
+    ///
+    /// 输入栏收缩吸收（纯记账，CI 真跑）。
+    ///
+    /// 为什么搬进来：这段逻辑以前在 MessageListInfrastructure 里，只能靠
+    /// XCTest（CI 不执行）验；而它管的是「发送时 inset 掉两次」这个真机上
+    /// 看得见的问题，必须能被 CI 钉住。
+    struct ComposerShrinkAbsorption {
+        /// The debounced composer height the list's base inset is built from.
+        private(set) var committed: CGFloat = 0
+        /// Points of a not-yet-committed shrink already removed from the inset.
+        private(set) var absorbed: CGFloat = 0
+
+        /// The debounced height as the list sees it on every update.
+        ///
+        /// [长高提交不清吸收] 只有「提交值追到实时值」（去抖终于落地了那段收缩）
+        /// 才把吸收清零——那一刻新高度已经把收缩算进去了，剩余落差才是该掉的量。
+        /// 输入栏长高（她回复期间打下一句）也会让提交值变，但方向是往上：这时清掉
+        /// 吸收，inset 会在同一帧里跳上去一截，就是她看到的「一帧跳」。
+        mutating func noteCommitted(_ height: CGFloat, live: CGFloat = 0) {
+            guard abs(height - committed) > 0.5 else { return }
+            committed = height
+            if live > 0 {
+                // 提交追上了实时高度 = 收缩已经落定，吸收作废；
+                // 提交高于实时 = 长高提交，吸收量留着，但不超过新的收缩窗口。
+                if height <= live + 0.5 {
+                    absorbed = 0
+                } else {
+                    absorbed = min(absorbed, height - live)
+                }
+            } else {
+                absorbed = 0
+            }
+        }
+
+        /// Shrink the composer has reported and no row has consumed yet.
+        func pending(live: CGFloat) -> CGFloat {
+            guard live > 0 else { return 0 }
+            return max(0, committed - live - absorbed)
+        }
+
+        /// A pin is about to scroll the content up by `reach`. Returns how many
+        /// points to take out of the bottom inset before it does (0 = none).
+        mutating func absorb(live: CGFloat, reach: CGFloat) -> CGFloat {
+            let take = min(pending(live: live), reach)
+            guard take > 0.5 else { return 0 }
+            absorbed += take
+            return take
+        }
+
+        /// [发送落定] 发送这一下把整个未落定的收缩一次性吃进 inset。
+        ///
+        /// 等 380ms 去抖提交就是两段落位：先被新行吃掉一段、提交时 inset 再掉一段。
+        /// 发送时全额吸收，提交落地时 base 已经等于新高度，第二段就没了。
+        mutating func absorbRemainder(live: CGFloat) -> CGFloat {
+            let take = pending(live: live)
+            guard take > 0.5 else { return 0 }
+            absorbed += take
+            return take
+        }
+
+        /// The live height changed. If the composer grew back above what was
+        /// absorbed against, returns the points to give back to the inset.
+        mutating func release(live: CGFloat) -> CGFloat {
+            let allowed = live > 0 ? max(0, committed - live) : 0
+            guard absorbed > allowed + 0.5 else { return 0 }
+            let give = absorbed - allowed
+            absorbed = allowed
+            return give
+        }
+    }
 }

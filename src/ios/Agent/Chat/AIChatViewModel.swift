@@ -940,6 +940,10 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// Force scroll-to-bottom AND re-enable auto-scroll. Used only for explicit user actions
     /// (send, enqueue, session reuse) — NOT during streaming, so user scroll position is respected.
     let forceScrollToBottom = PassthroughSubject<Void, Never>()
+    /// [用户发送必跳底] 用户真的发了一条消息（普通发送 / 排队发送 / 排队注入）。
+    /// 和 scrollToBottomSignal 分开：那条流式出字也在用、必须尊重浏览态；
+    /// 这条是明确的用户动作，不管当时在哪都要重新获取 pin 并跳到底。
+    let userSentScrollSignal = PassthroughSubject<Void, Never>()
     /// Force scroll-to-top (first message). Used by the floating "scroll to
     /// first message" button — a counterpart to forceScrollToBottom that does
     /// NOT change auto-scroll mode (jumping to the top is always a browse action).
@@ -3230,7 +3234,15 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         // [S1-fix] Only a user send clears the composer; a programmatic send leaves
         // whatever the user staged in place.
         if overrideText == nil { clearAttachments() }
-        scrollToBottomSignal.send()
+        // [用户发送必跳底] 用专门的信号：普通发送、排队发送都走它，
+        // 不看浏览态、必须跳到底（append 之后发，不是 append 之前）。
+        // 程序化发送（回调、定时任务）不算用户动作，仍走原来那条，
+        // 免得她正上滑看历史时被一条自动消息拽回底部。
+        if overrideText == nil {
+            userSentScrollSignal.send()
+        } else {
+            scrollToBottomSignal.send()
+        }
 
         isProcessing = true
         errorMessage = nil

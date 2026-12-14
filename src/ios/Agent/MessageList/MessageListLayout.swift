@@ -682,7 +682,20 @@ final class MessageListLayout: UICollectionViewLayout {
         // unchanged — real delta, not a streaming cell (its position is owned
         // by the pin logic), and coalesced to at most one `prepare()` per
         // runloop tick so a burst of N corrections cannot go O(N²).
-        if abs(appliedDelta) > 0.5, !isStreamingCell(index), !pendingFooterReflow {
+        // [流式种子修正也要重排] 以前这里把流式格子整个排除，理由它的位置由
+        // 钉底逻辑负责。但钉底只改 contentOffset，不改下面格子的 frame：
+        // 首块的种子（估高）被实测修正后，heightCache 已经是新值，而 UIKit 的
+        // 默认失效上下文只让这一格重排，下面每一格的 y 还按旧种子算——格子
+        // 就压在一起，直到流式 flush（钉底 160ms、浏览态 3 秒、拖动中丢弃）
+        // 才推开。首块之后模型一停顿，粘的状态就停在屏幕上。
+        //
+        // 所以流式格子也走合并重排，但门槛抬高到 2pt：逐 token 的微小抖动
+        // 不值得整表重排，种子修正（十几到几十 pt）才值得。合并节流沿用
+        // 原来的 pendingFooterReflow，一个 runloop tick 最多一次 prepare()。
+        // 钉底那条 contentOffsetAdjustment 保持不变，重排只补下面格子的 y。
+        let isStreaming = isStreamingCell(index)
+        let needsReflow = isStreaming ? abs(appliedDelta) > 2 : abs(appliedDelta) > 0.5
+        if needsReflow, !pendingFooterReflow {
             pendingFooterReflow = true
             // [T-ios-steadystate-reflow-gap] Rate evidence: a full prepare() is
             // O(items), so if this fired per correction during a fast scroll it
@@ -847,6 +860,7 @@ final class MessageListLayout: UICollectionViewLayout {
         var newPrecalc: [Int: CGFloat] = [:]
         var newConfirmed: Set<Int> = []
         var newDeferred: [Int: CGFloat] = [:]
+        var newFloor: [Int: CGFloat] = [:]
         for (newIndex, item) in newIds.enumerated() {
             if let oldIndex = oldIndexByItem[item] {
                 if let h = heightCache[oldIndex] { newCache[newIndex] = h }
@@ -857,6 +871,10 @@ final class MessageListLayout: UICollectionViewLayout {
                 // item, or a height measured for a moved row would later be
                 // applied to whatever row now sits at the old index.
                 if let h = deferredHeights[oldIndex] { newDeferred[newIndex] = h }
+                // [地板跟着格子走] 以前这里整表清掉，一次插入就把所有格子
+                // 的缩小下限丢了——正在等的缩小修正会一路收过头。像
+                // deferredHeights 一样按 item 重映射。
+                if let f = growthFloor[oldIndex] { newFloor[newIndex] = f }
             }
         }
         heightCache = newCache
@@ -866,8 +884,7 @@ final class MessageListLayout: UICollectionViewLayout {
         // 快照重排后 index 变了，动画锁不再可信；直接清掉，宁可让
         // 中途测量纠正一次，也不留下一个永远锁死的格子。
         transitionLocked.removeAll()
-        // index 全换了，地板跟着作废，不然会套到别的格子上。
-        growthFloor.removeAll()
+        growthFloor = newFloor
         deferredHeights = newDeferred
     }
 

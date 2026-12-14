@@ -233,7 +233,8 @@ struct AssistantBlockView: View {
     private var assistantAvatar: some View {
         PersonAvatarView(kind: .assistant, size: MinisThemeShape.avatarSize,
                          personaID: SoulStore.displayPersonaId(sessionPersonaId))
-            .padding(.top, 2)
+            // [行常量单源] 顶部留白和估算层的「头像行下限」读同一个数。
+            .padding(.top, ChatRowMetrics.assistantAvatarTopInset)
             .contentShape(Rectangle())
             .onTapGesture { onOpenSoulSettings?() }
             .accessibilityAddTraits(.isButton)

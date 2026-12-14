@@ -84,7 +84,8 @@ extension AIChatViewModel {
         chatMsg.queuedPromptId = queuedPrompt.id
         chatMsg.inputAttachments = atts
         messages.append(chatMsg)
-        scrollToBottomSignal.send()
+        // [用户发送必跳底] 压缩前发送也是用户发送：走必跳底那条信号。
+        userSentScrollSignal.send()
 
         // Find the last active non-queued message as compact target
         let activeMessages = messages.filter {

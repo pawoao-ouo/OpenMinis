@@ -100,8 +100,12 @@ struct TurnSummaryRow: View {
     var body: some View {
         Button(action: onTap) {
             HStack(spacing: 10) {
-                WaggingCatIcon(isWorking: isWorking, size: 20, color: ChatColors.secondaryText)
-                    .frame(width: 21, height: 21)
+                // [行常量单源] 图标尺寸和上下留白都读 ChatRowMetrics，
+                // 估算层算种子读的是同一份；改一个两边一起动。
+                WaggingCatIcon(isWorking: isWorking, size: ChatRowMetrics.turnSummaryIconSide - 1,
+                               color: ChatColors.secondaryText)
+                    .frame(width: ChatRowMetrics.turnSummaryIconSide,
+                           height: ChatRowMetrics.turnSummaryIconSide)
                 Text(text)
                     .font(MinisThemeShape.fontFamily.font(size: FontSettings.shared.scaledMessage(14)))
                     .foregroundStyle(ChatColors.secondaryText)
@@ -112,10 +116,13 @@ struct TurnSummaryRow: View {
                     .font(.system(size: 19, weight: .light))
                     .foregroundStyle(ChatColors.secondaryText)
             }
-            .padding(.init(top: 8, leading: 4, bottom: 8, trailing: 4))
+            .padding(.init(top: ChatRowMetrics.turnSummaryVerticalPadding,
+                           leading: 4,
+                           bottom: ChatRowMetrics.turnSummaryVerticalPadding,
+                           trailing: 4))
         }
         .buttonStyle(.plain)
-        .padding(.bottom, 10)
+        .padding(.bottom, ChatRowMetrics.turnSummaryBottomGap)
         .frame(maxWidth: .infinity, alignment: .leading)
         .accessibilityIdentifier("turnSummaryRow")
     }

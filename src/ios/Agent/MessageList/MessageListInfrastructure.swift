@@ -162,6 +162,54 @@ enum ChatRowMetrics {
     static var assistantFooterLeading: CGFloat {
         cellHorizontalPadding + avatarColumn
     }
+
+    /// 头像在气泡行里的顶部留白（AssistantBlockView.assistantAvatar 的 `.top 2`）。
+    static let assistantAvatarTopInset: CGFloat = 2
+
+    /// 气泡行的最小高度：头像挂在这一行里，行高不可能比「头像 + 顶部留白」还矮。
+    static var assistantAvatarRowMinHeight: CGFloat {
+        MinisThemeShape.avatarSize + assistantAvatarTopInset
+    }
+
+    /// 正文实际字号。渲染层 MarkdownNSRenderer 用的就是 `scaledMessage(16.5)`，
+    /// 估算必须跟它对齐（以前估算用 scaledMessage(16)，每行都差一小截）。
+    static var messageBodyFontSize: CGFloat {
+        FontSettings.shared.scaledMessage(16.5)
+    }
+
+    /// 正文一行的字体行高（不含段内行距）。从渲染层真正用的 UIFont 上读，
+    /// 不猜比例——换字体族（系统/衬线/等宽）行高就变，猜出来的会一直差几 pt。
+    static var messageBodyFontLineHeight: CGFloat {
+        AppearanceFontFamily.resolved().uiFont(size: messageBodyFontSize).lineHeight
+    }
+
+    /// 正文行与行之间的行距（最后一行后面没有）。
+    static var messageBodyLineSpacing: CGFloat {
+        let size = messageBodyFontSize
+        return size * (0.25 + (CGFloat(AppearanceThemePack.storedLineHeight()) - 1))
+    }
+
+    /// 文本视图上下 insets（和 ChatRowMetricsCore.textViewVerticalInsets 同一份）。
+    static var textViewVerticalInsets: CGFloat { ChatRowMetricsCore.textViewVerticalInsets }
+
+    /// 回合摘要行高度：图标 21 + 上下各 8 + 底部 10（≈47，实测值）。
+    /// 文字行高从真实字体读，图标/留白是常量，三者都走 Core 的同一算式。
+    static let turnSummaryIconSide: CGFloat = 21
+    static let turnSummaryVerticalPadding: CGFloat = 8
+    static let turnSummaryBottomGap: CGFloat = 10
+    static var turnSummaryHeight: CGFloat {
+        ChatRowMetricsCore.turnSummaryHeight(
+            iconSide: turnSummaryIconSide,
+            textLineHeight: AppearanceFontFamily.resolved()
+                .uiFont(size: FontSettings.shared.scaledMessage(14)).lineHeight,
+            verticalPadding: turnSummaryVerticalPadding,
+            bottomGap: turnSummaryBottomGap)
+    }
+
+    /// 底部留白：最后一条消息和输入栏之间。inset 和吸收共用这一份。
+    static var bottomBreathingRoom: CGFloat {
+        ChatRowMetricsCore.bottomBreathingRoom(messageSpacing: MinisThemeShape.messageSpacing)
+    }
 }
 
 // MARK: - Self-Sizing Cell
@@ -1430,54 +1478,3 @@ final class ComposerLiveHeight {
     }
 }
 
-/// Which part of a composer shrink that the debounce has not committed yet has
-/// already been taken out of the list's bottom inset.
-///
-/// With the inset still at the pre-send height, each appended row was pinned
-/// against a line that no longer existed and pushed the conversation up by its
-/// own height; when the debounce landed, the whole shrink was applied in one
-/// frame and the conversation dropped back.
-///
-/// Rule: when a pin is about to scroll the content up by `reach` points and the
-/// composer is known to be shorter than the inset assumes, take up to `reach`
-/// points of that shrink out of the inset first. The new rows then fill the
-/// space the composer released and the content above them stays where it is.
-struct ComposerShrinkAbsorption {
-    /// The debounced composer height the list's base inset is built from.
-    private(set) var committed: CGFloat = 0
-    /// Points of a not-yet-committed shrink already removed from the inset.
-    private(set) var absorbed: CGFloat = 0
-
-    /// The debounced height as the list sees it on every update. When it
-    /// changes it is the truth again and nothing is outstanding.
-    mutating func noteCommitted(_ height: CGFloat) {
-        guard abs(height - committed) > 0.5 else { return }
-        committed = height
-        absorbed = 0
-    }
-
-    /// Shrink the composer has reported and no row has consumed yet.
-    func pending(live: CGFloat) -> CGFloat {
-        guard live > 0 else { return 0 }
-        return max(0, committed - live - absorbed)
-    }
-
-    /// A pin is about to scroll the content up by `reach`. Returns how many
-    /// points to take out of the bottom inset before it does (0 = none).
-    mutating func absorb(live: CGFloat, reach: CGFloat) -> CGFloat {
-        let take = min(pending(live: live), reach)
-        guard take > 0.5 else { return 0 }
-        absorbed += take
-        return take
-    }
-
-    /// The live height changed. If the composer grew back above what was
-    /// absorbed against, returns the points to give back to the inset.
-    mutating func release(live: CGFloat) -> CGFloat {
-        let allowed = live > 0 ? max(0, committed - live) : 0
-        guard absorbed > allowed + 0.5 else { return 0 }
-        let give = absorbed - allowed
-        absorbed = allowed
-        return give
-    }
-}
