@@ -306,7 +306,7 @@ struct ChatRowMetricsTests {
                     let settings = [CTParagraphStyleSetting(
                         spec: .lineSpacingAdjustment,
                         valueSize: MemoryLayout<CGFloat>.size,
-                        value: ptr)]
+                        value: UnsafeRawPointer(ptr))]
                     return CTParagraphStyleCreate(settings, settings.count)
                 }
                 let attrs: [NSAttributedString.Key: Any] = [
