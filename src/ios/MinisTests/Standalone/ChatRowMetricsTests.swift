@@ -1,5 +1,9 @@
 import Foundation
 
+#if canImport(CoreText)
+import CoreText
+#endif
+
 // MARK: - 消息行宽度账的断言（CI 里真跑）
 //
 // 「估算」和「渲染」必须用同一份宽度常量。以前两边各写一份减法
@@ -285,6 +289,65 @@ struct ChatRowMetricsTests {
             textHeight: 20, textInsets: 0, bubbleVertical: 16,
             segmentExtra: 24, avatarFloor: 0)
         checkEq("段落额外只算一次", seg, 20 + 16 + 24)
+
+        // [14] CoreText 真排一遍，对照单行 / 三行中文的种子
+        //
+        // 前面几条都是算式自洽；这一条真的拿系统字体排一遍字，把「种子」和
+        // 「实测文本高度」摆在一起比。CI 跑在 macOS 上，CoreText 可用，字体
+        // 度量（ascent/descent/leading）和 iOS 同一套 SF。
+        #if canImport(CoreText)
+        print("\n[14] CoreText 实测对照（单行 / 三行中文）")
+        if let font = CTFontCreateUIFontForLanguage(.system, 13, nil) {
+            let fontLH = CTFontGetAscent(font) + CTFontGetDescent(font) + CTFontGetLeading(font)
+            let ls: CGFloat = 13 * 0.25
+            func measured(_ text: String) -> CGFloat? {
+                var spacing = ls
+                let para: CTParagraphStyle = withUnsafePointer(to: &spacing) { ptr in
+                    let settings = [CTParagraphStyleSetting(
+                        spec: .lineSpacingAdjustment,
+                        valueSize: MemoryLayout<CGFloat>.size,
+                        value: ptr)]
+                    return CTParagraphStyleCreate(settings, settings.count)
+                }
+                let attrs: [NSAttributedString.Key: Any] = [
+                    NSAttributedString.Key(kCTFontAttributeName as String): font,
+                    NSAttributedString.Key(kCTParagraphStyleAttributeName as String): para,
+                ]
+                let attr = NSAttributedString(string: text, attributes: attrs)
+                let framesetter = CTFramesetterCreateWithAttributedString(attr)
+                var fit = CFRange(location: 0, length: 0)
+                let size = CTFramesetterSuggestFrameSizeWithConstraints(
+                    framesetter, CFRange(location: 0, length: 0), nil,
+                    CGSize(width: 294, height: .greatestFiniteMagnitude), &fit)
+                return ceil(size.height)
+            }
+
+            let one = "你好呀"
+            let oneSeed = ChatRowMetricsCore.paragraphHeight(
+                columnUnits: 6, availableWidth: 294,
+                fontSize: 13, fontLineHeight: fontLH, lineSpacing: ls)
+            if let m = measured(one) {
+                print(String(format: "  单行：种子 %.1f / 实测 %.1f", oneSeed, m))
+                check("单行中文种子与实测差 ≤2pt", abs(oneSeed - m) <= 2)
+            } else {
+                check("单行中文能量出实测高度", false)
+            }
+
+            // 60 个中文、不加换行：294 宽 13pt 下自然折成 3 行。
+            let long = String(repeating: "字", count: 60)
+            let longSeed = ChatRowMetricsCore.paragraphHeight(
+                columnUnits: 120, availableWidth: 294,
+                fontSize: 13, fontLineHeight: fontLH, lineSpacing: ls)
+            if let m = measured(long) {
+                print(String(format: "  三行：种子 %.1f / 实测 %.1f", longSeed, m))
+                check("三行中文种子与实测差 ≤2pt", abs(longSeed - m) <= 2)
+            } else {
+                check("三行中文能量出实测高度", false)
+            }
+        } else {
+            print("  跳过：拿不到系统字体")
+        }
+        #endif
 
         print("")
         if failures == 0 { print("ALL PASS"); exit(0) }
