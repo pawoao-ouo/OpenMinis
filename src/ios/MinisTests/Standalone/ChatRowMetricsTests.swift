@@ -318,7 +318,7 @@ struct ChatRowMetricsTests {
                 var fit = CFRange(location: 0, length: 0)
                 let size = CTFramesetterSuggestFrameSizeWithConstraints(
                     framesetter, CFRange(location: 0, length: 0), nil,
-                    CGSize(width: 294, height: .greatestFiniteMagnitude), &fit)
+                    CGSize(width: 294, height: CGFloat.greatestFiniteMagnitude), &fit)
                 return ceil(size.height)
             }
 
