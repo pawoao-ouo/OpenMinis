@@ -331,6 +331,19 @@ struct ChatRowMetricsTests {
                 ChatRowMetricsCore.effectiveAbsorbed(absorbed: 57, committed: 115, live: 0), 57)
         checkEq("实时仍矮时按窗口",
                 ChatRowMetricsCore.effectiveAbsorbed(absorbed: 57, committed: 115, live: 90), 25)
+        // [吸收不许超过来源] 输入栏让出 57，吸收 57 → 不溢出；吸收 60 → 溢 3
+        var shrink = ChatRowMetricsCore.ComposerShrinkAbsorption()
+        shrink.noteCommitted(115)
+        _ = shrink.absorbRemainder(live: 58)
+        checkEq("吸收量等于来源收缩", shrink.absorbed, 57)
+        checkEq("不溢出", shrink.absorbedOverflow(live: 58), 0)
+        var over = ChatRowMetricsCore.ComposerShrinkAbsorption()
+        over.noteCommitted(115)
+        _ = over.absorbRemainder(live: 58)
+        checkEq("实时回升一半 → 溢出 12",
+                over.absorbedOverflow(live: 70), 12)
+        checkEq("实时回到 115 时全额算溢出",
+                over.absorbedOverflow(live: 115), 57)
 
         // [16] 输入栏三只呼吸猫头：她过过小样的数字，一个都不许飘
         print("\n[16] 思考猫头呼吸参数")

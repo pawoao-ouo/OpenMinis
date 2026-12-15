@@ -4279,7 +4279,7 @@ struct DressingChatSheet: View {
     @ObservedObject private var fontSettings = FontSettings.shared
     @AppStorage("autoGroupingEnabled") private var autoGroupingEnabled: Bool = true
     @AppStorage("returnKeyBehavior") private var returnKeyBehavior: Int = 0
-    @AppStorage("chat.autoFocusAfterReply") private var autoFocusAfterReply: Bool = true
+    @AppStorage("chat.autoFocusAfterReply") private var autoFocusAfterReply: Bool = false
     @AppStorage("toolPreviewEnabled") private var toolPreviewEnabled: Bool = true
 
     var body: some View {

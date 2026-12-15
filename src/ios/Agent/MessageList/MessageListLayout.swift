@@ -120,6 +120,17 @@ final class MessageListLayout: UICollectionViewLayout {
     /// Vertical spacing between cells.
     var itemSpacing: CGFloat = 0
 
+    /// [底部留白进布局] 最后一条消息后面的呼吸距离。
+    ///
+    /// 以前这 16pt 只活在 contentInset.bottom 里：最后一条在流式结束时被
+    /// 修正一笔高、或者输入栏收缩吸收残留一段，都会一比一吃掉它，最后气泡
+    /// 直接贴到输入栏顶上。挪进布局本身（加在 contentSize 尾巴上）以后，
+    /// 它是「内容的一部分」，inset 只负责输入栏那一份，谁也吃不掉它。
+    /// 数值仍由 ChatRowMetrics.bottomBreathingRoom 单点给出。
+    /// 默认就是那 16pt（`ChatRowMetricsCore.bottomBreathingRoom(0)`）；
+    /// viewDidLoad 不是 MainActor，读不了主题，先给最小值，UI 回调里再校准。
+    var trailingBottomSpace: CGFloat = 16
+
     /// Cached heights keyed by item index. Persists across invalidation cycles.
     private var heightCache: [Int: CGFloat] = [:]
 
@@ -172,7 +183,7 @@ final class MessageListLayout: UICollectionViewLayout {
 
     override var collectionViewContentSize: CGSize {
         let width = collectionView?.bounds.width ?? 0
-        return CGSize(width: width, height: totalHeight)
+        return CGSize(width: width, height: totalHeight + trailingBottomSpace)
     }
 
     override func prepare() {
@@ -711,7 +722,13 @@ final class MessageListLayout: UICollectionViewLayout {
         // 原来的 pendingFooterReflow，一个 runloop tick 最多一次 prepare()。
         // 钉底那条 contentOffsetAdjustment 保持不变，重排只补下面格子的 y。
         let isStreaming = isStreamingCell(index)
-        let needsReflow = isStreaming ? abs(appliedDelta) > 2 : abs(appliedDelta) > 0.5
+        // [最后一条不吃 2pt 门 12-15] 最后一格是「贴着输入栏的那一条」，它
+        // 差 1–2pt 就是她截图里那条缝没了。所以最后一格不享受流式那个 2pt
+        // 门槛，任何真实修正（>0.5）都立刻重排。
+        let isLastItem = index == itemAttributes.count - 1
+        let needsReflow = (isStreaming && !isLastItem)
+            ? abs(appliedDelta) > 2
+            : abs(appliedDelta) > 0.5
         if needsReflow, !pendingFooterReflow {
             pendingFooterReflow = true
             // [T-ios-steadystate-reflow-gap] Rate evidence: a full prepare() is

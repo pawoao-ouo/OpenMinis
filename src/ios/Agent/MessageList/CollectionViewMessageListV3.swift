@@ -170,10 +170,18 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
             coord.composerShrink.returnAbsorbed(staleAbsorbed - liveAbsorbed)
             AppLogger(category: "ScrollDiag").info("[ScrollDiag][absorbReturn] returned=\(String(format: "%.1f", staleAbsorbed - liveAbsorbed)) absorbed \(String(format: "%.1f", staleAbsorbed))→\(String(format: "%.1f", liveAbsorbed)) committed=\(String(format: "%.1f", coord.composerShrink.committed)) live=\(String(format: "%.1f", composerLiveHeight?.value ?? 0))")
         }
-        // [底部留白] 写死的 +8 改走 ChatRowMetrics 一处定义（也是她提的
-        // 「最新消息离输入栏远一点」）。只动留白常量，不进格子高度。
+        // [底部留白进布局 12-15] 呼吸留白不再算进 inset——它已经挪到布局
+        // 尾巴上（`MessageListLayout.trailingBottomSpace`），是内容的一部分，
+        // 流式收尾的修正和吸收残留都吃不掉它。inset 只负责输入栏和浮动条。
+        if let layout = vc.collectionView?.collectionViewLayout as? MessageListLayout,
+           abs(layout.trailingBottomSpace - ChatRowMetrics.bottomBreathingRoom) > 0.5 {
+            layout.trailingBottomSpace = ChatRowMetrics.bottomBreathingRoom
+            // contentSize 跟着变，必须让它重排一次，否则尾巴上的留白不算进
+            // 滚动范围，最后一条照样贴着输入栏。
+            layout.invalidateLayout()
+        }
         let bottomPad: CGFloat = liveBarHeight + floatingBarHeight
-            + ChatRowMetrics.bottomBreathingRoom - coord.composerShrink.absorbed
+            - coord.composerShrink.absorbed
         let baseChanged = abs(coord.baseBottomInset - bottomPad) > 0.5
         if baseChanged {
             let cv = vc.collectionView!
@@ -2042,6 +2050,56 @@ extension CollectionViewMessageListV3 {
             }
         }
 
+        /// [流式结束收尾重排 12-15] 一轮生成结束：把最后一条消息的末块、
+        /// 汇总行、footer 的高度缓存和 cell 侧缓存一起作废，重排一次再贴底。
+        ///
+        /// 为什么必须做：流式中途量到的种子可能比最终内容矮 1–2pt（末块文字
+        /// 最后一段落地、汇总行文字到达、footer 黄标摘掉），这些修正都落在
+        /// 「合并重排 >0.5pt」和「流式 >2pt」两道门附近，一旦被挡掉就永远
+        /// 不自愈。屏幕上就是气泡溢出自己的框、底边贴住输入栏，或者汇总行
+        /// 贴着气泡——她截图里那条缝没了。
+        private func finalizeLastTurnLayout() {
+            guard let ds = dataSource,
+                  let layout = viewController?.messageListLayout,
+                  let cv = viewController?.collectionView else { return }
+            let snap = ds.snapshot()
+            let items = snap.itemIdentifiers
+            guard !items.isEmpty else { return }
+
+            // 最后一条 assistant 消息的 item 索引范围：从它开始到末尾
+            // （header / block / 汇总行 / footer 都在里面）。
+            var tailStart = items.count
+            for (i, item) in items.enumerated().reversed() {
+                if case .assistantHeader(let mid) = item,
+                   let msg = vm?.messages.first(where: { $0.id == mid }),
+                   msg.role == .assistant {
+                    tailStart = i
+                    break
+                }
+            }
+            guard tailStart < items.count else { return }
+
+            for i in tailStart..<items.count {
+                layout.invalidateHeight(at: i)
+                if let cell = cv.cellForItem(at: IndexPath(item: i, section: 0)) as? SelfSizingCell {
+                    cell.clearCachedHeight()
+                }
+            }
+            // 重排一次：prepare() 会按新测出来的高度重算每一格的 y，
+            // 尾巴上的呼吸留白也跟着算进 contentSize。
+            layout.invalidateLayout()
+            cv.layoutIfNeeded()
+
+            // 贴底：结束这一刻她要么在底部，要么明显在上面看旧消息。
+            // 用「涨高/收缩量 + 呼吸留白」当门，和输入栏涨高那条一致。
+            let nearBottom = isWithinBottom(ChatRowMetrics.bottomBreathingRoom + 24)
+            AppLogger(category: "Settle").info("[Settle][finalizeTurn] tail=\(tailStart)…\(items.count - 1) near=\(nearBottom ? 1 : 0) mode=\(scrollMode == .autoScrolling ? "auto" : "browse")")
+            if nearBottom {
+                if scrollMode != .autoScrolling { scrollMode = .autoScrolling }
+                scrollToBottomNow(animated: false)
+            }
+        }
+
         /// [T-ios-plaf-cache-footer-staleness] The fields that decide whether
         /// a footer row is rendered at all, reduced to the booleans the footer
         /// body actually branches on (see `hasFooterContent`).
@@ -2492,6 +2550,20 @@ extension CollectionViewMessageListV3 {
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.updateLastCellBridge() }
             .store(in: &subscriptions)
+
+            // 5b. [流式结束收尾重排 12-15] 生成结束是最后一条高度最后一次
+            // 可能变的机会：末块/汇总行/footer 在流式中途量到的种子可能还
+            // 矮 1–2pt，被合并重排的门挡掉就永远不自愈——气泡溢出自己的
+            // 框、底边直接贴到输入栏。结束时把它们的高度缓存全部作废，
+            // 强制重排一次，再贴底。
+            vm.$isProcessing
+                .removeDuplicates()
+                .receive(on: DispatchQueue.main)
+                .sink { [weak self] processing in
+                    guard let self, !processing else { return }
+                    self.finalizeLastTurnLayout()
+                }
+                .store(in: &subscriptions)
 
 
             // 6. Compact finished → reconfigure all cells to update opacity/divider
@@ -5335,6 +5407,10 @@ extension CollectionViewMessageListV3 {
             let effectiveReach = reach > 0.5 ? reach : composerShrink.pending(live: live)
             let take = composerShrink.absorb(live: live, reach: effectiveReach)
             guard take > 0 else { return }
+            let overflow = composerShrink.absorbedOverflow(live: live)
+            if overflow > 0.5 {
+                AppLogger(category: "ScrollDiag").error("[ScrollDiag][absorbOverflow] caller=\(caller) absorbed exceeds source shrink by \(String(format: "%.1f", overflow)) absorbed=\(String(format: "%.1f", composerShrink.absorbed)) committed=\(String(format: "%.1f", composerShrink.committed)) live=\(String(format: "%.1f", live)) — 不该发生，记录以便定位")
+            }
             baseBottomInset = max(0, baseBottomInset - take)
             // 补偿接管 inset 时归它算；没接管（短会话/未触发）就按新 base 落，
             // 免得 inset 停在旧值等下一次提交。
@@ -5365,6 +5441,10 @@ extension CollectionViewMessageListV3 {
                   let live = composerLiveHeight?.value, live > 0 else { return false }
             let take = composerShrink.absorbRemainder(live: live)
             guard take > 0.5 else { return false }
+            let overflow = composerShrink.absorbedOverflow(live: live)
+            if overflow > 0.5 {
+                AppLogger(category: "ScrollDiag").error("[ScrollDiag][absorbOverflow] caller=\(caller) absorbed exceeds source shrink by \(String(format: "%.1f", overflow)) absorbed=\(String(format: "%.1f", composerShrink.absorbed)) committed=\(String(format: "%.1f", composerShrink.committed)) live=\(String(format: "%.1f", live)) — 不该发生，记录以便定位")
+            }
             baseBottomInset = max(0, baseBottomInset - take)
             composerLiveExtra = 0
             // 补偿开着的时候 inset 归它算；没开就按新 base 直接落。
@@ -5394,6 +5474,15 @@ extension CollectionViewMessageListV3 {
             // 只在「变高」这个方向当场补；变矮仍等去抖提交（SettleJitter 那边
             // 有 ComposerShrinkAbsorption 在管，抢跑会让列表弹一下）。
             if live > composerShrink.committed + 0.5 {
+                // [长高要推上去 12-15] 只要涨高前她在底部附近（涨高量 + 呼吸
+                // 留白的范围内），涨完就跟着推上去——**不看 scrollMode**。
+                // 以前只有 autoScrolling 才 pin，她生成时随手滑一下就变
+                // browsing，输入栏再涨高就把最后一条顶住。
+                // 诊断：她在上面看旧消息（超过这个范围）就不推。
+                let growTotal = max(0, live - composerShrink.committed)
+                    + composerShrink.absorbed
+                let wasNearBottomForGrow = isWithinBottom(
+                    growTotal + ChatRowMetrics.bottomBreathingRoom)
                 // [长高要把吸收还回去] 输入栏长回到吸收之前的高度以上时，
                 // 之前从 inset 里扣掉的那段必须还回来，否则最后一条消息会被
                 // 长高的输入栏压住一截。
@@ -5410,8 +5499,12 @@ extension CollectionViewMessageListV3 {
                     baseBottomInset += delta
                     composerLiveExtra = targetExtra
                     if wasPlainGrow { cv.contentInset.bottom = baseBottomInset }
-                    AppLogger(category: "ScrollDiag").info("[ScrollDiag][composerLiveGrow] delta=\(String(format: "%+.1f", delta)) live=\(String(format: "%.1f", live)) committed=\(String(format: "%.1f", composerShrink.committed)) extra=\(String(format: "%.1f", targetExtra)) base=\(String(format: "%.1f", baseBottomInset))")
-                    if scrollMode == .autoScrolling { scrollToBottomNow(animated: false, smooth: glideSmallStep(in: cv)) }
+                    AppLogger(category: "ScrollDiag").info("[ScrollDiag][composerLiveGrow] delta=\(String(format: "%+.1f", delta)) live=\(String(format: "%.1f", live)) committed=\(String(format: "%.1f", composerShrink.committed)) extra=\(String(format: "%.1f", targetExtra)) base=\(String(format: "%.1f", baseBottomInset)) near=\(wasNearBottomForGrow ? 1 : 0)")
+                    if wasNearBottomForGrow {
+                        // 她本来就在底部附近：跟着推，和 scrollMode 无关。
+                        if scrollMode != .autoScrolling { scrollMode = .autoScrolling }
+                        scrollToBottomNow(animated: false, smooth: glideSmallStep(in: cv))
+                    }
                 }
                 return
             }

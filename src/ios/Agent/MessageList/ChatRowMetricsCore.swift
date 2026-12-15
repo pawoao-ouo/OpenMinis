@@ -399,6 +399,15 @@ enum ChatRowMetricsCore {
             return take
         }
 
+        /// [吸收不许超过来源] 吸收量的合法上限：输入栏真正让出来的那段
+        /// （committed - live）。超过它就是把别的高度也吃掉了——比如底部
+        /// 呼吸留白、或者上一轮没落定的吸收。返回超出的部分，调用方据此
+        /// 打日志 / 退回。
+        func absorbedOverflow(live: CGFloat) -> CGFloat {
+            guard live > 0 else { return 0 }
+            return max(0, absorbed - max(0, committed - live))
+        }
+
         /// [发送落定] 发送这一下把整个未落定的收缩一次性吃进 inset。
         ///
         /// 等 380ms 去抖提交就是两段落位：先被新行吃掉一段、提交时 inset 再掉一段。

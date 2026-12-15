@@ -1224,6 +1224,16 @@ struct AIChatView: View {
             let d = max(0.1, min(raw ?? 0.25, 0.6))
             keyboardAnimDuration = d
             keyboardAnim = .easeInOut(duration: d)
+            // [composer-one-line 12-15] 键盘收起后焦点必须同步回未聚焦，输入栏
+            // 才能回到一行。以前只靠 textViewDidEndEditing 那条路，某些收起
+            // 方式（外接键盘断开、系统手势）收不到，inputFocused 停在 true，
+            // 输入栏就一直两行顶着最后一条气泡。
+            if GCKeyboard.coalesced == nil,
+               let end = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
+               end.minY >= UIScreen.main.bounds.height - 1,
+               inputFocused {
+                inputFocused = false
+            }
         }
         .onReceive(NotificationCenter.default.publisher(for: MarkdownImageTapRouter.tappedNotification)) { note in
             handleMarkdownImageTap(note)
@@ -1887,7 +1897,8 @@ struct AIChatView: View {
                 // from "explicitly set OFF" (NSNumber(false) → respect).
                 // Existing length-based skip is still applied so very long
                 // replies still don't trigger the auto-focus.
-                let autoFocusEnabled = (UserDefaults.standard.object(forKey: "chat.autoFocusAfterReply") as? Bool) ?? true
+                // [composer-one-line 12-15] 默认关：她没碰输入栏就不许自己涨成两行。
+                let autoFocusEnabled = (UserDefaults.standard.object(forKey: "chat.autoFocusAfterReply") as? Bool) ?? false
                 guard autoFocusEnabled else { return }
                 // [T-ios-retry-keyboard] Don't treat the end of a RETRIED turn
                 // as "a reply arrived".

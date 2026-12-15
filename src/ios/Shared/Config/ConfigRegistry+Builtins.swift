@@ -1093,16 +1093,18 @@ extension ConfigRegistry {
         // bottom bar tabs (c02568f), so nothing reads `fabOnLeft` any more.
         // The registration stayed behind and made `minis-config` advertise a
         // switch that changed nothing. Removed rather than rewired.
-        // [T-keyboard-auto-pop default flip] On by default — most users
-        // want the input ready for a follow-up immediately after the
-        // reply lands; turn off if you prefer to read the response first.
+        // [T-keyboard-auto-pop default flip] Off by default.
+        //
+        // [composer-one-line 12-15 醒醒] 她没碰输入栏就不许涨：自动聚焦会
+        // 让输入栏自己从一行变成两行，盖住最后一条气泡。默认关掉；显式
+        // 打开的仍按原来的 1.5 秒逻辑走。
         // Mirrors the Settings → Chat toggle in ContentView.
         r.register(AppStorageBoolField(
             path: "chat.autoFocusAfterReply",
             displayName: "Auto-focus input after reply",
             description: "When ON, the keyboard pops up automatically ~1.5s after the model finishes a reply so the input is ready for a follow-up. Turn OFF if you prefer to read the response without an unexpected keyboard.",
             userDefaultsKey: "chat.autoFocusAfterReply",
-            defaultValue: true
+            defaultValue: false
         ))
         // Chat font sizes — both axes route through FontSettings.shared
         // so the @Published setter fires (writes UserDefaults, posts
