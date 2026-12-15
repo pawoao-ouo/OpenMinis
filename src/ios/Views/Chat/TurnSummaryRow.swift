@@ -62,14 +62,20 @@ enum TurnSummarySegments {
         return parts.joined(separator: "、")
     }
 
-    /// Text shown in the summary row: AI summary when present, a working
-    /// indicator while the turn is live, deterministic fallback otherwise.
-    /// The turn-end hook guarantees `turnSummary` is written at turn end (AI
-    /// text on success, fallback on failure), so nil + !isWorking always has
-    /// a fallback — the row never sticks on the working text.
+    /// Text shown in the summary row: AI summary when present, tool
+    /// descriptions while the turn is live, deterministic fallback otherwise.
+    ///
+    /// [no-thinking-text 12-15] 思考状态只在输入栏显示，聊天区一个「思考中」
+    /// 都不许出现。以前这里 isWorking 时直接返回 AppLocalized("Thinking…")，
+    /// 输入栏上线后它就是漏删的一处。现在工作中只显示工具说明（外壳命令、
+    /// 浏览器动作…），纯思考阶段没有可写的就留空——行本身（图标/箭头/点开
+    /// 详情/47pt 高度账）一个都不动，它仍是思考/工具详情的入口。
     static func rowText(message: ChatMessage, memberBlocks: [AssistantBlock], isWorking: Bool) -> String {
         if let s = message.turnSummary, !s.isEmpty { return s }
-        if isWorking { return AppLocalized("Thinking…") }
+        if isWorking {
+            let parts = memberBlocks.map { $0.toolDescription }.filter { !$0.isEmpty }
+            return parts.joined(separator: "、")
+        }
         return fallbackSummary(for: memberBlocks)
     }
 }

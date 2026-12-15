@@ -3359,7 +3359,16 @@ struct AIChatView: View {
         // collapseComposerIfResting 的 guard 从源头拦住，不在这里兜底。
         // 两条路都拦会让 composerCollapsed 停在 true 而实际渲染两行，
         // 收起态的圆角/内边距就全错位了 —— 状态和显示必须一致。
-        // [fixed-key 12-06] 永远走上游那套两行骨架：输入框独占上排，键在下排。
+        // [composer-one-line 12-15 醒醒] 没使用输入栏时一行，输入文字/使用时
+        // 两行。两行骨架（输入框独占上排、键在下排）原样保留，只在空闲时把
+        // 键行和占位合成一行。
+        //
+        // 切换不许按键跳动：单行和两行的键行用同一套内边距（水平 12、底部
+        // 10），输入栏贴底生长，所以 [+][猫头][主键] 的屏幕位置一格都不动，
+        // 只有中间那行占位/文字让出上方一条给输入框。
+        if isComposerIdle {
+            return AnyView(idleComposerRow)
+        }
         let rows = VStack(spacing: 5) {
             inputFieldOrWaveform
             // [voice-inline 11-23] 语音态整条换掉下排键行，上排不动。
@@ -3372,6 +3381,63 @@ struct AIChatView: View {
             }
         }
         return AnyView(rows)
+    }
+
+    /// [composer-one-line 12-15 醒醒] 空闲：一行 `[+][占位/思考猫头][猫头][主键]`。
+    ///
+    /// 判定只看「用没用输入栏」：没焦点、没字、没附件、没贴纸、没在编辑、
+    /// 没开语音、托盘关着。生成中也是空闲（她在看，不占栏），中间显示
+    /// 三只呼吸猫头，生成结束恢复占位人设名。
+    private var isComposerIdle: Bool {
+        !inputFocused
+            && !hasComposerText
+            && vm.attachments.isEmpty
+            && vm.loadingVideoCount == 0
+            && !(vm.pendingSticker != nil && !hidePendingStickerRow)
+            && vm.editingMessageIndex == nil
+            && !voiceInputActive
+            && !showStickerPanel
+            && speechManager.state != .recording
+    }
+
+    /// 单行态占位文案：用她的人设名，跟两行态的占位同一个人。
+    private var idleComposerPlaceholder: String {
+        let name = soulName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.isEmpty ? AppLocalized("发消息…") : AppLocalized("发消息给 \(name)…")
+    }
+
+    private var idleComposerRow: some View {
+        HStack(spacing: 7) {
+            plusKey
+            Button {
+                // 点占位区 = 展开两行并聚焦，跟点整条胶囊一样。
+                inputFocused = true
+            } label: {
+                HStack(spacing: 6) {
+                    if showsInputBarTypingDots {
+                        // [thinking-cats 12-15 醒醒] 思考指示不用文字：单行
+                        // 输入栏加载时，中间三只实心猫头居中，呼吸灯一样轮流亮。
+                        Spacer(minLength: 0)
+                        CatThinkingHeads()
+                        Spacer(minLength: 0)
+                    } else {
+                        Text(idleComposerPlaceholder)
+                            .font(ChatFont.font(15))
+                            .foregroundStyle(ChatColors.tertiaryText)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                    }
+                }
+                .frame(height: 35)
+                .padding(.horizontal, 4)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            stickerKey
+            sendPauseKey
+        }
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
     }
 
     /// [liquid-collapsed 11-23] 收起态那一行：`[+][占位][猫头][主键]`。
@@ -3987,8 +4053,8 @@ struct AIChatView: View {
                 field.fixedSize(horizontal: false, vertical: true)
             }
         }
-        // [thinking-shimmer 12-04] 等待态改成一行带微光的「思考中…」
-        // （ThinkingShimmerLabel）。调研见 AssistantBlockView 里那段注释。
+        // [thinking-cats 12-15 醒醒] 等待态不再写文字：不摆「思考中…」，
+        // 只摆三只呼吸猫头（CatThinkingHeads），位置就在占位符那一格。
         // An overlay, not a layout sibling: it never moves the text
         // or the keys, and it never eats taps (allowsHitTesting false — the
         // tap-to-focus catcher underneath keeps working). Flush at the
@@ -3996,11 +4062,11 @@ struct AIChatView: View {
         // (textContainerInset and lineFragmentPadding are both zero).
         .overlay(alignment: .topLeading) {
             if showsInputBarTypingDots {
-                ThinkingShimmerLabel()
+                // [thinking-cats 12-15 醒醒] 两行态也用同一组呼吸猫头，不再
+                // 写任何「思考中」文字。位置贴占位符原来的左上角，不挪文字、
+                // 不吃点击。
+                CatThinkingHeads()
                     .allowsHitTesting(false)
-                    // [thinking-shimmer 12-05] 不再做 0.34 秒淡出：占位符是硬切的，
-                    // 淡出那 0.34 秒里它已经回来，两行字叠在一起（醒醒录屏 9.2s）。
-                    // 两个标签同一个槽位，就一起硬切。
             }
         }
         // [T-composer-upstream 11-10] 内边距照上游:左右 16、上 topPadding、
@@ -5523,6 +5589,46 @@ private struct PrimaryPressStyle: ButtonStyle {
         configuration.label
             .scaleEffect(configuration.isPressed ? 0.86 : 1)
             .animation(.spring(response: 0.26, dampingFraction: 0.6), value: configuration.isPressed)
+    }
+}
+
+/// [thinking-cats 12-15 醒醒] 输入栏等待态：中间三只实心猫头，呼吸灯一样
+/// 轮流亮。
+///
+/// 她定的：思考指示不用文字；单行输入栏加载时，中间三只实心猫头居中。
+/// 猫头用 UI 库 01 号实心猫头（`CatHeadShape`，只有一对眼睛），颜色走主题
+/// 变量，亮暗只靠透明度呼吸——不加任何小点、条子之类的装饰。
+struct CatThinkingHeads: View {
+    var size: CGFloat = 16
+    var spacing: CGFloat = 8
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var levels: [Double] = [0.28, 0.28, 0.28]
+
+    var body: some View {
+        HStack(spacing: spacing) {
+            ForEach(0..<3, id: \.self) { i in
+                CatHeadShape()
+                    .fill(ChatColors.secondaryText)
+                    .frame(width: size, height: size)
+                    .opacity(levels[i])
+            }
+        }
+        .onAppear {
+            guard !reduceMotion else {
+                levels = [0.85, 0.85, 0.85]
+                return
+            }
+            for i in 0..<3 {
+                withAnimation(
+                    .easeInOut(duration: 0.9)
+                        .repeatForever(autoreverses: true)
+                        .delay(Double(i) * 0.3)
+                ) {
+                    levels[i] = 1.0
+                }
+            }
+        }
+        .accessibilityLabel(Text("Thinking…"))
     }
 }
 

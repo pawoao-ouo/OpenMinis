@@ -7149,7 +7149,7 @@
         }
       }
     },
-"API key is stored securely in the iOS Keychain.": {
+    "API key is stored securely in the iOS Keychain.": {
       "localizations": {
         "de": {
           "stringUnit": {
@@ -151618,6 +151618,65 @@
           "stringUnit": {
             "state": "translated",
             "value": "供應商 %@ 已停用，這個模型用不了。去設定裡打開，或換一個模型繼續。"
+          }
+        }
+      }
+    },
+    "发消息给 %@…": {
+      "extractionState": "manual",
+      "localizations": {
+        "de": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Nachricht an %@…"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Message %@…"
+          }
+        },
+        "es": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Escribe a %@…"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Écrire à %@…"
+          }
+        },
+        "ja": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@ にメッセージ…"
+          }
+        },
+        "ko": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "%@에게 메시지…"
+          }
+        },
+        "ru": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Сообщение %@…"
+          }
+        },
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "发消息给 %@…"
+          }
+        },
+        "zh-Hant": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "傳訊息給 %@…"
           }
         }
       }

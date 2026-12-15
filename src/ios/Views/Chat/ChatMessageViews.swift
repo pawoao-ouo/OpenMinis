@@ -351,7 +351,7 @@ struct ChatMessageRow: View {
     /// today — the live suppression is BridgedAssistantFooterV3; kept so the
     /// non-V3 row path can suppress the same way if it ever renders the
     /// active assistant row.
-    var suppressTypingIndicator: Bool = false
+
     var commandStartTime: Date?
     var onStop: (() -> Void)?
     var onRetry: (() -> Void)?
@@ -823,14 +823,8 @@ struct ChatMessageRow: View {
                 }
             }
 
-            // Typing indicator — "request out, nothing back yet", evaluated per
-            // ROUND. See `ChatMessage.shouldShowTypingIndicator`.
-            // [batch28] Suppressed for the row the header owns — the header
-            // shows the dots instead, so the indicator never shows twice.
-            if isActiveMessage && message.shouldShowTypingIndicator && !suppressTypingIndicator {
-                TypingIndicator(personaId: sessionPersonaId)
-            }
-
+            // [no-thinking-text 12-15] 聊天区不再画任何思考指示，思考状态只在
+            // 输入栏显示。这里原来是 TypingIndicator 那一行。
             // Inline error + retry
             if let error = message.error {
                 inlineError(error)
@@ -1107,11 +1101,6 @@ struct ChatMessageRow: View {
         .clipShape(RoundedRectangle(cornerRadius: 12))
     }
 
-    // [T-ios-typing-indicator-scope] The local `hasVisibleContent` that used to
-    // live here is gone: the typing indicator's predicate now has exactly one
-    // definition, `ChatMessage.shouldShowTypingIndicator`. Keeping a private
-    // copy per view is what let the four call sites drift apart in the first
-    // place.
 }
 
 

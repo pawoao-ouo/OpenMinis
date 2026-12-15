@@ -468,7 +468,7 @@ private struct BridgedAssistantBlockV3: View {
     }
 }
 
-/// Footer: typing indicator, error, resume banner, token usage.
+/// Footer: retry marker, error, resume banner, token usage.
 /// V3: No GeometryReader. Sheet moved to zero-size overlay to prevent
 /// inflated self-sizing from sheet-capable view modifiers.
 private struct BridgedAssistantFooterV3: View {
@@ -476,10 +476,6 @@ private struct BridgedAssistantFooterV3: View {
     @ObservedObject var bridge: CellStateBridgeV2
     @ObservedObject private var fontSettings = FontSettings.shared
     var maxWidth: CGFloat
-    /// [batch28] True when the input bar owns the typing state for this row
-    /// (it shows the dots instead). Set by configureCell from the same
-    /// predicate the input bar uses, so the indicator never shows twice.
-    var suppressTypingIndicator: Bool = false
     /// [T-retry-log-sheet] 这一行读哪个会话的重试记录（黄标 + 明细面板）。
     var retryLogKey: String = ""
     @ObservedObject private var retryLog = RetryLogStore.shared
@@ -487,11 +483,11 @@ private struct BridgedAssistantFooterV3: View {
 
     // showUsage and usageContentVisible are on bridge, toggled by double-tap on block cells.
 
-    /// [T-ios-typing-indicator-scope] Single source of truth on `ChatMessage`
-    /// — see `shouldShowTypingIndicator` for the per-round semantics.
-    /// [batch28] Suppressed when the input bar owns the state for this row.
-    private var showsTypingIndicator: Bool {
-        bridge.isActiveMessage && message.shouldShowTypingIndicator && !suppressTypingIndicator
+    /// [no-thinking-text 12-15] 聊天区的 ThinkingIndicator 整段删掉了：
+    /// 思考状态只在输入栏显示。这里留下的是重试黄标（重试进行中单独渲染，
+    /// 照样出现、照样能点开明细）。
+    private var showsRetryMarker: Bool {
+        retryLog.isRetrying(key: retryLogKey)
     }
 
     /// True when any of the footer's conditional sections will actually
@@ -499,25 +495,20 @@ private struct BridgedAssistantFooterV3: View {
     /// doesn't insert a phantom 4pt gap between the last assistant block
     /// and the next user message.
     private var hasFooterContent: Bool {
-        let showTyping = showsTypingIndicator
-        let showError = message.error != nil
-        let showResume = bridge.canResume && message.error == nil
-        let showUsageRow = message.streamInterruptCount > 0 || bridge.showUsage
-        return showTyping || showError || showResume || showUsageRow
+        showsRetryMarker
+            || message.error != nil
+            || (bridge.canResume && message.error == nil)
+            || message.streamInterruptCount > 0 || bridge.showUsage
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            // Typing indicator — "request out, nothing back yet", evaluated per
-            // ROUND. See `ChatMessage.shouldShowTypingIndicator`.
-            if showsTypingIndicator {
-                // [T-retry-log-sheet] 黄标只在重试进行中出现，和指示器同一行，
-                // 不额外增高。
+            // [T-retry-log-sheet] 重试黄标：重试进行中单独占一行，不挂任何
+            // 思考指示（那个只在输入栏）。
+            if showsRetryMarker {
                 HStack(spacing: 6) {
-                    if retryLog.isRetrying(key: retryLogKey) {
-                        RetryMarkerButton { showRetryLog = true }
-                    }
-                    TypingIndicator(personaId: bridge.sessionPersonaId)
+                    RetryMarkerButton { showRetryLog = true }
+                    Spacer(minLength: 0)
                 }
             }
 
@@ -1588,7 +1579,6 @@ extension CollectionViewMessageListV3 {
                         message: message,
                         bridge: bridge,
                         maxWidth: width,
-                        suppressTypingIndicator: Self.inputBarOwnsTypingState(for: message, in: messages, isProcessing: vm.isProcessing),
                         retryLogKey: vm.retryLogKey
                     )
                     .transaction { $0.disablesAnimations = true }
@@ -1796,20 +1786,6 @@ extension CollectionViewMessageListV3 {
 
         // MARK: - Bridge Updates
 
-        /// [batch28] The input bar owns the typing state for this message exactly
-        /// when it is the last real (non-Q&A) message, an assistant row whose
-        /// `shouldShowTypingIndicator` is true, and the agent loop is running.
-        /// Mirrors `showsInputBarTypingDots` in AIChatView — same predicate, so the
-        /// input-bar dots and the footer indicator never show for the same row.
-        private static func inputBarOwnsTypingState(for message: ChatMessage, in messages: [ChatMessage], isProcessing: Bool) -> Bool {
-            guard isProcessing,
-                  message.role == .assistant,
-                  message.shouldShowTypingIndicator,
-                  message.id == messages.last(where: { !$0.isQABubble })?.id
-            else { return false }
-            return true
-        }
-
         private func updateBridge(_ bridge: CellStateBridgeV2, message: ChatMessage, in messages: [ChatMessage],
                                   isInitialBridgeSetup: Bool = false) {
             guard let vm else { return }
@@ -1844,7 +1820,8 @@ extension CollectionViewMessageListV3 {
             // the first block lands, so the previous call's shape is the only
             // valid baseline.
             let beforeShape = lastFooterShapeByMessage[message.id]
-                ?? FooterHeightShape(bridge: bridge, message: message)
+                ?? FooterHeightShape(bridge: bridge, message: message,
+                                     retryMarker: RetryLogStore.shared.isRetrying(key: vm.retryLogKey))
 
             bridge.isActiveMessage = isActive
             bridge.sessionPersonaId = vm.sessionPersonaId
@@ -2023,14 +2000,14 @@ extension CollectionViewMessageListV3 {
             // into `cellForItem` mid-apply is a re-entrancy hazard for no gain —
             // a new bridge's cell is being configured from scratch anyway, so
             // `applyContentConfiguration` has already cleared its cache.
-            let afterShape = FooterHeightShape(bridge: bridge, message: message)
+            let retryActive = RetryLogStore.shared.isRetrying(key: vm.retryLogKey)
+            let afterShape = FooterHeightShape(bridge: bridge, message: message, retryMarker: retryActive)
             lastFooterShapeByMessage[message.id] = afterShape
             if !isInitialBridgeSetup, afterShape != beforeShape {
                 invalidateFooterHeightCaches(messageId: message.id)
                 AppLogger(category: "BottomGapDiag").info(
                     "[BottomGapDiag][footer-shape] msg=\(message.id.uuidString.prefix(8)) changed "
-                    + "active=\(beforeShape.isActiveMessage)→\(afterShape.isActiveMessage) "
-                    + "typing=\(beforeShape.showsTypingIndicator)→\(afterShape.showsTypingIndicator) "
+                    + "retryMarker=\(beforeShape.hasRetryMarker)→\(afterShape.hasRetryMarker) "
                     + "— footer height caches dropped")
             }
 
@@ -2060,37 +2037,27 @@ extension CollectionViewMessageListV3 {
             }
         }
 
-        /// [T-ios-plaf-cache-footer-staleness] The bridge fields that decide
-        /// whether a footer row is rendered at all, reduced to the booleans the
-        /// footer body actually branches on (see `hasFooterContent`).
+        /// [T-ios-plaf-cache-footer-staleness] The fields that decide whether
+        /// a footer row is rendered at all, reduced to the booleans the footer
+        /// body actually branches on (see `hasFooterContent`).
+        ///
+        /// [no-thinking-text 12-15] `showsTypingIndicator` gone — the footer no
+        /// longer draws any thinking indicator, so its height must not follow
+        /// that state either. Retry yellow marker is its own row now, tracked
+        /// here so its appear/disappear still drops the cached height.
         private struct FooterHeightShape: Equatable {
-            let isActiveMessage: Bool
             let canResume: Bool
             let showUsage: Bool
             let hasRetryRow: Bool
-            // [T-ios-first-block-footer-gap] The typing indicator's OTHER
-            // input. This shape once tracked only `isActiveMessage`, so when
-            // the indicator stopped being drawn the shape still compared EQUAL,
-            // the cache was not dropped, and the footer kept the ~48pt height
-            // it had measured while the indicator was on screen — a footer
-            // occupying indicator-sized space with nothing in it, i.e. the
-            // blank strip users reported.
-            //
-            // [T-ios-typing-indicator-scope] Now tracks the rendered predicate
-            // itself rather than its ingredients. It toggles both ways within a
-            // turn (each tool round: waiting -> producing -> waiting), and the
-            // footer's height must follow every one of those edges.
-            let showsTypingIndicator: Bool
+            let hasRetryMarker: Bool
 
-            init(bridge: CellStateBridgeV2, message: ChatMessage) {
-                isActiveMessage = bridge.isActiveMessage
+            init(bridge: CellStateBridgeV2, message: ChatMessage, retryMarker: Bool) {
                 canResume = bridge.canResume
                 showUsage = bridge.showUsage
                 // Zero/non-zero only — see the note in updateBridge about the
                 // per-second countdown tick.
                 hasRetryRow = bridge.autoRetryAttempt != 0
-                showsTypingIndicator = bridge.isActiveMessage
-                    && message.shouldShowTypingIndicator
+                hasRetryMarker = retryMarker
             }
         }
 
@@ -3526,6 +3493,7 @@ extension CollectionViewMessageListV3 {
                     // / typing indicator keep the full itemSpacing (user report
                     // 2026-07-21). Mirrors BridgedAssistantFooterV3's sections.
                     var footerProminent = false
+                    var footerHasContent = false
                     if case .assistantFooter(let footerMsgId) = item {
                         let footerMsg = messageIndex[footerMsgId].flatMap {
                             $0 < messages.count ? messages[$0] : nil
@@ -3550,15 +3518,14 @@ extension CollectionViewMessageListV3 {
                         // actually shrank and `stale-height held=48 needs=22`
                         // kept firing.
                         //
-                        // [T-ios-typing-indicator-scope] Same single source of
-                        // truth the view uses, so the seeded height and the
-                        // rendered row can never disagree.
-                        let isActive = isLastMsg && vm.isProcessing
-                            && (footerMsg?.shouldShowTypingIndicator ?? false)
+                        // [no-thinking-text 12-15] 种子只看重试 / 错误 / 继续 /
+                        // 用量——思考指示已经不在聊天区，footer 的高度账不能再
+                        // 跟着它走（否则它不画了还占着 48pt，就是一条空白带）。
+                        let hasRetryMarker = RetryLogStore.shared.isRetrying(key: vm.retryLogKey)
                         let hasUsage = (footerMsg?.streamInterruptCount ?? 0) > 0
                             || (cellBridges[footerMsgId]?.showUsage == true)
-                        let footerHasContent = hasError || showsResume || isActive || hasUsage
-                        footerProminent = hasError || showsResume || isActive
+                        footerHasContent = hasError || showsResume || hasRetryMarker || hasUsage
+                        footerProminent = hasError || showsResume
                         // [T-bubble-stick 12-07 醒醒] 空 footer 是零高，它自己的
                         // 间距本来就不加；如果上一块还按 hug 把 block→footer 的
                         // 间距也吃掉，下一条消息就会直接黏在气泡上（916 偶尔黏
@@ -3646,7 +3613,8 @@ extension CollectionViewMessageListV3 {
                         // closer to the real height keeps the first-display
                         // correction (and its scroll shift) small.
                         // (footerProminent computed above, pre-guard.)
-                        layout.setEstimatedHeight(footerProminent ? 48 : 4, at: i)
+                        // 黄标单独一行约 22pt；banner（错误/继续）才按 48 算。
+                        layout.setEstimatedHeight(footerProminent ? 48 : (footerHasContent ? 24 : 4), at: i)
                         #if DEBUG
                         // [BottomGapDiag] The footer is the item DIRECTLY BELOW
                         // the last block of the live assistant turn — i.e.
@@ -3669,7 +3637,7 @@ extension CollectionViewMessageListV3 {
                         // real height the layout already holds, so the estimate
                         // can be compared against the truth.
                         AppLogger(category: "BottomGapDiag").info(
-                            "[BottomGapDiag][footer] idx=\(i) seeded=\(footerProminent ? 48 : 4) "
+                            "[BottomGapDiag][footer] idx=\(i) seeded=\(footerProminent ? 48 : (footerHasContent ? 24 : 4)) "
                             + "prominent=\(footerProminent) isProcessing=\(vm.isProcessing) "
                             + "cached=\(layout.cachedHeight(at: i).map { String(format: "%.1f", $0) } ?? "-") "
                             + "precalc=\(layout.precalcHeight(at: i).map { String(format: "%.1f", $0) } ?? "-")")
