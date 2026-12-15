@@ -344,13 +344,8 @@ private struct PreviewContentSizeKey: PreferenceKey {
 struct ChatMessageRow: View {
     @ObservedObject var message: ChatMessage
     @ObservedObject private var appearanceStudio = AppearanceStudio.shared
-    /// Only the actively streaming message needs vm access (for typing indicator & stop button).
+    /// Only the actively streaming message needs vm access (stop button).
     let isActiveMessage: Bool
-    /// [batch28] Suppress the footer typing indicator for the row the header
-    /// owns (the header shows the dots instead). No live caller passes true
-    /// today — the live suppression is BridgedAssistantFooterV3; kept so the
-    /// non-V3 row path can suppress the same way if it ever renders the
-    /// active assistant row.
 
     var commandStartTime: Date?
     var onStop: (() -> Void)?

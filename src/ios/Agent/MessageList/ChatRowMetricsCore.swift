@@ -236,6 +236,73 @@ enum ChatRowMetricsCore {
         stickerDisplaySize(pixelSize: pixelSize).height + gap
     }
 
+    // MARK: - 输入栏思考猫头（三只呼吸）
+
+    /// 她 2026-12-15 对过小样的那一组数字，原样照搬，不许自己改。
+    /// 渲染层和 CI 断言读同一份，别再出现「实现一套、小样一套」。
+    enum CatThinkingBreath {
+        /// 每只猫头边长。
+        static let headSize: CGFloat = 30
+        /// 三只之间的间距。
+        static let spacing: CGFloat = 14
+        /// 一个完整呼吸循环的时长（秒）。不是「来回」的半程。
+        static let cycle: Double = 1.35
+        /// 第二只 / 第三只的启动延迟（秒）。
+        static let delays: [Double] = [0, 0.18, 0.36]
+        /// 最亮出现在一个循环的 45% 处。
+        static let peakAt: Double = 0.45
+        /// 最暗：透明度 0.2、缩放 0.84、下沉 1pt。
+        static let darkOpacity: Double = 0.2
+        static let darkScale: CGFloat = 0.84
+        static let darkOffsetY: CGFloat = 1
+        /// 最亮：透明度 1、缩放 1.08、上抬 2pt。
+        static let brightOpacity: Double = 1.0
+        static let brightScale: CGFloat = 1.08
+        static let brightOffsetY: CGFloat = -2
+        /// 减弱动态效果时的静止透明度。
+        static let staticOpacity: Double = 0.85
+        /// 缩放中心（相对猫头矩形）——她定在眼睛略下的位置。
+        static let scaleAnchorX: CGFloat = 0.5
+        static let scaleAnchorY: CGFloat = 0.62
+
+        /// 第 index 只猫头在 elapsed 秒时的循环相位（0…1，0 = 最暗起点）。
+        static func phase(elapsed: Double, index: Int) -> Double {
+            let i = min(max(index, 0), delays.count - 1)
+            var t = (elapsed - delays[i]).truncatingRemainder(dividingBy: cycle)
+            if t < 0 { t += cycle }
+            return t / cycle
+        }
+
+        /// 相位 → 呼吸强度（0 最暗，1 最亮）。0 → 0.45 用 ease-in-out 升到 1，
+        /// 0.45 → 1 再 ease-in-out 落回 0。整条曲线在 1.35 秒里只走一趟，
+        /// 不是 autoreverses 那种两倍周期。
+        static func value(at phase: Double) -> Double {
+            let p = min(max(phase, 0), 1)
+            if p <= peakAt {
+                return easeInOut(p / peakAt)
+            }
+            return easeInOut((1 - p) / (1 - peakAt))
+        }
+
+        /// 标准 ease-in-out（smoothstep）。
+        static func easeInOut(_ x: Double) -> Double {
+            let t = min(max(x, 0), 1)
+            return t * t * (3 - 2 * t)
+        }
+
+        static func opacity(_ v: Double) -> Double {
+            darkOpacity + (brightOpacity - darkOpacity) * v
+        }
+
+        static func scale(_ v: Double) -> CGFloat {
+            darkScale + (brightScale - darkScale) * CGFloat(v)
+        }
+
+        static func offsetY(_ v: Double) -> CGFloat {
+            darkOffsetY + (brightOffsetY - darkOffsetY) * CGFloat(v)
+        }
+    }
+
     // MARK: - 固定高度行的地板
 
     /// 回合摘要行允许的最小高度：真实 47（图标 21 + 上下 8 + 底 10），

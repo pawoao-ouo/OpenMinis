@@ -33,6 +33,12 @@ struct ChatRowMetricsTests {
         else { print("  FAIL \(name) — expected \(b), got \(a)"); failures += 1 }
     }
 
+    /// 呼吸参数是秒和透明度，走 Double（CGFloat 版只认 CGFloat）。
+    static func checkEq(_ name: String, _ a: Double, _ b: Double, tol: Double = 0.001) {
+        if abs(a - b) <= tol { print("  OK \(name)") }
+        else { print("  FAIL \(name) — expected \(b), got \(a)"); failures += 1 }
+    }
+
     // iPhone 竖屏的典型值：屏宽 390，cell 左右各 16，头像 32 + 间距 8，
     // 气泡内边距助手 12 / 我的 14。
     static let W: CGFloat = 390
@@ -326,7 +332,44 @@ struct ChatRowMetricsTests {
         checkEq("实时仍矮时按窗口",
                 ChatRowMetricsCore.effectiveAbsorbed(absorbed: 57, committed: 115, live: 90), 25)
 
-        // [16] CoreText 真排一遍，对照单行 / 三行中文的种子
+        // [16] 输入栏三只呼吸猫头：她过过小样的数字，一个都不许飘
+        print("\n[16] 思考猫头呼吸参数")
+        typealias Breath = ChatRowMetricsCore.CatThinkingBreath
+        checkEq("每只 30pt", Breath.headSize, 30)
+        checkEq("间距 14", Breath.spacing, 14)
+        checkEq("完整循环 1.35 秒（不是来回 0.9）", Breath.cycle, 1.35)
+        checkEq("第二只延迟 0.18", Breath.delays[1], 0.18)
+        checkEq("第三只延迟 0.36", Breath.delays[2], 0.36)
+        checkEq("最亮在循环 45% 处", Breath.peakAt, 0.45)
+        checkEq("最暗透明度 0.2", Breath.darkOpacity, 0.2)
+        checkEq("最亮透明度 1", Breath.brightOpacity, 1.0)
+        checkEq("最暗缩放 0.84", Breath.darkScale, 0.84)
+        checkEq("最亮缩放 1.08", Breath.brightScale, 1.08)
+        checkEq("最暗下沉 1pt", Breath.darkOffsetY, 1)
+        checkEq("最亮上抬 2pt", Breath.brightOffsetY, -2)
+        checkEq("静止透明度 0.85", Breath.staticOpacity, 0.85)
+        checkEq("缩放中心 x 50%", Breath.scaleAnchorX, 0.5)
+        checkEq("缩放中心 y 62%", Breath.scaleAnchorY, 0.62)
+        // 相位：0 秒 = 起点；一整圈回到起点；延迟正好对上
+        check("0 秒相位为 0", abs(Breath.phase(elapsed: 0, index: 0)) < 1e-9)
+        check("1.35 秒回到起点", abs(Breath.phase(elapsed: Breath.cycle, index: 0)) < 1e-9)
+        check("第二只 0.18 秒刚起步", abs(Breath.phase(elapsed: 0.18, index: 1)) < 1e-9)
+        check("第三只 0.36 秒刚起步", abs(Breath.phase(elapsed: 0.36, index: 2)) < 1e-9)
+        // 呼吸值：0 → 0.45 升到 1，0.45 → 1 落回 0，全程只走一趟
+        checkEq("起点最暗", Breath.value(at: 0), 0)
+        checkEq("45% 最亮", Breath.value(at: 0.45), 1)
+        check("结束回到最暗", abs(Breath.value(at: 1)) < 1e-9)
+        checkEq("半程值 0.5（smoothstep 对称）", Breath.value(at: 0.225), 0.5)
+        check("上升单调", Breath.value(at: 0.3) > Breath.value(at: 0.2))
+        check("回落单调", Breath.value(at: 0.7) < Breath.value(at: 0.6))
+        checkEq("最暗透明度就是 0.2", Breath.opacity(0), 0.2)
+        checkEq("最亮透明度就是 1", Breath.opacity(1), 1.0)
+        checkEq("最暗缩放就是 0.84", Breath.scale(0), 0.84)
+        checkEq("最亮缩放就是 1.08", Breath.scale(1), 1.08)
+        checkEq("最暗位移 +1", Breath.offsetY(0), 1)
+        checkEq("最亮位移 -2", Breath.offsetY(1), -2)
+
+        // [17] CoreText 真排一遍，对照单行 / 三行中文的种子
         //
         // 前面几条都是算式自洽；这一条真的拿系统字体排一遍字，把「种子」和
         // 「实测文本高度」摆在一起比。CI 跑在 macOS 上，CoreText 可用，字体

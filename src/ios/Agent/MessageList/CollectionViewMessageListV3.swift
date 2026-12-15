@@ -487,7 +487,10 @@ private struct BridgedAssistantFooterV3: View {
     /// 思考状态只在输入栏显示。这里留下的是重试黄标（重试进行中单独渲染，
     /// 照样出现、照样能点开明细）。
     private var showsRetryMarker: Bool {
-        retryLog.isRetrying(key: retryLogKey)
+        // [retry-marker-last-only 12-15] 只挂正在重试的那一条（最后一条 +
+        // 整轮在跑）。以前只判「重试进行中」，重试期间每条 AI 消息脚下都
+        // 长出一颗黄标，高度也跟着每条都按 24pt 种子算。
+        bridge.isActiveMessage && retryLog.isRetrying(key: retryLogKey)
     }
 
     /// True when any of the footer's conditional sections will actually
@@ -1821,7 +1824,7 @@ extension CollectionViewMessageListV3 {
             // valid baseline.
             let beforeShape = lastFooterShapeByMessage[message.id]
                 ?? FooterHeightShape(bridge: bridge, message: message,
-                                     retryMarker: RetryLogStore.shared.isRetrying(key: vm.retryLogKey))
+                                     retryMarker: isActive && RetryLogStore.shared.isRetrying(key: vm.retryLogKey))
 
             bridge.isActiveMessage = isActive
             bridge.sessionPersonaId = vm.sessionPersonaId
@@ -2000,7 +2003,9 @@ extension CollectionViewMessageListV3 {
             // into `cellForItem` mid-apply is a re-entrancy hazard for no gain —
             // a new bridge's cell is being configured from scratch anyway, so
             // `applyContentConfiguration` has already cleared its cache.
-            let retryActive = RetryLogStore.shared.isRetrying(key: vm.retryLogKey)
+            // [retry-marker-last-only 12-15] 黄标只挂当前正在重试的那一条：
+            // 除了「重试进行中」，还要求这条是最后一条、且整轮在跑。
+            let retryActive = isActive && RetryLogStore.shared.isRetrying(key: vm.retryLogKey)
             let afterShape = FooterHeightShape(bridge: bridge, message: message, retryMarker: retryActive)
             lastFooterShapeByMessage[message.id] = afterShape
             if !isInitialBridgeSetup, afterShape != beforeShape {
@@ -3521,7 +3526,8 @@ extension CollectionViewMessageListV3 {
                         // [no-thinking-text 12-15] 种子只看重试 / 错误 / 继续 /
                         // 用量——思考指示已经不在聊天区，footer 的高度账不能再
                         // 跟着它走（否则它不画了还占着 48pt，就是一条空白带）。
-                        let hasRetryMarker = RetryLogStore.shared.isRetrying(key: vm.retryLogKey)
+                        let hasRetryMarker = isLastMsg && vm.isProcessing
+                            && RetryLogStore.shared.isRetrying(key: vm.retryLogKey)
                         let hasUsage = (footerMsg?.streamInterruptCount ?? 0) > 0
                             || (cellBridges[footerMsgId]?.showUsage == true)
                         footerHasContent = hasError || showsResume || hasRetryMarker || hasUsage

@@ -3414,7 +3414,7 @@ struct AIChatView: View {
                 inputFocused = true
             } label: {
                 HStack(spacing: 6) {
-                    if showsInputBarTypingDots {
+                    if showsComposerThinkingCats {
                         // [thinking-cats 12-15 醒醒] 思考指示不用文字：单行
                         // 输入栏加载时，中间三只实心猫头居中，呼吸灯一样轮流亮。
                         Spacer(minLength: 0)
@@ -3946,7 +3946,7 @@ struct AIChatView: View {
             placeholder: AppLocalized("Message \(soulName) (@ to mention files)"),
             // [input-bar-typing-dots] While the dots sit in the placeholder's
             // slot, hide the placeholder itself so the two never overlap.
-            hidePlaceholder: showsInputBarTypingDots,
+            hidePlaceholder: showsComposerThinkingCats,
             onPasteImage: { image in vm.addImageAttachment(image) },
             onPasteFile: { url in vm.addFileAttachment(from: url) },
             onReturnKey: handleReturnKey,
@@ -4031,18 +4031,11 @@ struct AIChatView: View {
     /// exclusive: fixedSize asks the view for its intrinsic height, which is
     /// exactly what we're overriding once the user has resized. So the two
     /// modes are separate branches rather than modifiers stacked on one view.
-    /// [input-bar-typing-dots] The typing dots live in the input bar now, in
-    /// the placeholder's slot. Same predicate the header dots used (last real
-    /// message is an assistant row with shouldShowTypingIndicator, loop
-    /// running), plus: the field must be empty — user typing always wins, so
-    /// the moment she types a character the dots give way to her text.
-    /// composerBody is only reached on the plain text-field path (voice input
-    /// and recording return earlier), so no extra mode guards are needed here.
-    private var showsInputBarTypingDots: Bool {
-        guard vm.isProcessing, vm.inputText.isEmpty, vm.editingMessageIndex == nil else { return false }
-        guard let lastReal = vm.messages.last(where: { !$0.isQABubble }),
-              lastReal.role == .assistant, lastReal.shouldShowTypingIndicator else { return false }
-        return true
+    /// [thinking-cats 12-15 醒醒] 三只呼吸猫头陪完整轮生成：等第一个字、
+    /// 出字、跑工具都在；生成结束 / 报错 / 暂停（`isProcessing` 落回 false）
+    /// 立刻消失。她开始打字（输入框有字）就收起，把占位和光标让给输入框。
+    private var showsComposerThinkingCats: Bool {
+        vm.isProcessing && vm.inputText.isEmpty && vm.editingMessageIndex == nil
     }
 
     private func composerBody(field: PastableTextView, topPadding: CGFloat) -> some View {
@@ -4053,28 +4046,23 @@ struct AIChatView: View {
                 field.fixedSize(horizontal: false, vertical: true)
             }
         }
-        // [thinking-cats 12-15 醒醒] 等待态不再写文字：不摆「思考中…」，
-        // 只摆三只呼吸猫头（CatThinkingHeads），位置就在占位符那一格。
-        // An overlay, not a layout sibling: it never moves the text
-        // or the keys, and it never eats taps (allowsHitTesting false — the
-        // tap-to-focus catcher underneath keeps working). Flush at the
-        // field's top-leading corner — exactly where the placeholder sits
-        // (textContainerInset and lineFragmentPadding are both zero).
-        .overlay(alignment: .topLeading) {
-            if showsInputBarTypingDots {
-                // [thinking-cats 12-15 醒醒] 两行态也用同一组呼吸猫头，不再
-                // 写任何「思考中」文字。位置贴占位符原来的左上角，不挪文字、
-                // 不吃点击。
-                CatThinkingHeads()
-                    .allowsHitTesting(false)
-            }
-        }
         // [T-composer-upstream 11-10] 内边距照上游:左右 16、上 topPadding、
         // 下 10。单行胶囊时代那套 4/4 是给外层 6pt 让位用的,两行骨架下
         // 那颗外层 padding 已经没了,再留 4 文字会贴着栏边。
         .padding(.horizontal, 16)
         .padding(.top, topPadding)
         .padding(.bottom, 10)
+        // [thinking-cats 12-15 醒醒] 等待态不写任何文字，只有三只呼吸猫头。
+        // 两行态也**居中**（不许贴左上角）：overlay 挂在含内边距的整块输入区
+        // 上，水平居中就是输入栏中轴，垂直落在文字区中间。
+        // An overlay, not a layout sibling: it never moves the text or the keys,
+        // and never eats taps (allowsHitTesting false — 点一下照样聚焦)。
+        .overlay(alignment: .center) {
+            if showsComposerThinkingCats {
+                CatThinkingHeads()
+                    .allowsHitTesting(false)
+            }
+        }
         // [T-composer-rebuild] 输入框本体不再嵌第二颗胶囊。以前外面是输入条、
         // 里面再套一颗 18 圆角的小胶囊，两层半透明叠在一起：底色加深一道，
         // 消息内容从两层里各透一次，看着又脏又挤，像「方框套方框」。
@@ -5595,40 +5583,56 @@ private struct PrimaryPressStyle: ButtonStyle {
 /// [thinking-cats 12-15 醒醒] 输入栏等待态：中间三只实心猫头，呼吸灯一样
 /// 轮流亮。
 ///
-/// 她定的：思考指示不用文字；单行输入栏加载时，中间三只实心猫头居中。
-/// 猫头用 UI 库 01 号实心猫头（`CatHeadShape`，只有一对眼睛），颜色走主题
-/// 变量，亮暗只靠透明度呼吸——不加任何小点、条子之类的装饰。
+/// 她看过小样并按小样定了节奏，参数原样从
+/// `ChatRowMetricsCore.CatThinkingBreath` 取：每只 30、间距 14、完整循环
+/// 1.35 秒（不是来回 0.9）、第二只延迟 0.18、第三只 0.36；最暗透明度 0.2 /
+/// 缩放 0.84 / 下沉 1pt，最亮（循环 45% 处）透明度 1 / 缩放 1.08 / 上抬 2pt，
+/// 缩放中心 (50%, 62%)。
+///
+/// 猫头用 UI 库 01 号实心猫头（`CatHeadShape`，只有一对豆豆眼）：和表情包键
+/// 同一种填法，`primaryText` + `eoFill` 把两只眼睛抠出来。鼻子、嘴、胡须、
+/// 腮红一概不加。
 struct CatThinkingHeads: View {
-    var size: CGFloat = 16
-    var spacing: CGFloat = 8
+    var size: CGFloat = ChatRowMetricsCore.CatThinkingBreath.headSize
+    var spacing: CGFloat = ChatRowMetricsCore.CatThinkingBreath.spacing
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var levels: [Double] = [0.28, 0.28, 0.28]
+    /// 计时起点：相位从它算起，三只按各自的延迟错开。
+    @State private var startedAt = Date()
+
+    private typealias Breath = ChatRowMetricsCore.CatThinkingBreath
 
     var body: some View {
-        HStack(spacing: spacing) {
-            ForEach(0..<3, id: \.self) { i in
-                CatHeadShape()
-                    .fill(ChatColors.secondaryText)
-                    .frame(width: size, height: size)
-                    .opacity(levels[i])
-            }
-        }
-        .onAppear {
-            guard !reduceMotion else {
-                levels = [0.85, 0.85, 0.85]
-                return
-            }
-            for i in 0..<3 {
-                withAnimation(
-                    .easeInOut(duration: 0.9)
-                        .repeatForever(autoreverses: true)
-                        .delay(Double(i) * 0.3)
-                ) {
-                    levels[i] = 1.0
+        Group {
+            if reduceMotion {
+                heads(elapsed: nil)
+            } else {
+                TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
+                    heads(elapsed: context.date.timeIntervalSince(startedAt))
                 }
             }
         }
-        .accessibilityLabel(Text("Thinking…"))
+        .accessibilityLabel(Text(AppLocalized("Thinking…")))
+    }
+
+    @ViewBuilder
+    private func heads(elapsed: Double?) -> some View {
+        HStack(spacing: spacing) {
+            ForEach(0..<3, id: \.self) { i in
+                let v: Double = elapsed.map {
+                    Breath.value(at: Breath.phase(elapsed: $0, index: i))
+                } ?? 0
+                CatHeadShape()
+                    // [豆豆眼] 跟表情包键同一种填法：eoFill 把两只眼睛抠出来，
+                    // 不是三坨实心。颜色用实心黑那档 primaryText。
+                    .fill(ChatColors.primaryText, style: FillStyle(eoFill: true))
+                    .frame(width: size, height: size)
+                    .scaleEffect(elapsed == nil ? 1 : Breath.scale(v),
+                                 anchor: UnitPoint(x: Breath.scaleAnchorX,
+                                                   y: Breath.scaleAnchorY))
+                    .offset(y: elapsed == nil ? 0 : Breath.offsetY(v))
+                    .opacity(elapsed == nil ? Breath.staticOpacity : Breath.opacity(v))
+            }
+        }
     }
 }
 

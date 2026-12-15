@@ -112,12 +112,17 @@ struct TurnSummaryRow: View {
                                color: ChatColors.secondaryText)
                     .frame(width: ChatRowMetrics.turnSummaryIconSide,
                            height: ChatRowMetrics.turnSummaryIconSide)
-                Text(text)
-                    .font(MinisThemeShape.fontFamily.font(size: FontSettings.shared.scaledMessage(14)))
-                    .foregroundStyle(ChatColors.secondaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+                // [纯思考不留空字行 12-15] 工作中还没有工具说明时 text 为空：
+                // 这一行只留图标和箭头（仍是详情入口），不再摆一条空文字行。
+                if !text.isEmpty {
+                    Text(text)
+                        .font(MinisThemeShape.fontFamily.font(size: FontSettings.shared.scaledMessage(14)))
+                        .foregroundStyle(ChatColors.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                if text.isEmpty { Spacer(minLength: 0) }
                 Text("›")
                     .font(.system(size: 19, weight: .light))
                     .foregroundStyle(ChatColors.secondaryText)
