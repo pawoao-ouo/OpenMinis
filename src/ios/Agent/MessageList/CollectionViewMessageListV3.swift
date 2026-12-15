@@ -157,6 +157,19 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
         let liveBarHeight = max(inputBarHeight, composerLiveHeight?.value ?? 0)
         // 记下 base 里含了多少实时增量：上报路径只补差额时要用它对齐。
         coord.composerLiveExtra = max(0, liveBarHeight - inputBarHeight)
+        // [吸收不许残留] absorbed 是「输入栏已经变矮、去抖还没提交」那段让出去
+        // 的高度。一旦实时高度长回来、或者提交已经落地，它还挂着的话 base 就永远
+        // 比真实输入栏矮一截——最后一行（头像 + 表情包）被切在输入栏下面。
+        // 所以这里按「committed - live」夹一次，超出的部分当场还回去。
+        let staleAbsorbed = coord.composerShrink.absorbed
+        let liveAbsorbed = ChatRowMetricsCore.effectiveAbsorbed(
+            absorbed: staleAbsorbed,
+            committed: coord.composerShrink.committed,
+            live: composerLiveHeight?.value ?? 0)
+        if liveAbsorbed < staleAbsorbed - 0.5 {
+            coord.composerShrink.returnAbsorbed(staleAbsorbed - liveAbsorbed)
+            AppLogger(category: "ScrollDiag").info("[ScrollDiag][absorbReturn] returned=\(String(format: "%.1f", staleAbsorbed - liveAbsorbed)) absorbed \(String(format: "%.1f", staleAbsorbed))→\(String(format: "%.1f", liveAbsorbed)) committed=\(String(format: "%.1f", coord.composerShrink.committed)) live=\(String(format: "%.1f", composerLiveHeight?.value ?? 0))")
+        }
         // [底部留白] 写死的 +8 改走 ChatRowMetrics 一处定义（也是她提的
         // 「最新消息离输入栏远一点」）。只动留白常量，不进格子高度。
         let bottomPad: CGFloat = liveBarHeight + floatingBarHeight
@@ -880,6 +893,8 @@ extension CollectionViewMessageListV3 {
         /// some later text block happened to stream — long after the gap was on
         /// screen. Counting blocks covers every kind (tool, thinking, text).
         private var lastBlockCountByMessage: [UUID: Int] = [:]
+        /// 回合摘要行「成员数|摘要文字」签名，变了就作废那一格的高度和 memo。
+        private var lastTurnSummarySignature: [String: String] = [:]
 
         /// [T-ios-first-block-footer-gap] Footer shape as of the previous
         /// `updateBridge` call, per message. Needed because the shape now
@@ -1341,6 +1356,33 @@ extension CollectionViewMessageListV3 {
         private var cellConfigCount: Int = 0
         private var firstCellConfigTime: CFAbsoluteTime = 0
 
+        /// [没装内容就别认领身份] 配置这一格时消息/成员块找不到，属于快照
+        /// 和当前数据短暂错位。以前这里直接 `return`：内容没装，可后面照样把
+        /// `contentKey` 认领上，自测于是把「空内容」量出来的小高度记进 memo；
+        /// 下次种子循环先查 memo 就跳过正确估算，prepare 又优先用 precalc——
+        /// 整行被永久压没，后面的气泡直接叠上来。思考摘要行被压成 0–4pt 就是
+        /// 这条链。
+        ///
+        /// 现在：摘掉身份 + 摘掉布局里的 index→key 映射，再装一个显式空配置
+        /// （零高、无 key，自测不会往任何 memo 里写）。
+        private func abandonCell(_ cell: SelfSizingCell, indexPath: IndexPath, reason: String) {
+            AppLogger(category: "SnapshotDiag").warning("[SnapshotDiag] configureCell SKIP \(reason) — content key released, no memo will be written")
+            cell.contentIdentity = nil
+            cell.contentKey = nil
+            if let layout = viewController?.messageListLayout {
+                layout.clearContentKey(at: indexPath.item)
+                // 高度也一起归零：留着上一次的旧高度就是一条空白带，
+                // 而且没有 key 之后它再也不会被测量纠正。
+                layout.invalidateHeight(at: indexPath.item)
+                layout.setEstimatedHeight(0, at: indexPath.item)
+            }
+            cell.clearCachedHeight()
+            let config = UIHostingConfiguration {
+                Color.clear.frame(width: 0, height: 0)
+            }.minSize(width: 0, height: 0).margins(.all, 0)
+            cell.applyContentConfiguration(config)
+        }
+
         private func configureCell(_ cell: SelfSizingCell, item: MessageListItem, indexPath: IndexPath) {
             guard let vm else { return }
             let configStart = CACurrentMediaTime()
@@ -1377,7 +1419,10 @@ extension CollectionViewMessageListV3 {
             // Both reduce the window for the ViewGraphGeometryObservers race.
             switch item {
             case .wholeMessage(let msgId):
-                guard let msgIdx = messageIndex[msgId], msgIdx < messages.count else { return }
+                guard let msgIdx = messageIndex[msgId], msgIdx < messages.count else {
+                    abandonCell(cell, indexPath: indexPath, reason: "wholeMessage msgId=\(msgId.uuidString.prefix(8))")
+                    return
+                }
                 let message = messages[msgIdx]
                 let bridge = getOrCreateBridge(for: message, in: messages)
                 cell.backgroundColor = .clear
@@ -1410,7 +1455,10 @@ extension CollectionViewMessageListV3 {
                 cell.applyContentConfiguration(config)
 
             case .assistantHeader(let msgId):
-                guard let msgIdx = messageIndex[msgId], msgIdx < messages.count else { return }
+                guard let msgIdx = messageIndex[msgId], msgIdx < messages.count else {
+                    abandonCell(cell, indexPath: indexPath, reason: "header msgId=\(msgId.uuidString.prefix(8))")
+                    return
+                }
                 let message = messages[msgIdx]
                 cell.backgroundColor = .clear
                 let config = UIHostingConfiguration {
@@ -1424,12 +1472,12 @@ extension CollectionViewMessageListV3 {
 
             case .assistantBlock(let msgId, let blockId):
                 guard let msgIdx = messageIndex[msgId], msgIdx < messages.count else {
-                    AppLogger(category: "SnapshotDiag").warning("[SnapshotDiag] configureCell MISS msgId=\(msgId.uuidString.prefix(8)) — messageIndex miss or OOB")
+                    abandonCell(cell, indexPath: indexPath, reason: "block msgId=\(msgId.uuidString.prefix(8)) messageIndex miss/OOB")
                     return
                 }
                 let message = messages[msgIdx]
                 guard let block = message.blocks.first(where: { $0.id == blockId }) else {
-                    AppLogger(category: "SnapshotDiag").warning("[SnapshotDiag] configureCell MISS blockId=\(blockId.uuidString.prefix(8)) in msg blocks=\(message.blocks.count) — block ID mismatch (vm.messages mutated since snapshot?)")
+                    abandonCell(cell, indexPath: indexPath, reason: "block blockId=\(blockId.uuidString.prefix(8)) not in msg blocks=\(message.blocks.count)")
                     return
                 }
                 let bridge = getOrCreateBridge(for: message, in: messages)
@@ -1452,14 +1500,14 @@ extension CollectionViewMessageListV3 {
                 // resolved from the groupKey (member block IDs); the expanded
                 // state lives in ToolGroupExpansion keyed by message+first block.
                 guard let msgIdx = messageIndex[msgId], msgIdx < messages.count else {
-                    AppLogger(category: "SnapshotDiag").warning("[SnapshotDiag] configureCell MISS toolGroup msgId=\(msgId.uuidString.prefix(8))")
+                    abandonCell(cell, indexPath: indexPath, reason: "toolGroup msgId=\(msgId.uuidString.prefix(8))")
                     return
                 }
                 let message = messages[msgIdx]
                 let memberIds = groupKey.split(separator: ",").compactMap { UUID(uuidString: String($0)) }
                 let memberBlocks = memberIds.compactMap { bid in message.blocks.first(where: { $0.id == bid }) }
                 guard memberBlocks.count > 2, let stateKey = item.toolGroupStateKey else {
-                    AppLogger(category: "SnapshotDiag").warning("[SnapshotDiag] configureCell toolGroup member miss msgId=\(msgId.uuidString.prefix(8)) members=\(memberIds.count)")
+                    abandonCell(cell, indexPath: indexPath, reason: "toolGroup members msgId=\(msgId.uuidString.prefix(8)) members=\(memberIds.count)")
                     return
                 }
                 let bridge = getOrCreateBridge(for: message, in: messages)
@@ -1489,14 +1537,17 @@ extension CollectionViewMessageListV3 {
                 // blocks are resolved against the CURRENT message.blocks (not
                 // a stale copy) so streaming growth is picked up on reconfigure.
                 guard let msgIdx = messageIndex[msgId], msgIdx < messages.count else {
-                    AppLogger(category: "SnapshotDiag").warning("[SnapshotDiag] configureCell MISS turnSummary msgId=\(msgId.uuidString.prefix(8))")
+                    abandonCell(cell, indexPath: indexPath, reason: "turnSummary msgId=\(msgId.uuidString.prefix(8))")
                     return
                 }
                 let message = messages[msgIdx]
                 let memberIds = groupKey.split(separator: ",").compactMap { UUID(uuidString: String($0)) }
                 let memberBlocks = memberIds.compactMap { bid in message.blocks.first(where: { $0.id == bid }) }
                 guard !memberBlocks.isEmpty else {
-                    AppLogger(category: "SnapshotDiag").warning("[SnapshotDiag] configureCell turnSummary member miss msgId=\(msgId.uuidString.prefix(8)) members=\(memberIds.count)")
+                    // 成员块还没到（快照比数据早一拍）——这一格不认领身份，
+                    // 也不许任何空测量进 memo。成员到齐后重新 configure 会
+                    // 走正常路径，种子按 turnSummaryHeight 估。
+                    abandonCell(cell, indexPath: indexPath, reason: "turnSummary members msgId=\(msgId.uuidString.prefix(8)) members=\(memberIds.count)")
                     return
                 }
                 let bridge = getOrCreateBridge(for: message, in: messages)
@@ -1525,7 +1576,10 @@ extension CollectionViewMessageListV3 {
                 cell.accessibilityIdentifier = "assistantTurnSummaryRow"
 
             case .assistantFooter(let msgId):
-                guard let msgIdx = messageIndex[msgId], msgIdx < messages.count else { return }
+                guard let msgIdx = messageIndex[msgId], msgIdx < messages.count else {
+                    abandonCell(cell, indexPath: indexPath, reason: "footer msgId=\(msgId.uuidString.prefix(8))")
+                    return
+                }
                 let message = messages[msgIdx]
                 let bridge = getOrCreateBridge(for: message, in: messages)
                 cell.backgroundColor = .clear
@@ -1545,7 +1599,10 @@ extension CollectionViewMessageListV3 {
             // [10-20 醒醒] 时间胶囊。文案在 cell 配置时现算，滚回去看时
             // 「3 分钟前」会自动变「2 小时前」。
             case .timeDivider(let msgId):
-                guard let msgIdx = messageIndex[msgId], msgIdx < messages.count else { return }
+                guard let msgIdx = messageIndex[msgId], msgIdx < messages.count else {
+                    abandonCell(cell, indexPath: indexPath, reason: "timeDivider msgId=\(msgId.uuidString.prefix(8))")
+                    return
+                }
                 let message = messages[msgIdx]
                 cell.backgroundColor = .clear
                 let config = UIHostingConfiguration {
@@ -3427,6 +3484,10 @@ extension CollectionViewMessageListV3 {
                 // grow without bound across a long session.
                 let liveIds = Set(messages.map(\.id))
                 lastBlockCountByMessage = lastBlockCountByMessage.filter { liveIds.contains($0.key) }
+                lastTurnSummarySignature = lastTurnSummarySignature.filter {
+                    guard let mid = UUID(uuidString: String($0.key.prefix(36))) else { return false }
+                    return liveIds.contains(mid)
+                }
 
                 // [T-ios-earlier-stream-seed-freeze] New snapshot => block set
                 // / tool statuses may have changed, so the live-message memo
@@ -3507,12 +3568,54 @@ extension CollectionViewMessageListV3 {
 
                     }
 
+                    // [摘要行显式失效] 回合摘要行的两样东西会让它的高度变：
+                    //   1. 成员块增加（思考/工具块连着来，run 变长）
+                    //   2. 摘要文字到达（turn-end 的 AI 摘要写进 message.turnSummary）
+                    // 高度缓存是按 index 存的，key 变了不会自动作废——于是格子
+                    // 停在旧高度，要么压没、要么留一条空白。这里按「成员数 +
+                    // 摘要文字」的签名比一比，变了就把这一格的高度和 memo 都作废。
+                    if case .assistantTurnSummary(let mid, let groupKey) = item {
+                        let summary = messageIndex[mid].flatMap { $0 < messages.count ? messages[$0].turnSummary : nil } ?? ""
+                        let memberCount = groupKey.split(separator: ",").count
+                        let sig = "\(memberCount)|\(summary.hashValue)"
+                        let sigKey = "\(mid.uuidString):\(groupKey)"
+                        let prevSig = lastTurnSummarySignature[sigKey]
+                        lastTurnSummarySignature[sigKey] = sig
+                        if let prevSig, prevSig != sig {
+                            layout.invalidateHeight(at: i)
+                            layout.invalidateMemo(forKey: contentKey)
+                            (viewController?.collectionView?.cellForItem(at: IndexPath(item: i, section: 0))
+                                as? SelfSizingCell)?.clearCachedHeight()
+                            AppLogger(category: "TurnSummaryDiag").info(
+                                "[TurnSummaryDiag] idx=\(i) summary/members changed (\(prevSig) → \(sig)) — height invalidated")
+                        }
+                    }
+
+                    // [memo 合理性下限 · 缓存那一份] heightCache 里也可能是毒值
+                    // （空内容自测写进去的 0–4pt）。固定高度行低于已知最小值
+                    // 当场作废重估，不然下面这句 guard 会直接 continue，种子永远
+                    // 轮不到。
+                    if let held = layout.cachedHeight(at: i),
+                       !ChatRowMetricsCore.memoIsPlausible(key: contentKey, height: held) {
+                        AppLogger(category: "TurnSummaryDiag").warning(
+                            "[TurnSummaryDiag] idx=\(i) cached h=\(String(format: "%.1f", held)) implausible key=\(contentKey.prefix(3)) — invalidated")
+                        layout.invalidateHeight(at: i)
+                        (viewController?.collectionView?.cellForItem(at: IndexPath(item: i, section: 0))
+                            as? SelfSizingCell)?.clearCachedHeight()
+                    }
                     guard layout.cachedHeight(at: i) == nil else { continue }
 
                     // Re-entry seed: if we have a real measured height for this
                     // exact content key at this width, use it as precalc — the
                     // cell lands at its true height with zero on-screen jump.
-                    if let memo = layout.measuredHeight(forKey: contentKey, width: cvWidth) {
+                    //
+                    // [memo 合理性下限] 但 memo 可能本身就是毒值：配置那一次
+                    // 消息/成员块没找到、内容没装，自测把空内容的 0–4pt 记了进来
+                    // （见 abandonCell）。这种值一旦被种子采用，整行就永久压没。
+                    // 固定高度行（摘要行等）低于已知最小值直接丢弃，种子改用估算；
+                    // 其余行取 max(memo, 估算)，绝不比估算更矮。
+                    if let memo = layout.measuredHeight(forKey: contentKey, width: cvWidth),
+                       ChatRowMetricsCore.memoIsPlausible(key: contentKey, height: memo) {
                         layout.setPrecalcHeight(memo, at: i)
                         continue
                     }
@@ -3679,7 +3782,17 @@ extension CollectionViewMessageListV3 {
                     case .assistantTurnSummary:
                         // [种子高度对齐实测] 以前写死 44，实测约 47——图标 21
                         // 比 14pt 文字高，上下各 8、底部 10，从行常量推。
-                        layout.setEstimatedHeight(ChatRowMetrics.turnSummaryHeight, at: i)
+                        //
+                        // [不许比估算矮] 就算这一格的缓存/预高是从别处带过来的，
+                        // 也按 max 兜一下：摘要行有确定的下限，低于它就是错。
+                        let summaryEst = ChatRowMetrics.turnSummaryHeight
+                        let heldSummary = layout.precalcHeight(at: i)
+                            ?? layout.cachedHeight(at: i) ?? 0
+                        layout.setEstimatedHeight(max(summaryEst, heldSummary), at: i)
+                        if heldSummary < summaryEst - 2 {
+                            AppLogger(category: "TurnSummaryDiag").warning(
+                                "[TurnSummaryDiag] idx=\(i) held=\(String(format: "%.1f", heldSummary)) < floor \(summaryEst) — corrected")
+                        }
 
                     case .timeDivider:
                         // [10-20 醒醒] 时间胶囊：胶囊 22pt + 上下 6pt 内边距。
@@ -4187,7 +4300,13 @@ extension CollectionViewMessageListV3 {
             let (cleanText, stickerMatch) = StickerParser.parseFirst(in: text)
             let hasSticker = stickerMatch != nil
             if hasSticker { text = cleanText }
-            let stickerH: CGFloat = hasSticker ? StickerThumbnailView.maxSide + 6 : 0
+            // [表情包尺寸] 按和渲染相同的宽高比算实际高度 + 6pt 间距，
+            // 不再平铺 130。找不到贴纸用占位高度。
+            let stickerH: CGFloat = hasSticker
+                ? Self.stickerBlockSeedHeight(for: message.content,
+                                              gap: ChatRowMetricsCore.stickerGapUser,
+                                              showsDeletedPlaceholder: true)
+                : 0
 
             // [T-user-bubble-plain 11-11] 用户气泡里彻底没有代码块了(自动判和
             // 她自己写围栏都不认),所以这里只剩纯文本一条量法——不留 hasCode
@@ -4234,7 +4353,7 @@ extension CollectionViewMessageListV3 {
             // (which differ by the withdraw button's 28pt) can't share a cached
             // measurement — the entry is invalidated implicitly when the queue
             // drains. Stated here because that is load-bearing, not incidental.
-            let key = "\(text.count)|\(Int(usableTextWidth))|\(Int(fontSize))|\(attachCount)|\(text.hashValue)|\(hasSticker ? 136 : 0)"
+            let key = "\(text.count)|\(Int(usableTextWidth))|\(Int(fontSize))|\(attachCount)|\(text.hashValue)|\(Int(stickerH.rounded()))"
             if let cached = cache[key] {
                 return cached
             }
@@ -4532,11 +4651,17 @@ extension CollectionViewMessageListV3 {
             let baseExtra = parts.count > 1
                 ? CGFloat(parts.count - 1) * (perSegment + 8)
                 : 0
-            // [sticker-size 12-03] AI 回复里带贴纸时，文字下面还有一张
-            // 130pt 的图（VStack spacing 8）。不加，cell 会先按文字高度
-            // 裁掉，等重测才撑开。
-            let hasSticker = StickerParser.parseFirst(in: content).1 != nil
-            let stickerExtra: CGFloat = hasSticker ? StickerThumbnailView.maxSide + 8 : 0
+            // [sticker-size 12-03] AI 回复里带贴纸时，文字下面还有一张表情包
+            // （VStack spacing 8）。以前这里按「130 + 8」平铺，可小图源/极端
+            // 宽高比的图实际只有几十 pt 高，多种子就留一大块空白。现在按和
+            // 渲染相同的宽高比算实际高度 + 间距。
+            // 间距跟着渲染走：带代码卡的气泡里表情包挂在 spacing 10 的内层
+            // VStack 里，普通气泡挂在 spacing 8 的外层。
+            let hasCodeFence = content.contains("```")
+            let stickerExtra: CGFloat = Self.stickerBlockSeedHeight(
+                for: content,
+                gap: hasCodeFence ? ChatRowMetricsCore.stickerGapMixedCode
+                                  : ChatRowMetricsCore.stickerGapAssistant)
 
             return (width, vertical, baseExtra + stickerExtra)
         }
@@ -4806,6 +4931,30 @@ extension CollectionViewMessageListV3 {
 
         /// Estimate height for a Markdown image line by checking the image cache.
         /// Falls back to 200pt placeholder if the image hasn't been loaded yet.
+        /// 表情包在格子里要占多少高度（含和上文的间距）。
+        ///
+        /// 渲染层按「长边 130、短边按宽高比」画，种子必须用同一份尺寸，
+        /// 不能再平铺 130。找不到贴纸（已删除）用占位高度，和渲染的占位块对齐。
+        /// - Parameter showsDeletedPlaceholder: 我的气泡找不到贴纸时会画那枚
+        ///   「已删除表情包」小胶囊；AI 气泡则是干脆不画（`activeSticker` 为 nil
+        ///   时没有这一行）。两边种子必须跟着各自的渲染走，不能一律按占位算。
+        static func stickerBlockSeedHeight(for content: String,
+                                           gap: CGFloat,
+                                           showsDeletedPlaceholder: Bool = false) -> CGFloat {
+            guard let match = StickerParser.parseFirst(in: content).1 else { return 0 }
+            guard let sticker = StickerStore.shared.sticker(for: match.id) else {
+                return showsDeletedPlaceholder
+                    ? ChatRowMetricsCore.stickerDeletedPlaceholderHeight + gap
+                    : 0
+            }
+            // 读文件头拿像素尺寸（不解整图），和渲染层同一个来源。
+            let px = StickerStore.shared.pixelSize(for: sticker)
+                .map { (width: $0.width, height: $0.height) }
+            // [图片没解出来] 渲染层这时画的是 80×80 的「图片不可用」块，
+            // 种子必须按同一尺寸算，不然那一块下面永远多一截空白。
+            return ChatRowMetricsCore.stickerBlockHeight(pixelSize: px, gap: gap)
+        }
+
         private static func estimateMarkdownImageHeight(line: String, containerWidth: CGFloat) -> CGFloat {
             let maxImageWidth: CGFloat = 400
             // Extract URL from ![alt](url)
@@ -6557,6 +6706,18 @@ extension CollectionViewMessageListV3 {
                 #endif
                 if abs(screenDelta) > 0.5 {
                     AppLogger(category: "SettleJitter").info("[SettleJitter][settle-shift] anchor=idx\(ip.item) screenΔ=\(String(format: "%+.1f", screenDelta)) frameY \(String(format: "%.0f", preY))→\(String(format: "%.0f", postY)) offset \(String(format: "%.0f", savedOffset))→\(String(format: "%.0f", cv.contentOffset.y))")
+                }
+            }
+
+            // [钉底收尾] flush 完高度、layout 重排完，autoScrolling 下必须再钉
+            // 一次底：这一轮可能刚把最后一行（头像 + 表情包）改成真实高度，
+            // offset 还停在旧 contentSize 算出来的位置上，最后一行就被输入栏
+            // 切掉一截。浏览态不动（上面的 anchor 恢复已经处理）。
+            if scrollMode == .autoScrolling {
+                let maxOff = cv.contentSize.height - cv.bounds.height
+                    + cv.adjustedContentInset.bottom
+                if maxOff > 0, maxOff - cv.contentOffset.y > 0.5 {
+                    cv.contentOffset.y = maxOff
                 }
             }
 

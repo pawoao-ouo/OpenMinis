@@ -196,6 +196,76 @@ enum ChatRowMetricsCore {
         max(16, messageSpacing + 8)
     }
 
+    // MARK: - 表情包（贴纸）
+
+    /// 贴纸长边固定尺寸。渲染和估算读同一个数。
+    static let stickerMaxSide: CGFloat = 130
+
+    /// 贴纸和上下文的间距（渲染层 VStack 的 spacing，单源）。
+    static let stickerGapAssistant: CGFloat = 8        // 文字气泡 + 表情包
+    static let stickerGapMixedCode: CGFloat = 10       // 代码气泡 + 表情包
+    static let stickerGapUser: CGFloat = 6             // 我的气泡 + 表情包
+
+    /// 图片解不出来时的占位边长（渲染层那个 80×80 的框）。
+    static let stickerPlaceholderSide: CGFloat = 80
+
+    /// 已删除表情包占位的高度（那枚小胶囊）。
+    static let stickerDeletedPlaceholderHeight: CGFloat = 30
+
+    /// 表情包显示尺寸：**长边固定 maxSide**，短边按图片宽高比算。
+    ///
+    /// 以前只给 `.frame(maxWidth:maxHeight:)` 上限：小图源和极端宽高比的图
+    /// 渲染出来只有几十 pt，而种子永远按 130 算——下面留一大块空白，收缩
+    /// 又被推迟，空白就赖在屏幕上。
+    ///
+    /// - Parameter pixelSize: 图片像素宽高；nil（解不出/已删除）→ 用占位尺寸。
+    static func stickerDisplaySize(pixelSize: (width: CGFloat, height: CGFloat)?,
+                                   maxSide: CGFloat = stickerMaxSide) -> CGSize {
+        guard let px = pixelSize, px.width > 0, px.height > 0 else {
+            return CGSize(width: stickerPlaceholderSide, height: stickerPlaceholderSide)
+        }
+        let longSide = max(px.width, px.height)
+        let scale = maxSide / longSide
+        return CGSize(width: (px.width * scale).rounded(),
+                      height: (px.height * scale).rounded())
+    }
+
+    /// 表情包在格子里实际占的高度（显示高 + 和上文的间距）。
+    static func stickerBlockHeight(pixelSize: (width: CGFloat, height: CGFloat)?,
+                                   gap: CGFloat) -> CGFloat {
+        stickerDisplaySize(pixelSize: pixelSize).height + gap
+    }
+
+    // MARK: - 固定高度行的地板
+
+    /// 回合摘要行允许的最小高度：真实 47（图标 21 + 上下 8 + 底 10），
+    /// 留 2pt 余量。memo 里低于它的值一定是毒测量（空内容/旧内容被记进来），
+    /// 直接丢弃。
+    static let turnSummaryFloor: CGFloat = 45
+
+    /// [memo 合理性下限] 固定高度行的 memo 低于已知最小值就丢弃。
+    ///
+    /// key 前缀和 `contentKey(for:)` 对齐："ts:" 回合摘要行、"t:" 时间胶囊。
+    /// 其他行（文本块、贴纸、代码卡）高度本来就随内容变，不做下限。
+    static func memoIsPlausible(key: String, height: CGFloat) -> Bool {
+        if key.hasPrefix("ts:") { return height >= turnSummaryFloor }
+        if key.hasPrefix("t:") { return height >= 30 }
+        return true
+    }
+
+    /// [吸收不许残留] 真正能从 base inset 里扣掉的吸收量。
+    ///
+    /// absorbed 是「输入栏已经变矮、去抖还没提交」那段已经让出去的高度。
+    /// 一旦实时高度长回来（或者提交落地），它必须跟着收；否则 base 永远
+    /// 比真实输入栏矮一截，最后一行就被切在输入栏下面。
+    static func effectiveAbsorbed(absorbed: CGFloat,
+                                  committed: CGFloat,
+                                  live: CGFloat) -> CGFloat {
+        // 实时高度未知（还没报过）：吸收量原样保留，别凭空抹掉。
+        guard live > 0 else { return max(0, absorbed) }
+        return min(max(0, absorbed), max(0, committed - live))
+    }
+
     /// Which part of a composer shrink that the debounce has not committed yet has
     /// already been taken out of the list's bottom inset.
     ///
@@ -266,6 +336,14 @@ enum ChatRowMetricsCore {
             guard take > 0.5 else { return 0 }
             absorbed += take
             return take
+        }
+
+        /// [吸收不许残留] 把多记的吸收量直接退掉（调用方负责把对应高度加回
+        /// baseBottomInset）。用于「提交已落地 / 实时高度已长回」这种账已经
+        /// 不该再挂着的状态——残留的 absorbed 会让 inset 永远短一截。
+        mutating func returnAbsorbed(_ amount: CGFloat) {
+            guard amount > 0 else { return }
+            absorbed = max(0, absorbed - amount)
         }
 
         /// The live height changed. If the composer grew back above what was

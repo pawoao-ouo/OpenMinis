@@ -290,7 +290,43 @@ struct ChatRowMetricsTests {
             segmentExtra: 24, avatarFloor: 0)
         checkEq("段落额外只算一次", seg, 20 + 16 + 24)
 
-        // [14] CoreText 真排一遍，对照单行 / 三行中文的种子
+        // [14] 表情包尺寸：长边固定 130，短边按宽高比
+        print("\n[14] 表情包显示尺寸")
+        let square = ChatRowMetricsCore.stickerDisplaySize(pixelSize: (200, 200))
+        checkEq("方图 130×130", square.width, 130)
+        checkEq("方图高 130", square.height, 130)
+        let wide = ChatRowMetricsCore.stickerDisplaySize(pixelSize: (400, 100))
+        checkEq("宽图宽 130", wide.width, 130)
+        checkEq("宽图高 33（按 4:1 缩，四舍五入）", wide.height, 33)
+        checkEq("宽图块高 = 33 + 间距 8",
+                ChatRowMetricsCore.stickerBlockHeight(pixelSize: (400, 100), gap: 8), 41)
+        let tall = ChatRowMetricsCore.stickerDisplaySize(pixelSize: (100, 400))
+        checkEq("竖图高 130", tall.height, 130)
+        checkEq("竖图宽 33", tall.width, 33)
+        let tiny = ChatRowMetricsCore.stickerDisplaySize(pixelSize: (37, 37))
+        checkEq("小图源也放大到 130", tiny.width, 130)
+        let missing = ChatRowMetricsCore.stickerDisplaySize(pixelSize: nil)
+        checkEq("解不出用占位 80", missing.width, 80)
+        checkEq("占位高 80", missing.height, 80)
+
+        // [15] 毒 memo 的下限、残留吸收的夹取
+        print("\n[15] memo 下限与吸收残留")
+        check("摘要行 3pt 判毒", !ChatRowMetricsCore.memoIsPlausible(key: "ts:abc:g", height: 3))
+        check("摘要行 4pt 判毒", !ChatRowMetricsCore.memoIsPlausible(key: "ts:abc:g", height: 4))
+        check("摘要行 47 合法", ChatRowMetricsCore.memoIsPlausible(key: "ts:abc:g", height: 47))
+        checkEq("地板 45", ChatRowMetricsCore.turnSummaryFloor, 45)
+        check("时间胶囊 10 判毒", !ChatRowMetricsCore.memoIsPlausible(key: "t:abc", height: 10))
+        check("文本块 3pt 不判毒（归 4pt 门槛管）",
+              ChatRowMetricsCore.memoIsPlausible(key: "b:a:b:3:1", height: 3))
+        // 吸收残留：提交 115、实时已回到 115 → 一点不许扣
+        checkEq("实时长回后吸收为 0",
+                ChatRowMetricsCore.effectiveAbsorbed(absorbed: 57, committed: 115, live: 115), 0)
+        checkEq("实时未知时保留",
+                ChatRowMetricsCore.effectiveAbsorbed(absorbed: 57, committed: 115, live: 0), 57)
+        checkEq("实时仍矮时按窗口",
+                ChatRowMetricsCore.effectiveAbsorbed(absorbed: 57, committed: 115, live: 90), 25)
+
+        // [16] CoreText 真排一遍，对照单行 / 三行中文的种子
         //
         // 前面几条都是算式自洽；这一条真的拿系统字体排一遍字，把「种子」和
         // 「实测文本高度」摆在一起比。CI 跑在 macOS 上，CoreText 可用，字体

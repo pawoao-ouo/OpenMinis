@@ -109,7 +109,8 @@ struct AssistantBlockView: View {
                 } else {
                     let segments = Self.splitBubbleSegments(finalContent)
                     if segments.count > 1 {
-                        VStack(alignment: .leading, spacing: 8) {
+                        // [间距单源] 多段正文之间、以及正文和表情包之间都是 8。
+                        VStack(alignment: .leading, spacing: ChatRowMetricsCore.stickerGapAssistant) {
                             ForEach(Array(segments.enumerated()), id: \.offset) { _, seg in
                                 if !seg.isEmpty {
                                     self.bubbleRow(seg)
@@ -121,7 +122,7 @@ struct AssistantBlockView: View {
                         }
                         .id(appearanceStudio.themePackRevision)
                     } else {
-                        VStack(alignment: .leading, spacing: 8) {
+                        VStack(alignment: .leading, spacing: ChatRowMetricsCore.stickerGapAssistant) {
                             if !finalContent.isEmpty {
                                 self.bubbleRow(finalContent)
                             }
@@ -307,8 +308,10 @@ struct AssistantBlockView: View {
                                  actionContent: String) -> some View {
         let display = AppearanceChatDisplay.parse(
             AppearanceStudio.shared.currentThemePack().chatDisplay)
-        VStack(alignment: .leading, spacing: 2) {
-            VStack(alignment: .leading, spacing: 10) {
+        // [间距单源] 外层的间距只用于「正文/代码块 ↔ 表情包」这一处，
+        // 直接交给表情包自己的上边距，值走同一个常量（估算层读的是它）。
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: ChatRowMetricsCore.stickerGapMixedCode) {
                 ForEach(Array(segments.enumerated()), id: \.offset) { _, segment in
                     switch segment {
                     case .prose(let text):
@@ -361,6 +364,7 @@ struct AssistantBlockView: View {
             }
             if let sticker {
                 StickerThumbnailView(sticker: sticker)
+                    .padding(.top, ChatRowMetricsCore.stickerGapMixedCode)
             }
             }
             // [bubble-packs] Meta below removed, same as

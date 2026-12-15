@@ -622,7 +622,7 @@ struct ChatMessageRow: View {
                 if !userDisplayText.isEmpty {
                     let (cleanUserText, stickerMatch) = StickerParser.parseFirst(in: userDisplayText)
                     if let stickerMatch, let sticker = StickerStore.shared.sticker(for: stickerMatch.id) {
-                        VStack(alignment: .trailing, spacing: 6) {
+                        VStack(alignment: .trailing, spacing: ChatRowMetricsCore.stickerGapUser) {
                             if !cleanUserText.isEmpty {
                                 HStack(spacing: 6) {
                                     Text(cleanUserText)
@@ -639,7 +639,7 @@ struct ChatMessageRow: View {
                             StickerThumbnailView(sticker: sticker)
                         }
                     } else if let stickerMatch, StickerStore.shared.isDeleted(id: stickerMatch.id) {
-                        VStack(alignment: .trailing, spacing: 6) {
+                        VStack(alignment: .trailing, spacing: ChatRowMetricsCore.stickerGapUser) {
                             if !cleanUserText.isEmpty {
                                 HStack(spacing: 6) {
                                     Text(cleanUserText)

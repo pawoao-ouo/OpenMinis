@@ -410,6 +410,12 @@ final class MessageListLayout: UICollectionViewLayout {
         // 展开/收起动画进行中：目标高度由 setTransitionHeight 钉住，忽略
         // SwiftUI 的中间帧，否则格子会在动画途中被改回中间高度。
         if transitionLocked.contains(index) { return false }
+        // [没认领身份就不收测量] configureCell 因为消息/成员块没找到而放弃
+        // 这一格时，会把 index→key 摘掉并装一个空配置。空配置会量出 0–4pt，
+        // 若照单全收写进 heightCache，整行就永久压没。没有 key 的格子一律
+        // 不接收高度修正——真正的空行（零高空文本块）在 configure 时是有
+        // key 的，不受影响。
+        if contentKeyByIndex[index] == nil { return false }
         let preferred = preferredAttributes.size.height
         let original = originalAttributes.size.height
 
@@ -540,6 +546,17 @@ final class MessageListLayout: UICollectionViewLayout {
         }
 
         // Cache the new height. prepare() will use this to compute correct totalHeight.
+        // [固定高度行的地板] 回合摘要行的高度不随内容变（图标 + 留白 + 一行字）。
+        // 万一某次自测量出 0–4pt（内容没装上就被测了），绝不能写进缓存——
+        // 写下去整行永久压没，后面的气泡直接叠上来。低于地板就按地板算。
+        if let key = contentKeyByIndex[index],
+           !ChatRowMetricsCore.memoIsPlausible(key: key, height: appliedHeight) {
+            let floor = ChatRowMetricsCore.turnSummaryFloor
+            AppLogger(category: "TurnSummaryDiag").warning(
+                "[TurnSummaryDiag] idx=\(index) measured h=\(String(format: "%.1f", appliedHeight)) below floor \(floor) key=\(key.prefix(3)) — clamped")
+            appliedHeight = floor
+            appliedDelta = floor - oldHeight
+        }
         heightCache[index] = appliedHeight
 
         // [SettleJitter] Evidence log (H2): 以前这一条记录的是「减速中通过的
@@ -978,6 +995,12 @@ final class MessageListLayout: UICollectionViewLayout {
         contentKeyByIndex[index] = key
     }
 
+    /// 配置没装上内容时把这一格的身份摘掉：
+    /// 之后它的自测不会再往任何 memo 里写高度，失效时也不会误删别人的。
+    func clearContentKey(at index: Int) {
+        contentKeyByIndex.removeValue(forKey: index)
+    }
+
     /// [T-ios-footer-hug] Per-footer spacing policy, decided by the Coordinator
     /// from the footer's CONTENT (it knows message/vm state; the layout does
     /// not): true → the footer hugs the block above (no itemSpacing) — the
@@ -1023,6 +1046,13 @@ final class MessageListLayout: UICollectionViewLayout {
     /// already computed.
     func recordMeasuredHeight(forKey key: String, height: CGFloat, boundsWidth: CGFloat) {
         guard height >= 4, boundsWidth > 1 else { return }
+        // [memo 合理性下限] 固定高度行（回合摘要行、时间胶囊）的高度不随内容
+        // 变。低于已知最小值的测量只可能来自「内容没装上就自测」那种情况，
+        // 记下来就等于把整行永久压没。直接拒收。
+        guard ChatRowMetricsCore.memoIsPlausible(key: key, height: height) else {
+            AppLogger(category: "MemoWrite").info("[MemoWrite] REJECT implausible h=\(String(format: "%.1f", height)) key=\(key)")
+            return
+        }
         // [T-ios-footer-stale-height] NEVER memoize footer heights. The footer's
         // content key is version-less ("f:<messageId>") because its content is
         // driven by transient runtime state (typing indicator, retry countdown,

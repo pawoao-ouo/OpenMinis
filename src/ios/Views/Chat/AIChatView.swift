@@ -4545,8 +4545,7 @@ struct AIChatView: View {
     private var pendingStickerRow: some View {
         HStack(spacing: 8) {
             if let sticker = vm.pendingSticker {
-                StickerThumbnailView(sticker: sticker)
-                    .frame(width: 56, height: 56)
+                StickerThumbnailView(sticker: sticker, maxSide: 56)
                 Button {
                     vm.pendingSticker = nil
                 } label: {
@@ -8114,6 +8113,22 @@ public final class StickerStore: ObservableObject {
         return true
     }
     private let imageCache = NSCache<NSString, UIImage>()
+    /// 图片像素尺寸（只读文件头，不解码整图）。表情包渲染和高度估算都读这一份，
+    /// 估算路径不能为了量个尺寸去解一张大 GIF。
+    private var pixelSizeCache: [String: CGSize] = [:]
+
+    public func pixelSize(for sticker: StickerItem) -> CGSize? {
+        if let hit = pixelSizeCache[sticker.id] { return hit }
+        guard let url = imagePath(for: sticker),
+              let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = props[kCGImagePropertyPixelWidth] as? CGFloat,
+              let h = props[kCGImagePropertyPixelHeight] as? CGFloat,
+              w > 0, h > 0 else { return nil }
+        let size = CGSize(width: w, height: h)
+        pixelSizeCache[sticker.id] = size
+        return size
+    }
 
     private var stickersDir: URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
@@ -8849,12 +8864,27 @@ private struct StickerRepresentable: UIViewRepresentable {
 
 public struct StickerThumbnailView: View {
     /// 贴纸在消息里的最大边长。量高那边也用这个常量，两边不许各写一个数。
-    public static let maxSide: CGFloat = 130
+    public static var maxSide: CGFloat { ChatRowMetricsCore.stickerMaxSide }
     public let sticker: StickerItem
+    /// 这一处显示用的长边。消息里是 130；输入栏预览条那种小位置传自己的尺寸。
+    ///
+    /// 以前只给 `.frame(maxWidth:maxHeight:)` 上限：小图源和极端宽高比的图
+    /// 渲染出来只有几十 pt（截图里思考表情包才 37pt 宽），而种子永远按 130
+    /// 算——下面一大块空白，收缩推迟时空白还赖着。现在显式给宽高，
+    /// 「长边固定、短边按宽高比」，不会因为源图小而缩成一团。
+    public var maxSide: CGFloat
+    private var displaySize: CGSize {
+        // 读文件头拿像素尺寸，不解整图——和估算层读同一个来源。
+        ChatRowMetricsCore.stickerDisplaySize(
+            pixelSize: StickerStore.shared.pixelSize(for: sticker)
+                .map { (width: $0.width, height: $0.height) },
+            maxSide: maxSide)
+    }
     @State private var showZoomSheet = false
 
-    public init(sticker: StickerItem) {
+    public init(sticker: StickerItem, maxSide: CGFloat? = nil) {
         self.sticker = sticker
+        self.maxSide = maxSide ?? ChatRowMetricsCore.stickerMaxSide
     }
 
     public var body: some View {
@@ -8862,8 +8892,10 @@ public struct StickerThumbnailView: View {
             showZoomSheet = true
         } label: {
             if let uiImage = StickerStore.shared.image(for: sticker) {
+                let size = displaySize
                 StickerAnimatedImageView(image: uiImage)
-                    .frame(maxWidth: Self.maxSide, maxHeight: Self.maxSide)
+                    .frame(width: size.width, height: size.height)
+                    .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -8875,6 +8907,7 @@ public struct StickerThumbnailView: View {
                 // synchronously, so nil here means the file is gone or
                 // undecodable — it will never arrive, and a spinner would
                 // spin forever in the bubble and the picker alike.
+                // [占位高度和种子对齐] 尺寸走同一个常量，估算那边按 80×80 算。
                 VStack(spacing: 4) {
                     Image(systemName: "photo.badge.exclamationmark")
                         .font(.system(size: 20))
@@ -8883,7 +8916,8 @@ public struct StickerThumbnailView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
-                .frame(width: 80, height: 80)
+                .frame(width: ChatRowMetricsCore.stickerPlaceholderSide,
+                       height: ChatRowMetricsCore.stickerPlaceholderSide)
             }
         }
         .buttonStyle(.plain)
@@ -8912,6 +8946,8 @@ public struct StickerDeletedPlaceholderView: View {
         .padding(.vertical, 6)
         .background(Color.secondary.opacity(0.12))
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+        // [占位高度和种子对齐] 估算层按这个常量算，实际渲染也定死这个高度。
+        .frame(height: ChatRowMetricsCore.stickerDeletedPlaceholderHeight)
     }
 }
 
