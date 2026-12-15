@@ -248,9 +248,14 @@ enum ChatRowMetricsCore {
     /// key 前缀和 `contentKey(for:)` 对齐："ts:" 回合摘要行、"t:" 时间胶囊。
     /// 其他行（文本块、贴纸、代码卡）高度本来就随内容变，不做下限。
     static func memoIsPlausible(key: String, height: CGFloat) -> Bool {
-        if key.hasPrefix("ts:") { return height >= turnSummaryFloor }
-        if key.hasPrefix("t:") { return height >= 30 }
-        return true
+        height >= memoFloor(forKey: key)
+    }
+
+    /// 固定高度行的最低合法高度；普通行返回 0（没有地板）。
+    static func memoFloor(forKey key: String) -> CGFloat {
+        if key.hasPrefix("ts:") { return turnSummaryFloor }
+        if key.hasPrefix("t:") { return 30 }   // 时间胶囊 ~34
+        return 0
     }
 
     /// [吸收不许残留] 真正能从 base inset 里扣掉的吸收量。

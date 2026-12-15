@@ -551,7 +551,7 @@ final class MessageListLayout: UICollectionViewLayout {
         // 写下去整行永久压没，后面的气泡直接叠上来。低于地板就按地板算。
         if let key = contentKeyByIndex[index],
            !ChatRowMetricsCore.memoIsPlausible(key: key, height: appliedHeight) {
-            let floor = ChatRowMetricsCore.turnSummaryFloor
+            let floor = ChatRowMetricsCore.memoFloor(forKey: key)
             AppLogger(category: "TurnSummaryDiag").warning(
                 "[TurnSummaryDiag] idx=\(index) measured h=\(String(format: "%.1f", appliedHeight)) below floor \(floor) key=\(key.prefix(3)) — clamped")
             appliedHeight = floor
