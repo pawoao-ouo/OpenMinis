@@ -3424,20 +3424,16 @@ struct AIChatView: View {
                 // 点占位区 = 展开两行并聚焦，跟点整条胶囊一样。
                 inputFocused = true
             } label: {
+                // [单行猫头居中 12-16] 猫头不塞进中间这颗按钮：左边一个键、
+                // 右边两个键，塞在按钮里整组会往左偏约 21pt。这里只留占位字
+                // （思考时由 hidePlaceholder 藏掉），猫头走整行居中的 overlay。
                 HStack(spacing: 6) {
-                    if showsComposerThinkingCats {
-                        // [thinking-cats 12-15 醒醒] 思考指示不用文字：单行
-                        // 输入栏加载时，中间三只实心猫头居中，呼吸灯一样轮流亮。
-                        Spacer(minLength: 0)
-                        CatThinkingHeads()
-                        Spacer(minLength: 0)
-                    } else {
-                        Text(idleComposerPlaceholder)
-                            .font(ChatFont.font(15))
-                            .foregroundStyle(ChatColors.tertiaryText)
-                            .lineLimit(1)
-                        Spacer(minLength: 0)
-                    }
+                    Text(idleComposerPlaceholder)
+                        .font(ChatFont.font(15))
+                        .foregroundStyle(ChatColors.tertiaryText)
+                        .lineLimit(1)
+                        .opacity(showsComposerThinkingCats ? 0 : 1)
+                    Spacer(minLength: 0)
                 }
                 .frame(height: 35)
                 .padding(.horizontal, 4)
@@ -3449,6 +3445,14 @@ struct AIChatView: View {
         }
         .padding(.horizontal, 12)
         .padding(.bottom, 10)
+        // [单行猫头居中 12-16] 三只猫头挂在整行上居中，不吃点击（点哪儿
+        // 都能聚焦），左右按键和行高一个都不动。
+        .overlay(alignment: .center) {
+            if showsComposerThinkingCats {
+                CatThinkingHeads()
+                    .allowsHitTesting(false)
+            }
+        }
     }
 
     /// [liquid-collapsed 11-23] 收起态那一行：`[+][占位][猫头][主键]`。

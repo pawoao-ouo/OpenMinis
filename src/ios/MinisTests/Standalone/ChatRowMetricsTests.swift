@@ -331,19 +331,27 @@ struct ChatRowMetricsTests {
                 ChatRowMetricsCore.effectiveAbsorbed(absorbed: 57, committed: 115, live: 0), 57)
         checkEq("实时仍矮时按窗口",
                 ChatRowMetricsCore.effectiveAbsorbed(absorbed: 57, committed: 115, live: 90), 25)
-        // [吸收不许超过来源] 输入栏让出 57，吸收 57 → 不溢出；吸收 60 → 溢 3
+        // [吸收不变量] absorbed 永远不超过「来源收缩量」committed - live。
+        // 这条由 absorb / absorbRemainder / release / noteCommitted 四处的
+        // 钳制共同守住，不靠一个永远不会触发的日志。
         var shrink = ChatRowMetricsCore.ComposerShrinkAbsorption()
         shrink.noteCommitted(115)
         _ = shrink.absorbRemainder(live: 58)
         checkEq("吸收量等于来源收缩", shrink.absorbed, 57)
-        checkEq("不溢出", shrink.absorbedOverflow(live: 58), 0)
-        var over = ChatRowMetricsCore.ComposerShrinkAbsorption()
-        over.noteCommitted(115)
-        _ = over.absorbRemainder(live: 58)
-        checkEq("实时回升一半 → 溢出 12",
-                over.absorbedOverflow(live: 70), 12)
-        checkEq("实时回到 115 时全额算溢出",
-                over.absorbedOverflow(live: 115), 57)
+        check("吸收 ≤ 来源收缩（remainder）", shrink.absorbed <= 115 - 58 + 0.001)
+        var partial = ChatRowMetricsCore.ComposerShrinkAbsorption()
+        partial.noteCommitted(115)
+        let took = partial.absorb(live: 58, reach: 20)
+        checkEq("按 reach 吸收 20", took, 20)
+        check("吸收 ≤ 来源收缩（reach 限制）", partial.absorbed <= 115 - 58 + 0.001)
+        let giveBack = partial.release(live: 80)
+        check("实时回升后吸收下降", partial.absorbed < 20 + 0.001)
+        checkEq("回升到 80 时只剩窗口内 35", giveBack, 0)  // committed-live=35 > 20，一点不退
+        let giveBack2 = partial.release(live: 110)
+        check("回升到 110 时退回一部分", giveBack2 > 0)
+        check("退完不超过新窗口", partial.absorbed <= 115 - 110 + 0.001)
+        partial.noteCommitted(110, live: 110)
+        checkEq("提交追平实时后吸收清零", partial.absorbed, 0)
 
         // [16] 输入栏三只呼吸猫头：她过过小样的数字，一个都不许飘
         print("\n[16] 思考猫头呼吸参数")
@@ -382,7 +390,38 @@ struct ChatRowMetricsTests {
         checkEq("最暗位移 +1", Breath.offsetY(0), 1)
         checkEq("最亮位移 -2", Breath.offsetY(1), -2)
 
-        // [17] CoreText 真排一遍，对照单行 / 三行中文的种子
+        // [17] 收尾重测与合并重排门（行为，不只常量）
+        print("\n[17] 收尾重测与重排门")
+        // 种子比真实矮 2pt 的末块：收尾只清 cache 不够——precalc/estimate
+        // 还在的话 prepare 会按旧种子（45）再排一次。收尾重测要求三样全清，
+        // 选择函数落到 fallback（0），随后真实测量写入 47。
+        let buggy = ChatRowMetricsCore.preferredRowHeight(
+            cached: nil, precalc: 45, estimated: 45, fallback: 0)
+        checkEq("只清 cache 会退回旧种子（旧 bug 现场）", buggy, 45)
+        let fixed = ChatRowMetricsCore.preferredRowHeight(
+            cached: nil, precalc: nil, estimated: nil, fallback: 0)
+        checkEq("三样都清后不捡种子", fixed, 0)
+        // 真实测量落地后，下一次 prepare 必须用实测值
+        let measured = ChatRowMetricsCore.preferredRowHeight(
+            cached: 47, precalc: nil, estimated: nil, fallback: 0)
+        checkEq("收尾重测得真实值 47（种子矮 2pt 的末块）", measured, 47)
+        let reMeasuredSummary = ChatRowMetricsCore.preferredRowHeight(
+            cached: 47, precalc: 45, estimated: 45, fallback: 0)
+        checkEq("汇总行同样用实测覆盖矮种子", reMeasuredSummary, 47)
+        // 重排门：尾巴（末块/汇总行/footer）1.5pt 也要重排；
+        // 其他流式格子 1.5pt 不重排（逐 token 微抖）。
+        check("流式非尾巴 1.5pt 不重排",
+              !ChatRowMetricsCore.needsReflow(delta: 1.5, isStreaming: true, isTailExempt: false))
+        check("流式非尾巴 3pt 重排",
+              ChatRowMetricsCore.needsReflow(delta: 3, isStreaming: true, isTailExempt: false))
+        check("尾巴 1.5pt 重排（末块不吃 2pt 门）",
+              ChatRowMetricsCore.needsReflow(delta: 1.5, isStreaming: true, isTailExempt: true))
+        check("尾巴 0.3pt 不重排（别为噪声重排）",
+              !ChatRowMetricsCore.needsReflow(delta: 0.3, isStreaming: true, isTailExempt: true))
+        check("普通格子 1pt 重排",
+              ChatRowMetricsCore.needsReflow(delta: 1, isStreaming: false, isTailExempt: false))
+
+        // [18] CoreText 真排一遍，对照单行 / 三行中文的种子
         //
         // 前面几条都是算式自洽；这一条真的拿系统字体排一遍字，把「种子」和
         // 「实测文本高度」摆在一起比。CI 跑在 macOS 上，CoreText 可用，字体

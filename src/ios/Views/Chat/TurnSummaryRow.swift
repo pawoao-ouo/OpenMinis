@@ -104,7 +104,14 @@ struct TurnSummaryRow: View {
     }
 
     var body: some View {
-        Button(action: onTap) {
+        // [纯思考不留空行 12-16] 生成中还没有任何文字（没有工具说明、也没
+        // 有轮次摘要）时，这一行整行不渲染——高度为零。只删 Text 会留下
+        // 「图标 + 空白 + 箭头」，跟 1061 一模一样。工具说明/摘要一到，
+        // `text` 非空，行和详情入口一起回来。
+        if text.isEmpty && isWorking {
+            EmptyView()
+        } else {
+            Button(action: onTap) {
             HStack(spacing: 10) {
                 // [行常量单源] 图标尺寸和上下留白都读 ChatRowMetrics，
                 // 估算层算种子读的是同一份；改一个两边一起动。
@@ -134,8 +141,9 @@ struct TurnSummaryRow: View {
         }
         .buttonStyle(.plain)
         .padding(.bottom, ChatRowMetrics.turnSummaryBottomGap)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityIdentifier("turnSummaryRow")
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .accessibilityIdentifier("turnSummaryRow")
+        }
     }
 }
 

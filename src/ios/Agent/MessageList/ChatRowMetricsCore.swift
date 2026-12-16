@@ -303,6 +303,37 @@ enum ChatRowMetricsCore {
         }
     }
 
+    // MARK: - 行高选择与合并重排门（layout 的生产路径，CI 真跑）
+
+    /// `prepare()` 给这一格选高度：已测 > 预高 > 估算 > 兜底。
+    ///
+    /// [收尾重测] 生成结束时只清 heightCache 是不够的：下一句会退回
+    /// precalc / estimated 的旧种子，按旧高度再排一次，1–2pt 的缝还是没了。
+    /// 收尾必须把三者一起清掉（见 `invalidateForRemeasure`），这条选择函数
+    /// 让「清了哪些」这件事本身可被测试：三样都为 nil 时它必须落到 fallback，
+    /// 不许从别处捡回种子。
+    static func preferredRowHeight(cached: CGFloat?,
+                                   precalc: CGFloat?,
+                                   estimated: CGFloat?,
+                                   fallback: CGFloat) -> CGFloat {
+        if let cached { return cached }
+        if let precalc { return precalc }
+        if let estimated { return estimated }
+        return fallback
+    }
+
+    /// 高度修正要不要触发一次合并重排（prepare()）。
+    ///
+    /// - 普通格子：>0.5pt 就重排。
+    /// - 流式格子：>2pt（逐 token 的微抖不值得整表重排）。
+    /// - 尾巴豁免（末块 / 汇总行 / footer，最后一条）：不吃 2pt 门。
+    ///   它们是「贴着输入栏的那一条」，差 1–2pt 就是她截图里那道缝没了。
+    static func needsReflow(delta: CGFloat, isStreaming: Bool, isTailExempt: Bool) -> Bool {
+        if isTailExempt { return abs(delta) > 0.5 }
+        if isStreaming { return abs(delta) > 2 }
+        return abs(delta) > 0.5
+    }
+
     // MARK: - 固定高度行的地板
 
     /// 回合摘要行允许的最小高度：真实 47（图标 21 + 上下 8 + 底 10），
@@ -397,15 +428,6 @@ enum ChatRowMetricsCore {
             guard take > 0.5 else { return 0 }
             absorbed += take
             return take
-        }
-
-        /// [吸收不许超过来源] 吸收量的合法上限：输入栏真正让出来的那段
-        /// （committed - live）。超过它就是把别的高度也吃掉了——比如底部
-        /// 呼吸留白、或者上一轮没落定的吸收。返回超出的部分，调用方据此
-        /// 打日志 / 退回。
-        func absorbedOverflow(live: CGFloat) -> CGFloat {
-            guard live > 0 else { return 0 }
-            return max(0, absorbed - max(0, committed - live))
         }
 
         /// [发送落定] 发送这一下把整个未落定的收缩一次性吃进 inset。

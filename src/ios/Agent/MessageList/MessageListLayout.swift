@@ -120,6 +120,10 @@ final class MessageListLayout: UICollectionViewLayout {
     /// Vertical spacing between cells.
     var itemSpacing: CGFloat = 0
 
+    /// [尾巴不吃 2pt 门] 收尾重测目标格的索引（末块 / 汇总行 / footer）。
+    /// Coordinator 每次 applySnapshot 重新算；layout 的合并重排门读它。
+    var tailRemeasureIndices: Set<Int> = []
+
     /// [底部留白进布局] 最后一条消息后面的呼吸距离。
     ///
     /// 以前这 16pt 只活在 contentInset.bottom 里：最后一条在流式结束时被
@@ -206,16 +210,11 @@ final class MessageListLayout: UICollectionViewLayout {
         for i in 0..<itemCount {
             let ip = IndexPath(item: i, section: 0)
             let attrs = UICollectionViewLayoutAttributes(forCellWith: ip)
-            let h: CGFloat
-            if let cached = heightCache[i] {
-                h = cached
-            } else if let precalc = precalcHeights[i] {
-                h = precalc
-            } else if let est = estimatedHeights[i] {
-                h = est
-            } else {
-                h = estimatedItemHeight
-            }
+            let h = ChatRowMetricsCore.preferredRowHeight(
+                cached: heightCache[i],
+                precalc: precalcHeights[i],
+                estimated: estimatedHeights[i],
+                fallback: estimatedItemHeight)
             attrs.frame = CGRect(x: 0, y: y, width: width, height: h)
             itemAttributes.append(attrs)
             y += h
@@ -722,13 +721,13 @@ final class MessageListLayout: UICollectionViewLayout {
         // 原来的 pendingFooterReflow，一个 runloop tick 最多一次 prepare()。
         // 钉底那条 contentOffsetAdjustment 保持不变，重排只补下面格子的 y。
         let isStreaming = isStreamingCell(index)
-        // [最后一条不吃 2pt 门 12-15] 最后一格是「贴着输入栏的那一条」，它
-        // 差 1–2pt 就是她截图里那条缝没了。所以最后一格不享受流式那个 2pt
-        // 门槛，任何真实修正（>0.5）都立刻重排。
-        let isLastItem = index == itemAttributes.count - 1
-        let needsReflow = (isStreaming && !isLastItem)
-            ? abs(appliedDelta) > 2
-            : abs(appliedDelta) > 0.5
+        // [尾巴不吃 2pt 门 12-15] 末块 / 汇总行 / footer 是「贴着输入栏的
+        // 那一条」，差 1–2pt 就是她截图里那道缝没了。最后一格 + 收尾重测
+        // 目标格（tailRemeasureIndices）都不吃流式的 2pt 门。
+        let isTailExempt = index == itemAttributes.count - 1
+            || tailRemeasureIndices.contains(index)
+        let needsReflow = ChatRowMetricsCore.needsReflow(
+            delta: appliedDelta, isStreaming: isStreaming, isTailExempt: isTailExempt)
         if needsReflow, !pendingFooterReflow {
             pendingFooterReflow = true
             // [T-ios-steadystate-reflow-gap] Rate evidence: a full prepare() is
@@ -936,6 +935,25 @@ final class MessageListLayout: UICollectionViewLayout {
         // makes a height change miss the old entry, but an explicit invalidate
         // (thinking collapse, async image load, streaming re-measure) should not
         // leave a now-wrong memo that a later same-length edit could match.
+        if let key = contentKeyByIndex[index] {
+            measuredHeightByContentKey.removeValue(forKey: key)
+        }
+    }
+
+    /// [收尾真重测] 生成结束时用：heightCache、预高、估算、memo、地板、
+    /// GR 确认、动画锁全部作废——下一句 `prepare()` 不许再从任何种子里捡回
+    /// 旧高度，必须等一次真实测量。只清 heightCache 会让 prepare 退回
+    /// precalc/estimated（流式种子），按旧高度再排一次，1–2pt 的缝照样丢。
+    ///
+    /// cell 那一侧还要配 `clearCachedHeightIncludingSeed()`（连 seededHeight
+    /// 一起清），否则 PLAF 的种子短路同样会把旧高度原样返回。
+    func invalidateForRemeasure(at index: Int) {
+        heightCache.removeValue(forKey: index)
+        precalcHeights.removeValue(forKey: index)
+        estimatedHeights.removeValue(forKey: index)
+        geometryReaderConfirmed.remove(index)
+        transitionLocked.remove(index)
+        growthFloor.removeValue(forKey: index)
         if let key = contentKeyByIndex[index] {
             measuredHeightByContentKey.removeValue(forKey: key)
         }

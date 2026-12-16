@@ -192,6 +192,12 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
             // inset enlarges maxOffset, so a user pinned at the bottom would
             // measure as >20pt away from it and fail the isNearBottom() guard.
             let wasNearBottomBefore = coord.isNearBottom()
+            // [兜底同口径 12-16] 涨高这条路和主路径（composerLiveHeightDidChange）
+            // 用同一条判定：涨高量 + 呼吸留白范围内就跟，不看 scrollMode。
+            // 以前兜底卡「autoScrolling 或固定近底 20pt」，两条路各说各话。
+            let growAmount = max(0, bottomPad - coord.baseBottomInset)
+            let followGrowth = coord.isWithinBottom(
+                growAmount + ChatRowMetrics.bottomBreathingRoom)
             coord.baseBottomInset = bottomPad
             // Apply the base immediately so contentInset.bottom reflects the
             // new base before applySubViewportCompensation runs (which may
@@ -219,7 +225,9 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
             // 78pt short of the bottom). Shrink needs it to hide the clamp. The
             // follow-intent gate is unchanged, so a user who has scrolled away is
             // still never yanked to the bottom by a composer resize.
-            if coord.scrollMode == .autoScrolling || wasNearBottomBefore {
+            if wasSmaller
+                ? (wasNearBottomBefore || followGrowth || coord.scrollMode == .autoScrolling)
+                : (coord.scrollMode == .autoScrolling || wasNearBottomBefore) {
                 if !wasSmaller {
                     AppLogger(category: "ScrollDiag").info("[ScrollDiag][baseInsetShrink] \(String(format: "%.2f", previousBase))→\(String(format: "%.2f", bottomPad)) inputBar=\(String(format: "%.2f", inputBarHeight)) offset=\(String(format: "%.1f", cv.contentOffset.y)) — re-pinning to hide the UIKit clamp")
                 }
@@ -2085,10 +2093,23 @@ extension CollectionViewMessageListV3 {
             }
             if let lastBlockIndex { targets.append(lastBlockIndex) }
             guard !targets.isEmpty else { return }
+            // [收尾真重测 12-16] 只清 heightCache 等于按旧种子再排一次：
+            // prepare 会退回 precalc/estimated，cell 侧还留着 seededHeight，
+            // PLAF 的种子短路直接把旧高度原样返回。所以三处一起清：
+            //   · 布局：cache + precalc + estimate + memo（invalidateForRemeasure）
+            //   · cell：连 seededHeight 一起清（clearCachedHeightIncludingSeed）
+            //   · 流式范围：先撤掉，堵死 PLAF「流式格子回 precalc」那条路
+            layout.streamingCellRanges = []
+            let msgs = snapshotMessages.isEmpty ? (vm?.messages ?? []) : snapshotMessages
+            let estWidth = maxContentWidth > 0 ? min(cv.bounds.width, maxContentWidth) : cv.bounds.width
             for i in targets {
-                layout.invalidateHeight(at: i)
+                layout.invalidateForRemeasure(at: i)
+                // 旧种子作废后给一个**新鲜估算**占位（不是 200 的全局兜底，
+                // 也不是流式中途的旧 precalc）；真正的高度仍由这次重测决定。
+                layout.setEstimatedHeight(
+                    Self.estimateItemHeight(items[i], messages: msgs, width: estWidth), at: i)
                 if let cell = cv.cellForItem(at: IndexPath(item: i, section: 0)) as? SelfSizingCell {
-                    cell.clearCachedHeight()
+                    cell.clearCachedHeightIncludingSeed()
                 }
             }
             // 重排一次：prepare() 会按新测出来的高度重算每一格的 y，
@@ -2096,9 +2117,10 @@ extension CollectionViewMessageListV3 {
             layout.invalidateLayout()
             cv.layoutIfNeeded()
 
-            // 贴底：结束这一刻她要么在底部，要么明显在上面看旧消息。
-            // 用「涨高/收缩量 + 呼吸留白」当门，和输入栏涨高那条一致。
-            let nearBottom = isWithinBottom(ChatRowMetrics.bottomBreathingRoom + 24)
+            // [收尾贴底门槛 12-16] 只有她本来就在底部 / 自动滚动时才贴。
+            // 以前是「留白 + 24（约 40pt）」，她上滑 30pt 看旧消息、生成一结束
+            // 就被拽回底部。现在门槛收成 12pt。
+            let nearBottom = scrollMode == .autoScrolling || isWithinBottom(12)
             AppLogger(category: "Settle").info("[Settle][finalizeTurn] targets=\(targets) near=\(nearBottom ? 1 : 0) mode=\(scrollMode == .autoScrolling ? "auto" : "browse")")
             if nearBottom {
                 if scrollMode != .autoScrolling { scrollMode = .autoScrolling }
@@ -3417,6 +3439,19 @@ extension CollectionViewMessageListV3 {
                         case .single(let block):
                             newItems.append(.assistantBlock(message.id, block.id))
                         case .thinkingTools(let blocks):
+                            // [纯思考不留空行 12-16] 生成中、还没有任何工具
+                            // 说明时，这一行没有字可写——不生成条目（高度为零），
+                            // 别让她看到「图标 + 空白 + 箭头」。工具说明一到
+                            // （或轮次结束出摘要），分组内容变了，条目自然回来，
+                            // 详情入口跟着回来。
+                            let isWorkingRow = message.id == messages.last(where: { !$0.isQABubble })?.id
+                                && vm.isProcessing
+                            if isWorkingRow,
+                               TurnSummarySegments.rowText(message: message,
+                                                           memberBlocks: blocks,
+                                                           isWorking: true).isEmpty {
+                                break
+                            }
                             let groupKey = blocks.map { $0.id.uuidString }.joined(separator: ",")
                             newItems.append(.assistantTurnSummary(message.id, groupKey))
                         }
@@ -3443,6 +3478,30 @@ extension CollectionViewMessageListV3 {
             // Remap height cache + set accurate estimates for ALL item types
             if let layout = viewController?.messageListLayout {
                 layout.updateCacheForSnapshot(oldIds: previousSnapshotIds, newIds: newItems)
+
+                // [尾巴不吃 2pt 门] 最后一条 assistant 消息的末块 / 汇总行 /
+                // footer：高度差 1–2pt 也要立刻重排。这里按新 items 算好索引，
+                // 布局的合并重排门读这一份。
+                if let lastAssistantId = messages.last(where: { $0.role == .assistant })?.id {
+                    var tail: Set<Int> = []
+                    var lastBlockIndex: Int? = nil
+                    for (i, item) in newItems.enumerated() {
+                        switch item {
+                        case .assistantBlock(let mid, _) where mid == lastAssistantId:
+                            lastBlockIndex = i
+                        case .assistantTurnSummary(let mid, _) where mid == lastAssistantId:
+                            tail.insert(i)
+                        case .assistantFooter(let mid) where mid == lastAssistantId:
+                            tail.insert(i)
+                        default:
+                            break
+                        }
+                    }
+                    if let lastBlockIndex { tail.insert(lastBlockIndex) }
+                    layout.tailRemeasureIndices = tail
+                } else {
+                    layout.tailRemeasureIndices = []
+                }
 
                 // [T-ios-first-block-footer-gap] Collapse the footer the moment
                 // a turn's FIRST block appears.
@@ -5414,10 +5473,6 @@ extension CollectionViewMessageListV3 {
             let effectiveReach = reach > 0.5 ? reach : composerShrink.pending(live: live)
             let take = composerShrink.absorb(live: live, reach: effectiveReach)
             guard take > 0 else { return }
-            let overflow = composerShrink.absorbedOverflow(live: live)
-            if overflow > 0.5 {
-                AppLogger(category: "ScrollDiag").error("[ScrollDiag][absorbOverflow] caller=\(caller) absorbed exceeds source shrink by \(String(format: "%.1f", overflow)) absorbed=\(String(format: "%.1f", composerShrink.absorbed)) committed=\(String(format: "%.1f", composerShrink.committed)) live=\(String(format: "%.1f", live)) — 不该发生，记录以便定位")
-            }
             baseBottomInset = max(0, baseBottomInset - take)
             // 补偿接管 inset 时归它算；没接管（短会话/未触发）就按新 base 落，
             // 免得 inset 停在旧值等下一次提交。
@@ -5448,10 +5503,6 @@ extension CollectionViewMessageListV3 {
                   let live = composerLiveHeight?.value, live > 0 else { return false }
             let take = composerShrink.absorbRemainder(live: live)
             guard take > 0.5 else { return false }
-            let overflow = composerShrink.absorbedOverflow(live: live)
-            if overflow > 0.5 {
-                AppLogger(category: "ScrollDiag").error("[ScrollDiag][absorbOverflow] caller=\(caller) absorbed exceeds source shrink by \(String(format: "%.1f", overflow)) absorbed=\(String(format: "%.1f", composerShrink.absorbed)) committed=\(String(format: "%.1f", composerShrink.committed)) live=\(String(format: "%.1f", live)) — 不该发生，记录以便定位")
-            }
             baseBottomInset = max(0, baseBottomInset - take)
             composerLiveExtra = 0
             // 补偿开着的时候 inset 归它算；没开就按新 base 直接落。
