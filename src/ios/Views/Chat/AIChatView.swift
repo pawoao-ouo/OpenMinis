@@ -1229,7 +1229,7 @@ struct AIChatView: View {
             // 方式（外接键盘断开、系统手势）收不到，inputFocused 停在 true，
             // 输入栏就一直两行顶着最后一条气泡。
             if GCKeyboard.coalesced == nil,
-               let end = note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? CGRect,
+               let end = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue,
                end.minY >= UIScreen.main.bounds.height - 1,
                inputFocused {
                 inputFocused = false
