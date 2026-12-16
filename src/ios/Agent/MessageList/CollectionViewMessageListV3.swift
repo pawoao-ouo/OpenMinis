@@ -2066,20 +2066,26 @@ extension CollectionViewMessageListV3 {
             let items = snap.itemIdentifiers
             guard !items.isEmpty else { return }
 
-            // 最后一条 assistant 消息的 item 索引范围：从它开始到末尾
-            // （header / block / 汇总行 / footer 都在里面）。
-            var tailStart = items.count
-            for (i, item) in items.enumerated().reversed() {
-                if case .assistantHeader(let mid) = item,
-                   let msg = vm?.messages.first(where: { $0.id == mid }),
-                   msg.role == .assistant {
-                    tailStart = i
+            // 最后一条 assistant 消息：只挑「末块 + 汇总行 + footer」三处。
+            // 整轮所有格子都作废太贵（长回合几十块），没那个必要。
+            guard let lastAssistantId = vm?.messages.last(where: { $0.role == .assistant })?.id else { return }
+            var lastBlockIndex: Int? = nil
+            var targets: [Int] = []
+            for (i, item) in items.enumerated() {
+                switch item {
+                case .assistantBlock(let mid, _) where mid == lastAssistantId:
+                    lastBlockIndex = i
+                case .assistantTurnSummary(let mid, _) where mid == lastAssistantId:
+                    targets.append(i)
+                case .assistantFooter(let mid) where mid == lastAssistantId:
+                    targets.append(i)
+                default:
                     break
                 }
             }
-            guard tailStart < items.count else { return }
-
-            for i in tailStart..<items.count {
+            if let lastBlockIndex { targets.append(lastBlockIndex) }
+            guard !targets.isEmpty else { return }
+            for i in targets {
                 layout.invalidateHeight(at: i)
                 if let cell = cv.cellForItem(at: IndexPath(item: i, section: 0)) as? SelfSizingCell {
                     cell.clearCachedHeight()
@@ -2093,7 +2099,7 @@ extension CollectionViewMessageListV3 {
             // 贴底：结束这一刻她要么在底部，要么明显在上面看旧消息。
             // 用「涨高/收缩量 + 呼吸留白」当门，和输入栏涨高那条一致。
             let nearBottom = isWithinBottom(ChatRowMetrics.bottomBreathingRoom + 24)
-            AppLogger(category: "Settle").info("[Settle][finalizeTurn] tail=\(tailStart)…\(items.count - 1) near=\(nearBottom ? 1 : 0) mode=\(scrollMode == .autoScrolling ? "auto" : "browse")")
+            AppLogger(category: "Settle").info("[Settle][finalizeTurn] targets=\(targets) near=\(nearBottom ? 1 : 0) mode=\(scrollMode == .autoScrolling ? "auto" : "browse")")
             if nearBottom {
                 if scrollMode != .autoScrolling { scrollMode = .autoScrolling }
                 scrollToBottomNow(animated: false)
@@ -2558,6 +2564,7 @@ extension CollectionViewMessageListV3 {
             // 强制重排一次，再贴底。
             vm.$isProcessing
                 .removeDuplicates()
+                .dropFirst()
                 .receive(on: DispatchQueue.main)
                 .sink { [weak self] processing in
                     guard let self, !processing else { return }
