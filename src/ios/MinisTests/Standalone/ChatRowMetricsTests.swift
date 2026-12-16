@@ -341,8 +341,8 @@ struct ChatRowMetricsTests {
         check("吸收 ≤ 来源收缩（remainder）", shrink.absorbed <= 115 - 58 + 0.001)
         var partial = ChatRowMetricsCore.ComposerShrinkAbsorption()
         partial.noteCommitted(115)
-        let took = partial.absorb(live: 58, reach: 20)
-        checkEq("按 reach 吸收 20", took, 20)
+        let partialTake = partial.absorb(live: 58, reach: 20)
+        checkEq("按 reach 吸收 20", partialTake, 20)
         check("吸收 ≤ 来源收缩（reach 限制）", partial.absorbed <= 115 - 58 + 0.001)
         let giveBack = partial.release(live: 80)
         check("实时回升后吸收下降", partial.absorbed < 20 + 0.001)
@@ -402,9 +402,9 @@ struct ChatRowMetricsTests {
             cached: nil, precalc: nil, estimated: nil, fallback: 0)
         checkEq("三样都清后不捡种子", fixed, 0)
         // 真实测量落地后，下一次 prepare 必须用实测值
-        let measured = ChatRowMetricsCore.preferredRowHeight(
+        let remeasuredTail = ChatRowMetricsCore.preferredRowHeight(
             cached: 47, precalc: nil, estimated: nil, fallback: 0)
-        checkEq("收尾重测得真实值 47（种子矮 2pt 的末块）", measured, 47)
+        checkEq("收尾重测得真实值 47（种子矮 2pt 的末块）", remeasuredTail, 47)
         let reMeasuredSummary = ChatRowMetricsCore.preferredRowHeight(
             cached: 47, precalc: 45, estimated: 45, fallback: 0)
         checkEq("汇总行同样用实测覆盖矮种子", reMeasuredSummary, 47)
