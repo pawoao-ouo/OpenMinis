@@ -573,10 +573,12 @@ struct ChatRowMetricsTests {
               chatSrc.contains("lead = -4.5; trail = -3.5")
               && chatSrc.contains("lead = -3.5; trail = -3.5"))
         check("模型胶囊两个按钮各补 44 高",
-              chatSrc.contains("leading: -11") && chatSrc.contains("top: -14"))
+              chatSrc.contains("leading: 11") && chatSrc.contains("top: 14"))
         check("贴纸叉/编辑退出点击区不占布局",
-              chatSrc.contains("Rectangle().inset(by: -13)")
-              && chatSrc.contains("top: -10, leading: -6"))
+              chatSrc.contains("ComposerHitShape(top: 13, leading: 13")
+              && chatSrc.contains("top: 10, leading: 6"))
+        check("点击区形状是自己画的（负 EdgeInsets 编不过）",
+              chatSrc.contains("private struct ComposerHitShape: Shape"))
 
         // 摘要任务回合代次
         check("摘要写入前校验回合代次",
