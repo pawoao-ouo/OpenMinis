@@ -288,6 +288,24 @@ enum ChatColors {
 
 // MARK: - Main View
 
+/// 输入栏点击区形状：在原控件四周按像素外扩（正值 = 往外长）。
+/// 这版 SwiftUI 的 `inset(by:)` 只有 CGFloat 重载，负 EdgeInsets 编不过，
+/// 所以自己画一个圆角矩形。
+private struct ComposerHitShape: Shape {
+    var top: CGFloat = 0
+    var leading: CGFloat = 0
+    var bottom: CGFloat = 0
+    var trailing: CGFloat = 0
+
+    func path(in rect: CGRect) -> Path {
+        let r = CGRect(x: rect.minX - leading,
+                       y: rect.minY - top,
+                       width: rect.width + leading + trailing,
+                       height: rect.height + top + bottom)
+        return Path(roundedRect: r, cornerRadius: 22, style: .continuous)
+    }
+}
+
 struct AIChatView: View {
     var sessionId: String? = nil
     /// The draft ID from the parent (e.g. "__new__<UUID>") for notification correlation.
@@ -3442,8 +3460,8 @@ struct AIChatView: View {
         case .middle: lead = -3.5; trail = -3.5
         case .trailing: lead = -3.5; trail = -4.5
         }
-        return RoundedRectangle(cornerRadius: 22, style: .continuous)
-            .inset(by: EdgeInsets(top: -4.5, leading: lead, bottom: -4.5, trailing: trail))
+        return ComposerHitShape(top: 4.5, leading: -lead,
+                                bottom: 4.5, trailing: -trail)
     }
 
     private var idleComposerRow: some View {
@@ -3764,8 +3782,7 @@ struct AIChatView: View {
             .buttonStyle(.plain)
             // 44 高点击区：向上/下各探 14，向左吃掉胶囊左留白、向右吃到
             // 6pt 间隔的一半；跟右边档位键在间隔中线接上，不互相覆盖。
-            .contentShape(Rectangle().inset(by: EdgeInsets(top: -14, leading: -11,
-                                                           bottom: -14, trailing: -3)))
+            .contentShape(ComposerHitShape(top: 14, leading: 11, bottom: 14, trailing: 3))
             .accessibilityLabel(Text(AppLocalized("切换模型")))
             if let level = thinkingLevelDisplayName {
                 Button {
@@ -3781,8 +3798,7 @@ struct AIChatView: View {
                 }
                 .buttonStyle(.plain)
                 // 同上：44 高；左边让 3（间隔中线），右边吃胶囊右留白。
-                .contentShape(Rectangle().inset(by: EdgeInsets(top: -14, leading: -3,
-                                                               bottom: -14, trailing: -10)))
+                .contentShape(ComposerHitShape(top: 14, leading: 3, bottom: 14, trailing: 10))
                 .accessibilityLabel(Text(AppLocalized("思考强度")))
             }
         }
@@ -3956,11 +3972,9 @@ struct AIChatView: View {
                 Capsule().strokeBorder(CSSThemeVariables.optionBorder(), lineWidth: 1.0)
             )
             // 视觉和右边距不动，只把点击区撑到 44 高左右。
-            .contentShape(Rectangle().inset(by: EdgeInsets(top: -10, leading: -6,
-                                                          bottom: -10, trailing: -6)))
+            .contentShape(ComposerHitShape(top: 10, leading: 6, bottom: 10, trailing: 6))
         }
-        .contentShape(Rectangle().inset(by: EdgeInsets(top: -10, leading: -6,
-                                                      bottom: -10, trailing: -6)))
+        .contentShape(ComposerHitShape(top: 10, leading: 6, bottom: 10, trailing: 6))
     }
 
     /// Speech language badge, mounted on the recording waveform.
@@ -4695,10 +4709,12 @@ struct AIChatView: View {
                         .font(.system(size: 18))
                         .foregroundStyle(Color.secondary)
                         // 视觉还是 18，点击区撑到 44；不占布局、不推间距。
-                        .contentShape(Rectangle().inset(by: -13))
+                        .contentShape(ComposerHitShape(top: 13, leading: 13,
+                                                       bottom: 13, trailing: 13))
                 }
                 .buttonStyle(.plain)
-                .contentShape(Rectangle().inset(by: -13))
+                .contentShape(ComposerHitShape(top: 13, leading: 13,
+                                               bottom: 13, trailing: 13))
                 .accessibilityLabel(Text(AppLocalized("移除")))
             }
             Spacer(minLength: 0)
@@ -5729,14 +5745,12 @@ private struct CatStickerKey: View {
                 .fill(ChatColors.primaryText, style: FillStyle(eoFill: true))
                 .frame(width: glyphSize, height: glyphSize)
                 .frame(width: 35, height: 35)
-                .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous)
-                    .inset(by: EdgeInsets(top: -4.5, leading: -3.5,
-                                          bottom: -4.5, trailing: -3.5)))
+                .contentShape(ComposerHitShape(top: 4.5, leading: 3.5,
+                                               bottom: 4.5, trailing: 3.5))
         }
         .buttonStyle(CatPressStyle())
-        .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous)
-            .inset(by: EdgeInsets(top: -4.5, leading: -3.5,
-                                  bottom: -4.5, trailing: -3.5)))
+        .contentShape(ComposerHitShape(top: 4.5, leading: 3.5,
+                                       bottom: 4.5, trailing: 3.5))
         .accessibilityLabel(Text(AppLocalized("表情包")))
     }
 }
