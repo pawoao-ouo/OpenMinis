@@ -114774,60 +114774,60 @@
         }
       }
     },
-    "When on, the keyboard pops up automatically after the model finishes replying so the input is ready for a follow-up. On by default; turn off if you prefer to read the response without an unexpected keyboard.": {
+    "When on, the keyboard pops up automatically after the model finishes replying so the input is ready for a follow-up. Off by default; turn on if you want the input ready for a follow-up without tapping.": {
       "localizations": {
         "de": {
           "stringUnit": {
             "state": "translated",
-            "value": "Wenn aktiviert, wird die Tastatur automatisch eingeblendet, sobald das Modell mit der Antwort fertig ist, sodass die Eingabe für eine Anschlussfrage bereit ist. Standardmäßig aktiviert; deaktiviere es, wenn du die Antwort ohne unerwartete Tastatur lesen möchtest."
+            "value": "Wenn aktiviert, wird die Tastatur automatisch eingeblendet, sobald das Modell mit der Antwort fertig ist, sodass die Eingabe für eine Anschlussfrage bereit ist. Standardmäßig deaktiviert; aktiviere es, wenn du die Eingabe nach der Antwort gleich bereit haben möchtest."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "When on, the keyboard pops up automatically after the model finishes replying so the input is ready for a follow-up. On by default; turn off if you prefer to read the response without an unexpected keyboard."
+            "value": "When on, the keyboard pops up automatically after the model finishes replying so the input is ready for a follow-up. Off by default; turn on if you want the input ready for a follow-up without tapping."
           }
         },
         "es": {
           "stringUnit": {
             "state": "translated",
-            "value": "Si está activado, el teclado aparece automáticamente cuando el modelo termina de responder, para que puedas escribir un mensaje de seguimiento. Está activado de forma predeterminada; desactívalo si prefieres leer la respuesta sin que aparezca el teclado."
+            "value": "Si está activado, el teclado aparece automáticamente cuando el modelo termina de responder, para que puedas escribir un mensaje de seguimiento. Está desactivado de forma predeterminada; actívalo si quieres escribir una respuesta de seguimiento sin tocar la pantalla."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Lorsque activé, le clavier apparaît automatiquement une fois que le modèle a fini de répondre, afin que la saisie soit prête pour une question de suivi. Activé par défaut ; désactive-le si tu préfères lire la réponse sans clavier inattendu."
+            "value": "Lorsque activé, le clavier apparaît automatiquement une fois que le modèle a fini de répondre, afin que la saisie soit prête pour une question de suivi. Désactivé par défaut ; active-le si tu veux pouvoir enchaîner sans toucher l’écran."
           }
         },
         "ja": {
           "stringUnit": {
             "state": "translated",
-            "value": "オンにすると、モデルの返信が完了した後にキーボードが自動的に表示され、続けて入力できる状態になります。デフォルトでオン。予期しないキーボードなしで返信を読みたい場合はオフにしてください。"
+            "value": "オンにすると、モデルの返信が完了した後にキーボードが自動的に表示され、続けて入力できる状態になります。デフォルトはオフ。返信後すぐ入力したい場合はオンにしてください。"
           }
         },
         "ko": {
           "stringUnit": {
             "state": "translated",
-            "value": "켜면 모델이 답변을 마친 후 키보드가 자동으로 나타나 후속 입력을 바로 할 수 있습니다. 기본값은 켜짐이며, 예기치 않은 키보드 없이 답변을 읽고 싶으면 끄세요."
+            "value": "켜면 모델이 답변을 마친 후 키보드가 자동으로 나타나 후속 입력을 바로 할 수 있습니다. 기본값은 꺼짐이며, 답변 후 바로 입력하고 싶으면 켜세요."
           }
         },
         "ru": {
           "stringUnit": {
             "state": "translated",
-            "value": "Когда включено, клавиатура появляется автоматически после того, как модель закончит отвечать, чтобы поле ввода было готово для следующего вопроса. Включено по умолчанию; отключите, если предпочитаете читать ответ без неожиданной клавиатуры."
+            "value": "Когда включено, клавиатура появляется автоматически после того, как модель закончит отвечать, чтобы поле ввода было готово для следующего вопроса. Отключено по умолчанию; включите, если хотите сразу продолжить ввод после ответа."
           }
         },
         "zh-Hans": {
           "stringUnit": {
             "state": "translated",
-            "value": "开启后，模型回复完成后会自动弹出键盘，方便继续追问。默认开启；若你希望在阅读回复时不被意外弹出的键盘打扰，可关闭。"
+            "value": "开启后，模型回复完成后会自动弹出键盘，方便继续追问。默认关闭；若你希望回复后自动弹出键盘、方便继续追问，可开启。"
           }
         },
         "zh-Hant": {
           "stringUnit": {
             "state": "translated",
-            "value": "開啟後，模型回覆完成後會自動彈出鍵盤，方便繼續追問。預設開啟；若你希望在閱讀回覆時不被意外彈出的鍵盤打擾，可關閉。"
+            "value": "開啟後，模型回覆完成後會自動彈出鍵盤，方便繼續追問。預設關閉；若你希望回覆後自動彈出鍵盤、方便繼續追問，可開啟。"
           }
         }
       }

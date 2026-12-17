@@ -85,6 +85,9 @@ final class ChatMessage: Identifiable, ObservableObject {
     /// still in progress, and for history reloaded from DB (rows fall back
     /// to a deterministic per-block summary).
     @Published var turnSummary: String?
+    /// 摘要任务写回时的回合代次。重试/继续复用同一条消息时 +1，
+    /// 迟到的旧摘要任务看到代次变了就不写，免得把刚清掉的旧摘要写回来。
+    var turnSummaryRevision: Int = 0
     /// SF Symbol name for systemInfo rows (e.g. "brain.head.profile", "arrow.down.right.and.arrow.up.left").
     var systemIcon: String?
     /// LLM-generated compact summary (for display in info sheet on compact divider).

@@ -187,7 +187,9 @@ final class MessageListLayout: UICollectionViewLayout {
 
     override var collectionViewContentSize: CGSize {
         let width = collectionView?.bounds.width ?? 0
-        return CGSize(width: width, height: totalHeight + trailingBottomSpace)
+        // 空会话没有内容，尾巴留白也不该凭空变出 16pt 可滚区域。
+        let trailing = totalHeight > 0 ? trailingBottomSpace : 0
+        return CGSize(width: width, height: totalHeight + trailing)
     }
 
     override func prepare() {

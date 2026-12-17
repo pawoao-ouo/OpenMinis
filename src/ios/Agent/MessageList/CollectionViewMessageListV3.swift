@@ -121,17 +121,13 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
         coord.onExpandBrowser = onExpandBrowser
         coord.maxContentWidth = maxContentWidth
 
-        // Bottom inset base = input bar + tool bar overlay height + breathing room.
+        // Bottom inset base = input bar + tool bar overlay height.
         // applySubViewportCompensation is the only writer of cv.contentInset.bottom;
         // it reads coord.baseBottomInset and adds overflow on top when needed.
         //
-        // [T-bottom-occluded 0a6d3c92] introduced +16 to fix a perceived
-        // clip of the last bubble's bottom text. That report turned out
-        // to be the cell-height bug fixed in [ClipFix 2026-05-16]
-        // (boundingRect / mtv missing textContainerInset). With cell
-        // heights now accurate the +16 breathing room becomes pure
-        // dead space — observed as ~100pt gap between the last bubble
-        // and the composer top. Restored to the historical +8.
+        // 呼吸留白不在这里：它已经挪进布局尾巴（MessageListLayout.
+        // trailingBottomSpace，数值取自 ChatRowMetrics.bottomBreathingRoom），
+        // 是内容的一部分，inset 只负责输入栏和浮动条。
         // [T-send-composer-shrink-absorb] `inputBarHeight` is debounced. Any
         // part of a shrink the composer has already reported and appended rows
         // have already consumed is taken out here too, so a re-render between
@@ -1924,16 +1920,22 @@ extension CollectionViewMessageListV3 {
             // visible assistant row is NOT safe: an agent turn may span multiple
             // raw DB rows/tool pairs, so use the existing safe suffix-delete path
             // from the preceding user bubble instead.
-            bridge.onRegenerate = (message.role == .assistant && !vm.isProcessing)
+            // [生成中旧回复可长按 12-17] 这两个回调只按消息本身给，不再看
+            // 全局 isProcessing。正在流式的那条由 BridgedAssistantBlockV3
+            // 用 bridge.isStreaming 挡（流式重配 cell 会把卡收掉）；已完成的
+            // 旧回复在别处生成时也能长按开卡，复制/播放/反馈照常可用。
+            // 重新生成/删除在卡里按 vm.isProcessing 禁用，回调内部的
+            // isProcessing 防护（regenerate / deleteSingleMessage）保留。
+            bridge.onRegenerate = (message.role == .assistant)
                 ? { [weak vm] in vm?.regenerateAssistantMessage(message.id) } : nil
             // [T-regen-truncate-confirm] 卡片弹确认前现算：这条回复之后还有
-            // 多少条会被整段截掉。门槛跟 onRegenerate 完全一致。
-            bridge.onRegenerateTruncation = (message.role == .assistant && !vm.isProcessing)
+            // 多少条会被整段截掉。真执行时再算，生成中返回 nil 不弹确认。
+            bridge.onRegenerateTruncation = (message.role == .assistant)
                 ? { [weak vm] in
                     guard let vm, !vm.isProcessing else { return nil }
                     return vm.regenerateTruncationInfo(forAssistant: message.id)
                 } : nil
-            bridge.onDeleteMessage = (message.role == .assistant && !vm.isProcessing)
+            bridge.onDeleteMessage = (message.role == .assistant)
                 ? { [weak self] in self?.onRequestDeleteAssistant?(message.id) } : nil
             bridge.onFeedback = (message.role == .assistant)
                 ? { [weak vm] text in
@@ -5005,11 +5007,15 @@ extension CollectionViewMessageListV3 {
                 // [种子高度对齐实测] 从行常量推（图标 21 比 14pt 文字高），
                 // 不再写死 44。
                 return ChatRowMetrics.turnSummaryHeight
-            case .assistantFooter:
-                // 状态相关的真实值由 Coordinator.footerEstimateHeight 给；
-                // 这里兜底只给「有内容但不知道状态」的最小真实高度 24，
-                // 不再给 4 —— 4 会让内容高度短一截。
-                return 24
+            case .assistantFooter(let msgId):
+                // 通用估算不再写死 24：能看到的错误/用量就按真实值给，
+                // 看不见的继续/黄标由 Coordinator.footerEstimateHeight 覆盖。
+                guard let msg = messages.first(where: { $0.id == msgId }) else { return 0 }
+                return ChatBehaviorCore.footerHeightEstimate(
+                    hasError: msg.error != nil,
+                    hasResume: false,
+                    hasRetryMarker: false,
+                    hasUsage: msg.streamInterruptCount > 0)
             case .timeDivider:
                 // 胶囊本身 22pt + 上下各 6pt 内边距。
                 return 34

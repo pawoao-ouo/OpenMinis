@@ -3668,7 +3668,9 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         lastMsg.error = nil
         lastMsg.streamInterruptCount = 0
         // [重试清旧摘要 12-17] 上一轮的一行摘要留着，纯思考阶段会先露出来。
+        // 代次一起推进：还在算的旧摘要任务写回时会被这道校验拦住。
         lastMsg.turnSummary = nil
+        lastMsg.turnSummaryRevision &+= 1
 
         // [T-error-persist-retry-clear-ios] Also clear the PERSISTED error_info,
         // and do it BEFORE agentHistory.removeLast() below severs the only link
@@ -3903,6 +3905,11 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             resumeUnansweredUserTurn()
             return
         }
+
+        // [resume 旧摘要 12-17] 继续的是同一条消息，摘要会随新内容过期；
+        // 清掉并推进代次，正在算的旧摘要任务写回时会被拦住。
+        lastMsg.turnSummary = nil
+        lastMsg.turnSummaryRevision &+= 1
 
         // [T-ios-retry-keyboard] Same origin as retry(): continuing an
         // interrupted turn is not a fresh send.
@@ -4877,8 +4884,8 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     /// assistant-message creation runs inside the async Task (after kernel
     /// boot + concurrency gate), so without preparing UI here the user sees
     /// no feedback for hundreds of ms after pressing "Retry" / "Re-run From
-    /// Here". Synchronously prepare the message that the TypingIndicator
-    /// keys off:
+    /// Here". Synchronously prepare the message that the composer's waiting
+    /// state keys off:
     ///   * resumeAt == nil → append a placeholder assistant ChatMessage and
     ///     set `isAwaitingModelResponse = true`. runAgentLoop is then
     ///     instructed to RESUME into that placeholder (resumingAt =
@@ -4886,12 +4893,10 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
     ///     second assistant message and we don't double-create.
     ///   * resumeAt != nil → caller already has a surviving assistant turn
     ///     they want to continue (sub-message cut); just flip its
-    ///     `isAwaitingModelResponse = true` so the typing indicator shows on
-    ///     it until the new content starts streaming.
-    /// TypingIndicator's gate is
-    /// `isLast && vm.isProcessing && (!hasVisibleContent || isAwaiting…)`
-    /// — covered for both cases since `isProcessing = true` is set below and
-    /// `messages.last` is the prepared assistant in each case.
+    ///     `isAwaitingModelResponse = true` so the composer's three dots show
+    ///     until the new content starts streaming.
+    /// Either way `isProcessing = true` is set below and `messages.last` is
+    /// the prepared assistant, so the composer's dot state is covered.
     /// [S14] `awaitBeforeRun`: a truncation Task the caller dispatched
     /// (retryFromMessage / retryFromToolBlock) that must complete before
     /// this loop persists anything. The truncate-then-rerun order used to
@@ -5053,8 +5058,9 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         }) else { return }
         let asstMsg = messages[asstMsgIdx]
         // 从工具块重跑也要清掉上一轮的摘要，不然新的一轮还没工具说明，
-        // 汇总行就先显示旧摘要。
+        // 汇总行就先显示旧摘要。代次推进，迟到的旧摘要任务不许写回。
         asstMsg.turnSummary = nil
+        asstMsg.turnSummaryRevision &+= 1
         guard let blockIdx = asstMsg.blocks.firstIndex(where: { $0.id == blockId }) else { return }
         guard let targetToolUseId = asstMsg.blocks[blockIdx].toolUseId, !targetToolUseId.isEmpty else {
             // Not a tool block — nothing to anchor on.

@@ -492,7 +492,7 @@ enum ChatBehaviorCore {
     }
 
     /// 收尾重测目标：正在生成的那条（末块/工具组/全部汇总行/footer）
-    /// + 还在跑工具的旧消息（各自最后一块/工具组/汇总行/footer）。
+    /// + 还在跑工具的旧消息（末块/工具组/全部汇总行/footer）。
     static func remeasureTargets(rows: [TailRow],
                                  activeMessageId: UUID?,
                                  liveMessageIds: Set<UUID>) -> Set<Int> {
@@ -508,13 +508,10 @@ enum ChatBehaviorCore {
             if let lastGroup = mine.last(where: { $0.kind == .toolGroup }) {
                 out.insert(lastGroup.index)
             }
-            if id == activeMessageId {
-                // turnSummary 是整条消息共用的一句：它一落地，这条消息里
-                // 每一行汇总行都要重测，不只最后一行。
-                for row in mine where row.kind == .summary { out.insert(row.index) }
-            } else if let lastSummary = mine.last(where: { $0.kind == .summary }) {
-                out.insert(lastSummary.index)
-            }
+            // turnSummary 是整条消息共用的一句：它一落地，这条消息里每一行
+            // 汇总行都要重测，不只最后一行。还在跑工具的旧回合也一样，
+            // 否则收尾只带最后一行，前面的汇总行留着旧高度。
+            for row in mine where row.kind == .summary { out.insert(row.index) }
             if let lastFooter = mine.last(where: { $0.kind == .footer }) {
                 out.insert(lastFooter.index)
             }
@@ -547,6 +544,11 @@ enum ChatBehaviorCore {
         return delta > (isTailExempt ? 0.5 : 2)
     }
 
+    /// 迟到的摘要任务能不能写：回合代次必须还是发起时那一代。
+    static func shouldApplyTurnSummary(capturedRevision: Int, currentRevision: Int) -> Bool {
+        capturedRevision == currentRevision
+    }
+
     /// footer 的真实估算高度：错误/继续条 48，黄标/用量 24，空 0。
     /// 以前一律给 4，她上滑时内容高度会短一截。
     static func footerHeightEstimate(hasError: Bool, hasResume: Bool,
@@ -556,7 +558,7 @@ enum ChatBehaviorCore {
         return 0
     }
 
-    /// 一次性迁移：老安装存过的 autoFocus=true（旧默认）重制为关。
+    /// 一次性迁移：老安装存过的 autoFocus=true（旧默认）重置为关。
     /// 带版本标记只跑一次；之后她再打开就尊重她。
     enum AutoFocusMigration {
         static let valueKey = "chat.autoFocusAfterReply"

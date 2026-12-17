@@ -1095,14 +1095,16 @@ extension ConfigRegistry {
         // switch that changed nothing. Removed rather than rewired.
         // [T-keyboard-auto-pop default flip] Off by default.
         //
+        // 界面开关本体在装扮中心 → 聊天（DressingChatSheet），这里只是给
+        // CLI / minis-config 的注册视图，两处读写同一个键。
         // [composer-one-line 12-15 醒醒] 她没碰输入栏就不许涨：自动聚焦会
         // 让输入栏自己从一行变成两行，盖住最后一条气泡。默认关掉；显式
         // 打开的仍按原来的 1.5 秒逻辑走。
-        // Mirrors the Settings → Chat toggle in ContentView.
+        // Mirrors the toggle in DressingShopView（装扮中心 → 聊天）.
         r.register(AppStorageBoolField(
             path: "chat.autoFocusAfterReply",
             displayName: "Auto-focus input after reply",
-            description: "When ON, the keyboard pops up automatically ~1.5s after the model finishes a reply so the input is ready for a follow-up. Turn OFF if you prefer to read the response without an unexpected keyboard.",
+            description: "When ON, the keyboard pops up automatically ~1.5s after the model finishes a reply so the input is ready for a follow-up. Off by default; turn ON if you want the input ready without tapping.",
             userDefaultsKey: "chat.autoFocusAfterReply",
             defaultValue: false
         ))

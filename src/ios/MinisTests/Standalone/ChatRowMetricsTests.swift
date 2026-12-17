@@ -440,13 +440,16 @@ struct ChatRowMetricsTests {
             .init(index: 4, messageId: liveA, kind: .summary),
             .init(index: 5, messageId: liveA, kind: .toolGroup),
             .init(index: 6, messageId: liveA, kind: .footer),
+            .init(index: 7, messageId: oldA, kind: .summary),
+            .init(index: 8, messageId: liveA, kind: .summary),
         ]
         let targets = ChatBehaviorCore.remeasureTargets(
             rows: refs, activeMessageId: oldA, liveMessageIds: [liveA])
         check("回合以工具组结尾：工具组进目标", targets.contains(1))
         check("旧回合还在跑工具：它的块也进目标", targets.contains(2))
+        check("旧回合所有汇总行都进目标（不只最后一行）", targets.contains(7))
         check("新回合的块进目标", targets.contains(3))
-        check("汇总行进目标", targets.contains(4))
+        check("活跃回合两行汇总都进目标", targets.contains(4) && targets.contains(8))
         check("footer 进目标", targets.contains(6))
         // 延迟高度：收尾重测把代次推进后，旧记录不许再写回。
         // 走真正的状态机（布局读的是同一份），不是两条字面量比较。
@@ -461,6 +464,11 @@ struct ChatRowMetricsTests {
               ChatBehaviorCore.deferredHeightToApply(pending: 45, isLive: epoch.isLive) == nil)
         epoch.record()
         check("重测之后新记录的延迟高度算数", epoch.isLive)
+        // 摘要任务回合代次：旧任务不许把过期摘要写回来
+        check("同一代次的摘要可以写",
+              ChatBehaviorCore.shouldApplyTurnSummary(capturedRevision: 3, currentRevision: 3))
+        check("重试/继续推进代次后旧摘要写不进",
+              !ChatBehaviorCore.shouldApplyTurnSummary(capturedRevision: 3, currentRevision: 4))
         // 自测量门：尾巴 1.5pt 要收，普通缓存格 1.5pt 不收
         check("尾巴 1.5pt 接收",
               ChatBehaviorCore.shouldAcceptSelfSizeDelta(1.5, hasCachedHeight: true, isTailExempt: true))
@@ -496,6 +504,97 @@ struct ChatRowMetricsTests {
         } else {
             check("UserDefaults 可创建", false)
         }
+
+        // [20] 接线层：长按门控、主题键尺寸、摘要代次真的接在视图上
+        print("\n[20] 接线层")
+        let here = URL(fileURLWithPath: #file).deletingLastPathComponent()
+        let iosRoot = here.deletingLastPathComponent().deletingLastPathComponent()
+        func readSource(_ rel: String) -> String {
+            (try? String(contentsOf: iosRoot.appendingPathComponent(rel), encoding: .utf8)) ?? ""
+        }
+        func slice(_ text: String, from: String, to: String) -> String {
+            guard let a = text.range(of: from) else { return "" }
+            guard let b = text.range(of: to, range: a.upperBound..<text.endIndex) else {
+                return String(text[a.lowerBound...])
+            }
+            return String(text[a.lowerBound..<b.lowerBound])
+        }
+        let listSrc = readSource("Agent/MessageList/CollectionViewMessageListV3.swift")
+        let chatSrc = readSource("Views/Chat/AIChatView.swift")
+        let cardSrc = readSource("Views/Chat/MessageActionCard.swift")
+        let summarySrc = readSource("Agent/Chat/AIChatViewModel+BlockSummary.swift")
+        let modelSrc = readSource("Agent/Chat/ChatModels.swift")
+        let layoutSrc = readSource("Agent/MessageList/MessageListLayout.swift")
+        let coreSrc = readSource("Agent/MessageList/ChatRowMetricsCore.swift")
+        let stringsSrc = readSource("Localizable.xcstrings")
+        check("接线源文件都读到了",
+              !listSrc.isEmpty && !chatSrc.isEmpty && !cardSrc.isEmpty
+              && !summarySrc.isEmpty && !modelSrc.isEmpty && !layoutSrc.isEmpty
+              && !coreSrc.isEmpty && !stringsSrc.isEmpty)
+
+        // 长按门控：回调不再看全局 isProcessing；流式那条仍用 isStreaming 挡
+        check("updateBridge 不再按全局生成态清空重答回调",
+              listSrc.contains("bridge.onRegenerate = (message.role == .assistant)")
+              && !listSrc.contains("bridge.onRegenerate = (message.role == .assistant && !vm.isProcessing)"))
+        check("流式消息的重答回调仍被 isStreaming 挡",
+              listSrc.contains("onRegenerate: bridge.isStreaming ? nil : bridge.onRegenerate"))
+        check("旧回复的删除回调生成中也在",
+              listSrc.contains("bridge.onDeleteMessage = (message.role == .assistant)"))
+        check("卡片生成中禁用重答/删除",
+              cardSrc.contains("var isTurnGenerating: Bool = false")
+              && cardSrc.contains("disabled: isTurnGenerating")
+              && cardSrc.contains(".disabled(tile.disabled)"))
+        check("聊天页把生成态接进卡片",
+              chatSrc.contains("isTurnGenerating: vm.isProcessing"))
+
+        // 主题包表情键：图片内缩 26，不再满幅 35
+        let roundImage = slice(chatSrc, from: "private func composerRoundImage",
+                               to: "/// 加号")
+        check("主题图片键内缩到 26",
+              roundImage.contains(".frame(width: 26, height: 26)")
+              && roundImage.contains(".frame(width: 35, height: 35)"))
+
+        // 单行占位按钮：只藏文字，按钮保留焦点
+        let idleRow = slice(chatSrc, from: "private var idleComposerRow",
+                            to: "private var inputBottomRow")
+        check("生成中占位按钮仍有无障碍标签",
+              idleRow.contains(".accessibilityLabel(Text(showsComposerThinkingDots"))
+        check("生成中占位按钮不再整颗隐藏",
+              !idleRow.contains(".accessibilityHidden(showsComposerThinkingDots)\n            stickerKey"))
+
+        // 点击区：三颗主键分边吃到半格间距，不互相覆盖
+        check("左右键点击区按边分配",
+              chatSrc.contains("composerKeyHitShape(.leading)")
+              && chatSrc.contains("composerKeyHitShape(.trailing)"))
+        check("点击区只吃半格间距（3.5）",
+              chatSrc.contains("lead = -4.5; trail = -3.5")
+              && chatSrc.contains("lead = -3.5; trail = -3.5"))
+        check("模型胶囊两个按钮各补 44 高",
+              chatSrc.contains("leading: -11") && chatSrc.contains("top: -14"))
+        check("贴纸叉/编辑退出点击区不占布局",
+              chatSrc.contains("Rectangle().inset(by: -13)")
+              && chatSrc.contains("top: -10, leading: -6"))
+
+        // 摘要任务回合代次
+        check("摘要写入前校验回合代次",
+              summarySrc.contains("ChatBehaviorCore.shouldApplyTurnSummary")
+              && summarySrc.contains("turnSummaryRevision"))
+        check("消息有摘要代次字段",
+              modelSrc.contains("var turnSummaryRevision: Int = 0"))
+        let vmSrc = readSource("Agent/Chat/AIChatViewModel.swift")
+        check("重试与继续都推进摘要代次",
+              vmSrc.components(separatedBy: "turnSummaryRevision &+= 1").count - 1 >= 3)
+
+        // 窄项接线
+        check("空会话不再多 16pt 尾巴",
+              layoutSrc.contains("let trailing = totalHeight > 0 ? trailingBottomSpace : 0"))
+        check("页脚通用估算不再写死 24",
+              listSrc.contains("case .assistantFooter(let msgId):")
+              && listSrc.contains("hasUsage: msg.streamInterruptCount > 0"))
+        check("旧回合所有汇总行都进收尾目标",
+              coreSrc.contains("for row in mine where row.kind == .summary"))
+        check("自动聚焦说明不再写默认开启",
+              stringsSrc.contains("默认关闭；若你希望回复后自动弹出键盘、方便继续追问，可开启。"))
 
         // [18] CoreText 真排一遍，对照单行 / 三行中文的种子
         //

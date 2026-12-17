@@ -11,12 +11,18 @@ import Foundation
 extension AIChatViewModel {
     /// Called at the end of runAgentLoop. Spawns an async task; never blocks.
     func generateTurnSummary(for message: ChatMessage) {
+        // 回合代次在**发起时**拍下：算摘要期间她若重试/继续，会把这个值
+        // 推进；迟到的旧任务就不许再把过期摘要写回来。
+        let revision = message.turnSummaryRevision
         Task { @MainActor [weak self] in
             guard let self else { return }
             let blocks = message.blocks.filter { $0.kind == .thinking || $0.kind.isToolKind }
             guard !blocks.isEmpty else { return }
             let summary = await self.summarizeTurnBlocks(blocks)
                 ?? TurnSummarySegments.fallbackSummary(for: blocks)
+            guard ChatBehaviorCore.shouldApplyTurnSummary(
+                capturedRevision: revision,
+                currentRevision: message.turnSummaryRevision) else { return }
             message.turnSummary = summary
         }
     }

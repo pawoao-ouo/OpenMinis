@@ -1950,10 +1950,12 @@ struct AIChatView: View {
         .overlay {
             ZStack {
                 if let payload = actionCardPayload {
-                    MessageActionOverlay(request: payload, onClose: {
+                    MessageActionOverlay(request: payload,
+                                         onClose: {
                         // 收尾动画回调可能晚到；别把新弹的那张一起清掉。
                         if actionCardPayload?.id == payload.id { actionCardPayload = nil }
-                    })
+                    },
+                                         isTurnGenerating: vm.isProcessing)
                     .zIndex(600)
                 }
                 if let feedback = feedbackPayload {
@@ -3426,6 +3428,24 @@ struct AIChatView: View {
     /// 托盘打开时外层左右留白收成 0；文字/头部内容补回 12，别横移。
     private var composerAttachedCompensation: CGFloat { showStickerPanel ? 12 : 0 }
 
+    /// 输入栏小键的点击区：高 44；横向只吃到自己那一半间距（3.5），
+    /// 相邻键在边界正好接上、谁也不覆盖谁。视觉 35 和间距 7 都不动。
+    private enum ComposerKeyEdge {
+        case leading, middle, trailing
+    }
+
+    private func composerKeyHitShape(_ edge: ComposerKeyEdge) -> some Shape {
+        let lead: CGFloat
+        let trail: CGFloat
+        switch edge {
+        case .leading: lead = -4.5; trail = -3.5
+        case .middle: lead = -3.5; trail = -3.5
+        case .trailing: lead = -3.5; trail = -4.5
+        }
+        return RoundedRectangle(cornerRadius: 22, style: .continuous)
+            .inset(by: EdgeInsets(top: -4.5, leading: lead, bottom: -4.5, trailing: trail))
+    }
+
     private var idleComposerRow: some View {
         HStack(spacing: 7) {
             plusKey
@@ -3449,7 +3469,11 @@ struct AIChatView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityHidden(showsComposerThinkingDots)
+            // 只藏占位文字，按钮本身保留无障碍焦点（生成中读屏还能点进
+            // 输入区）；此时用「输入框」当标签，不和上方「Thinking…」抢读。
+            .accessibilityLabel(Text(showsComposerThinkingDots
+                ? AppLocalized("输入框")
+                : composerPlaceholder))
             stickerKey
             sendPauseKey
         }
@@ -3525,7 +3549,7 @@ struct AIChatView: View {
     /// HTML 让常态和听写两条工具栏同高、整条替换，两个问题一起消失。
     private var dictationToolbar: some View {
         HStack(spacing: 7) {
-            composerRoundKey("xmark") {
+            composerRoundKey("xmark", hitEdge: .leading) {
                 VoiceLog.log("dictation cancel")
                 cancelDictation()
             }
@@ -3534,7 +3558,7 @@ struct AIChatView: View {
             DictationWave(levels: speechManager.audioLevels)
                 .frame(maxWidth: .infinity)
 
-            composerRoundKey("stop.fill") {
+            composerRoundKey("stop.fill", hitEdge: .middle) {
                 VoiceLog.log("dictation stop → transcribe")
                 stopDictationAndTranscribe(send: false)
             }
@@ -3571,8 +3595,10 @@ struct AIChatView: View {
                 .foregroundStyle(CSSThemeVariables.bg(scope: ThemeColorLayer.chat))
                 .frame(width: 35, height: 35)
                 .background(Circle().fill(CSSThemeVariables.textMain(scope: ThemeColorLayer.chat)))
+                .contentShape(composerKeyHitShape(.trailing))
         }
         .buttonStyle(PrimaryPressStyle())
+        .contentShape(composerKeyHitShape(.trailing))
         .accessibilityLabel(Text("转文字并发送"))
     }
 
@@ -3627,10 +3653,12 @@ struct AIChatView: View {
         }
     }
 
-    /// 34 的圆、18 的字形——上游那颗键的尺寸,照着画。
+    /// 35 的圆、18 的字形。
     /// [T-composer-rebuild 11-10] 配色走主题变量(CSSThemeVariables / ChatColors),
     /// 不写死色值,换皮肤时它跟着走。
-    private func composerRoundKey(_ symbol: String, active: Bool = false, action: @escaping () -> Void) -> some View {
+    private func composerRoundKey(_ symbol: String, active: Bool = false,
+                                  hitEdge: ComposerKeyEdge = .middle,
+                                  action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 18, weight: .medium))
@@ -3644,38 +3672,40 @@ struct AIChatView: View {
                 .background(ChatColors.inputIconBg)
                 .clipShape(Circle())
                 .overlay(Circle().stroke(ChatColors.inputIconBorder, lineWidth: 0.5))
-                // 视觉 35，点击区 44；视觉尺寸和间距不跟着变。
-                .contentShape(Circle().inset(by: -4.5))
+                // 视觉 35，点击区 44 高；横向不越界抢邻居。
+                .contentShape(composerKeyHitShape(hitEdge))
         }
         // [input-bar-liquid-glass] Press scale on the round keys (HTML
         // .tool-icon-btn:active), reusing the send key's press style.
         .buttonStyle(MorphPressStyle())
-        .contentShape(Circle().inset(by: -4.5))
+        .contentShape(composerKeyHitShape(hitEdge))
     }
 
-    /// 图片版圆键:和 composerRoundKey 同一套外壳(34pt 圆、主题底、描边),
-    /// 只是里面放一张图而不是系统符号。图是黑底不透明,盖满圆内,
-    /// 所以不用再套前景色;active 态不染色,托盘开着本身就是状态。
+    /// 图片版圆键：和 composerRoundKey 同一套外壳（35 的键位、主题底、描边），
+    /// 里面那张主题包图内缩到 26，和默认表情猫字形同一光学尺寸。
     private func composerRoundImage(_ name: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
+            // 主题包图片内缩到 26，和默认表情猫字形同一光学尺寸；
+            // 35 的键位和圆底不动，换主题包不再突然大一圈。
             Image(name)
                 .resizable()
-                .scaledToFill()
+                .scaledToFit()
+                .frame(width: 26, height: 26)
                 .frame(width: 35, height: 35)
                 .background(ChatColors.inputIconBg)
                 .clipShape(Circle())
                 .overlay(Circle().stroke(ChatColors.inputIconBorder, lineWidth: 0.5))
-                .contentShape(Circle().inset(by: -4.5))
+                .contentShape(composerKeyHitShape(.middle))
         }
         // [input-bar-liquid-glass] Same press scale as the symbol keys.
         .buttonStyle(MorphPressStyle())
-        .contentShape(Circle().inset(by: -4.5))
+        .contentShape(composerKeyHitShape(.middle))
     }
 
     /// 加号:开小抽屉卡片(照片/文件/表情包/语音输入/记忆/技能/连接器…)。
     /// 功能一个不少,搬的是原来那颗加号键的整套动作,只是外壳换成上游的圆。
     private var plusKey: some View {
-        composerRoundKey("plus") {
+        composerRoundKey("plus", hitEdge: .leading) {
             // 键盘和抽屉不同时站着,否则卡片会被顶上去。
             if inputFocused { inputFocused = false }
             if showStickerPanel { closeComposerTray(focusKeyboard: false) }
@@ -3719,7 +3749,7 @@ struct AIChatView: View {
     /// 复刻 HTML .model-pill-btn。名字点开模型选择,档位标签点开思考强度 —
     /// 同一张表,和加号抽屉里那两项开的是同一个 sheet
     /// (PlusPanelItemType.sparkles / .thinking)。外壳复用圆键那套
-    /// (34 高、主题底、0.5 描边);名字超长就截断,不撑宽整条栏。
+    /// (35 高、主题底、0.5 描边);名字超长就截断,不撑宽整条栏。
     private var modelPill: some View {
         HStack(spacing: 6) {
             Button {
@@ -3732,6 +3762,10 @@ struct AIChatView: View {
                     .truncationMode(.tail)
             }
             .buttonStyle(.plain)
+            // 44 高点击区：向上/下各探 14，向左吃掉胶囊左留白、向右吃到
+            // 6pt 间隔的一半；跟右边档位键在间隔中线接上，不互相覆盖。
+            .contentShape(Rectangle().inset(by: EdgeInsets(top: -14, leading: -11,
+                                                           bottom: -14, trailing: -3)))
             .accessibilityLabel(Text(AppLocalized("切换模型")))
             if let level = thinkingLevelDisplayName {
                 Button {
@@ -3746,6 +3780,9 @@ struct AIChatView: View {
                         .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                // 同上：44 高；左边让 3（间隔中线），右边吃胶囊右留白。
+                .contentShape(Rectangle().inset(by: EdgeInsets(top: -14, leading: -3,
+                                                               bottom: -14, trailing: -10)))
                 .accessibilityLabel(Text(AppLocalized("思考强度")))
             }
         }
@@ -3858,10 +3895,10 @@ struct AIChatView: View {
                 }
             }
             .frame(width: 35, height: 35)
-            .contentShape(Circle().inset(by: -4.5))
+            .contentShape(composerKeyHitShape(.trailing))
         }
         .buttonStyle(InstantPressStyle())
-        .contentShape(Circle().inset(by: -4.5))
+        .contentShape(composerKeyHitShape(.trailing))
         // [voice-removed 12-05] 空输入整颗键点不动（跟上游的灰箭头一致）。
         .disabled(!generating && !editing && !hasBody)
         .accessibilityLabel(Text(generating
@@ -3918,7 +3955,12 @@ struct AIChatView: View {
             .overlay(
                 Capsule().strokeBorder(CSSThemeVariables.optionBorder(), lineWidth: 1.0)
             )
+            // 视觉和右边距不动，只把点击区撑到 44 高左右。
+            .contentShape(Rectangle().inset(by: EdgeInsets(top: -10, leading: -6,
+                                                          bottom: -10, trailing: -6)))
         }
+        .contentShape(Rectangle().inset(by: EdgeInsets(top: -10, leading: -6,
+                                                      bottom: -10, trailing: -6)))
     }
 
     /// Speech language badge, mounted on the recording waveform.
@@ -4652,8 +4694,12 @@ struct AIChatView: View {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 18))
                         .foregroundStyle(Color.secondary)
+                        // 视觉还是 18，点击区撑到 44；不占布局、不推间距。
+                        .contentShape(Rectangle().inset(by: -13))
                 }
                 .buttonStyle(.plain)
+                .contentShape(Rectangle().inset(by: -13))
+                .accessibilityLabel(Text(AppLocalized("移除")))
             }
             Spacer(minLength: 0)
         }
@@ -5683,10 +5729,14 @@ private struct CatStickerKey: View {
                 .fill(ChatColors.primaryText, style: FillStyle(eoFill: true))
                 .frame(width: glyphSize, height: glyphSize)
                 .frame(width: 35, height: 35)
-                .contentShape(Circle().inset(by: -4.5))
+                .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous)
+                    .inset(by: EdgeInsets(top: -4.5, leading: -3.5,
+                                          bottom: -4.5, trailing: -3.5)))
         }
         .buttonStyle(CatPressStyle())
-        .contentShape(Circle().inset(by: -4.5))
+        .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous)
+            .inset(by: EdgeInsets(top: -4.5, leading: -3.5,
+                                  bottom: -4.5, trailing: -3.5)))
         .accessibilityLabel(Text(AppLocalized("表情包")))
     }
 }

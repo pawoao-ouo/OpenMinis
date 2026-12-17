@@ -86,6 +86,9 @@ final class MessageActionPayload: NSObject, Identifiable {
 struct MessageActionOverlay: View {
     let request: MessageActionPayload
     var onClose: () -> Void
+    /// 整页是否正在生成。生成中「重新回答」「删除」禁用（会截掉正在跑的
+    /// 那一轮）；卡不关，生成结束后这两格自己恢复可用。复制/播放/反馈不受影响。
+    var isTurnGenerating: Bool = false
 
     @State private var shown = false
     @State private var dragY: CGFloat = 0
@@ -303,6 +306,7 @@ struct MessageActionOverlay: View {
         var accent = false
         var danger = false
         var spin = false
+        var disabled = false
         let action: () -> Void
     }
 
@@ -314,7 +318,9 @@ struct MessageActionOverlay: View {
                 close()
             })
             if let onRegenerate = request.onRegenerate {
-                list.append(TileSpec(title: "重新回答", symbol: "arrow.clockwise", spin: true) {
+                list.append(TileSpec(title: "重新回答", symbol: "arrow.clockwise",
+                                     spin: true, disabled: isTurnGenerating) {
+                    guard !isTurnGenerating else { return }
                     // [T-regen-truncate-confirm] 只有这条后面还有会被带走的
                     // 消息时才问；最后一条直接重跑，跟原来一样。点下这一刻
                     // 现算条数，确认弹窗出现前没有任何数据改动。
@@ -341,7 +347,9 @@ struct MessageActionOverlay: View {
                 })
             }
             if let onDelete = request.onDeleteAssistant {
-                list.append(TileSpec(title: "删除", symbol: "trash.fill", danger: true) {
+                list.append(TileSpec(title: "删除", symbol: "trash.fill", danger: true,
+                                     disabled: isTurnGenerating) {
+                    guard !isTurnGenerating else { return }
                     close()
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { onDelete() }
                 })
@@ -425,8 +433,10 @@ struct MessageActionOverlay: View {
             .frame(maxWidth: .infinity)
             .padding(.vertical, 4)
             .contentShape(Rectangle())
+            .opacity(tile.disabled ? 0.38 : 1)
         }
         .buttonStyle(TilePressStyle())
+        .disabled(tile.disabled)
     }
 
     // MARK: 动作
