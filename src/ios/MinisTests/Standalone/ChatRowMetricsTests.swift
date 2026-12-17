@@ -507,7 +507,10 @@ struct ChatRowMetricsTests {
 
         // [20] 接线层：长按门控、主题键尺寸、摘要代次真的接在视图上
         print("\n[20] 接线层")
-        let here = URL(fileURLWithPath: #file).deletingLastPathComponent()
+        let rawHere = URL(fileURLWithPath: #file).deletingLastPathComponent()
+        let here = FileManager.default.fileExists(atPath: rawHere.path)
+            ? rawHere
+            : URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
         let iosRoot = here.deletingLastPathComponent().deletingLastPathComponent()
         func readSource(_ rel: String) -> String {
             (try? String(contentsOf: iosRoot.appendingPathComponent(rel), encoding: .utf8)) ?? ""
