@@ -2003,7 +2003,7 @@ extension CollectionViewMessageListV3 {
                         guard let vm, !vm.isProcessing, !vm.isCompacting else { return nil }
                         return vm.retryTruncationInfo(forUser: message.id)
                     }
-                } else if isLast {
+                } else if isLastAssistant {
                     bridge.onRetry = { retryLast?() }
                     bridge.onRetryTruncation = nil
                 } else {
