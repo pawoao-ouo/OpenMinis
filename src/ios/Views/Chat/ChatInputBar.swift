@@ -1614,10 +1614,14 @@ struct PastableTextView: UIViewRepresentable {
             if tv.isFirstResponder { tv.reloadInputViews() }
         }
 
-        // Sync placeholder
+        // Sync placeholder。字号跟单行态一致（15），不是输入框正文的 16.5；
+        // 主题切换时颜色也跟着重取，别停在创建那一刻的旧值。
+        let placeholderFont = AppearanceFontFamily.resolved().uiFont(
+            size: FontSettings.shared.scaledChatInput(15))
         if let label = tv.viewWithTag(999) as? UILabel {
             label.isHidden = !text.isEmpty || hidePlaceholder
-            if label.font != inputFont { label.font = inputFont }
+            if label.font != placeholderFont { label.font = placeholderFont }
+            label.textColor = UIColor(ChatColors.tertiaryText)
             // Sync placeholder text — soulName changes (SOUL.md edit)
             // flow through as a new `placeholder` value from the parent,
             // and locale switches re-resolve String(localized:).
