@@ -1966,24 +1966,32 @@ struct AIChatView: View {
         // [T-message-action-card 12-07 醒醒] iOS 26 系统 sheet 的透明底失效
         // （FB23093425），卡片和反馈都改成本页 overlay 自己画。
         .overlay {
-            ZStack {
-                if let payload = actionCardPayload {
-                    MessageActionOverlay(request: payload,
-                                         onClose: {
-                        // 收尾动画回调可能晚到；别把新弹的那张一起清掉。
-                        if actionCardPayload?.id == payload.id { actionCardPayload = nil }
-                    },
-                                         isTurnGenerating: vm.isProcessing)
-                    .zIndex(600)
-                }
-                if let feedback = feedbackPayload {
-                    MessageFeedbackOverlay(request: feedback, onClose: {
-                        if feedbackPayload?.id == feedback.id { feedbackPayload = nil }
-                    })
-                    .zIndex(700)
-                }
+            // 抽成独立属性：body 那条修饰链已经很长，内联卡片参数会把
+            // 类型检查顶到超时（这个文件的老毛病）。
+            actionOverlayStack
+                .ignoresSafeArea()
+        }
+    }
+
+    /// 长按操作卡 + 反馈弹窗，叠在聊天页最上层。
+    @ViewBuilder
+    private var actionOverlayStack: some View {
+        ZStack {
+            if let payload = actionCardPayload {
+                MessageActionOverlay(request: payload,
+                                     onClose: {
+                    // 收尾动画回调可能晚到；别把新弹的那张一起清掉。
+                    if actionCardPayload?.id == payload.id { actionCardPayload = nil }
+                },
+                                     isTurnGenerating: vm.isProcessing)
+                .zIndex(600)
             }
-            .ignoresSafeArea()
+            if let feedback = feedbackPayload {
+                MessageFeedbackOverlay(request: feedback, onClose: {
+                    if feedbackPayload?.id == feedback.id { feedbackPayload = nil }
+                })
+                .zIndex(700)
+            }
         }
     }
 
@@ -3452,7 +3460,7 @@ struct AIChatView: View {
         case leading, middle, trailing
     }
 
-    private func composerKeyHitShape(_ edge: ComposerKeyEdge) -> some Shape {
+    private func composerKeyHitShape(_ edge: ComposerKeyEdge) -> ComposerHitShape {
         let lead: CGFloat
         let trail: CGFloat
         switch edge {
