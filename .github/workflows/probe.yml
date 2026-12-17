@@ -1,0 +1,13 @@
+name: Probe macOS 15 runner
+on:
+  workflow_dispatch:
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Report image and Xcode
+        run: |
+          sw_vers
+          ls /Applications | grep -E '^Xcode' || true
+          xcodebuild -version || true
