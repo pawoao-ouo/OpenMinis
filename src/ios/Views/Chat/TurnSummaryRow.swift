@@ -148,8 +148,8 @@ struct TurnSummaryRow: View {
         }
         .buttonStyle(.plain)
         .padding(.bottom, ChatRowMetrics.turnSummaryBottomGap)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .accessibilityIdentifier("turnSummaryRow")
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .accessibilityIdentifier("turnSummaryRow")
     }
 }
 
