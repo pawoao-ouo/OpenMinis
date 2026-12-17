@@ -4929,8 +4929,8 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             effectiveResumeAt = r
             effectiveResumeBlocks = resumeBlocks
         } else {
-            // Append placeholder assistant so the typing indicator can latch
-            // on instantly; tell runAgentLoop to resume into it.
+            // Append placeholder assistant so the composer's waiting dots can
+            // latch on instantly; tell runAgentLoop to resume into it.
             let placeholder = ChatMessage(role: .assistant, content: "", blocks: [])
             placeholder.isAwaitingModelResponse = true
             messages.append(placeholder)
@@ -6338,7 +6338,7 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             guard let candidateIdx = messages.lastIndex(where: { $0.role == .assistant }) else { return }
             let last = messages[candidateIdx]
 
-            // [stuck-awaiting-flag] The turn is over — the typing indicator must
+            // [stuck-awaiting-flag] The turn is over — the waiting state must
             // not survive on the kept candidate. Same assignment the runAgentLoop
             // tail uses. Harmless when the candidate is removed below (Case 0 /
             // branchC): clearing a flag on a discarded object changes nothing.
