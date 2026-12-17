@@ -413,12 +413,12 @@ struct ChatRowMetricsTests {
 
         // [19] 排队/收尾/延迟/迁移/空行：行为测试，不只常量
         print("\n[19] 列表行为判定")
-        let u1 = UUID(), a1 = UUID(), u2 = UUID()
-        let queuedWire = [(id: u1, isAssistant: false),
-                          (id: a1, isAssistant: true),
-                          (id: u2, isAssistant: false)]
+        let q1 = UUID(), qa = UUID(), q2 = UUID()
+        let queuedWire = [(id: q1, isAssistant: false),
+                          (id: qa, isAssistant: true),
+                          (id: q2, isAssistant: false)]
         check("排队气泡不抢黄标（认最后一条 assistant）",
-              ChatBehaviorCore.activeReplyId(queuedWire, isProcessing: true) == a1)
+              ChatBehaviorCore.activeReplyId(queuedWire, isProcessing: true) == qa)
         check("没在生成时没有活跃回复",
               ChatBehaviorCore.activeReplyId(queuedWire, isProcessing: false) == nil)
         // 空汇总行：生成中纯思考不占高；有工具成员必须在；轮次结束照旧显示
