@@ -353,42 +353,32 @@ struct ChatRowMetricsTests {
         partial.noteCommitted(110, live: 110)
         checkEq("提交追平实时后吸收清零", partial.absorbed, 0)
 
-        // [16] 输入栏三只呼吸猫头：她过过小样的数字，一个都不许飘
-        print("\n[16] 思考猫头呼吸参数")
-        typealias Breath = ChatRowMetricsCore.CatThinkingBreath
-        checkEq("每只 30pt", Breath.headSize, 30)
-        checkEq("间距 14", Breath.spacing, 14)
-        checkEq("完整循环 1.35 秒（不是来回 0.9）", Breath.cycle, 1.35)
-        checkEq("第二只延迟 0.18", Breath.delays[1], 0.18)
-        checkEq("第三只延迟 0.36", Breath.delays[2], 0.36)
-        checkEq("最亮在循环 45% 处", Breath.peakAt, 0.45)
-        checkEq("最暗透明度 0.2", Breath.darkOpacity, 0.2)
-        checkEq("最亮透明度 1", Breath.brightOpacity, 1.0)
-        checkEq("最暗缩放 0.84", Breath.darkScale, 0.84)
-        checkEq("最亮缩放 1.08", Breath.brightScale, 1.08)
-        checkEq("最暗下沉 1pt", Breath.darkOffsetY, 1)
-        checkEq("最亮上抬 2pt", Breath.brightOffsetY, -2)
-        checkEq("静止透明度 0.85", Breath.staticOpacity, 0.85)
-        checkEq("缩放中心 x 50%", Breath.scaleAnchorX, 0.5)
-        checkEq("缩放中心 y 62%", Breath.scaleAnchorY, 0.62)
+        // [16] 输入栏三个小点：她定过的数字，一个都不许飘
+        print("\n[16] 思考小点参数")
+        typealias Dots = ChatRowMetricsCore.ThinkingDots
+        checkEq("每个点直径 7pt", Dots.dotSize, 7)
+        checkEq("间距 6", Dots.spacing, 6)
+        checkEq("完整循环 1.35 秒（不是来回 0.9）", Dots.cycle, 1.35)
+        checkEq("第二个延迟 0.18", Dots.delays[1], 0.18)
+        checkEq("第三个延迟 0.36", Dots.delays[2], 0.36)
+        checkEq("最亮在循环 45% 处", Dots.peakAt, 0.45)
+        checkEq("最暗透明度 0.25", Dots.minOpacity, 0.25)
+        checkEq("最亮透明度 1", Dots.maxOpacity, 1.0)
+        checkEq("静止透明度 0.85", Dots.staticOpacity, 0.85)
         // 相位：0 秒 = 起点；一整圈回到起点；延迟正好对上
-        check("0 秒相位为 0", abs(Breath.phase(elapsed: 0, index: 0)) < 1e-9)
-        check("1.35 秒回到起点", abs(Breath.phase(elapsed: Breath.cycle, index: 0)) < 1e-9)
-        check("第二只 0.18 秒刚起步", abs(Breath.phase(elapsed: 0.18, index: 1)) < 1e-9)
-        check("第三只 0.36 秒刚起步", abs(Breath.phase(elapsed: 0.36, index: 2)) < 1e-9)
-        // 呼吸值：0 → 0.45 升到 1，0.45 → 1 落回 0，全程只走一趟
-        checkEq("起点最暗", Breath.value(at: 0), 0)
-        checkEq("45% 最亮", Breath.value(at: 0.45), 1)
-        check("结束回到最暗", abs(Breath.value(at: 1)) < 1e-9)
-        checkEq("半程值 0.5（smoothstep 对称）", Breath.value(at: 0.225), 0.5)
-        check("上升单调", Breath.value(at: 0.3) > Breath.value(at: 0.2))
-        check("回落单调", Breath.value(at: 0.7) < Breath.value(at: 0.6))
-        checkEq("最暗透明度就是 0.2", Breath.opacity(0), 0.2)
-        checkEq("最亮透明度就是 1", Breath.opacity(1), 1.0)
-        checkEq("最暗缩放就是 0.84", Breath.scale(0), 0.84)
-        checkEq("最亮缩放就是 1.08", Breath.scale(1), 1.08)
-        checkEq("最暗位移 +1", Breath.offsetY(0), 1)
-        checkEq("最亮位移 -2", Breath.offsetY(1), -2)
+        check("0 秒相位为 0", abs(Dots.phase(elapsed: 0, index: 0)) < 1e-9)
+        check("1.35 秒回到起点", abs(Dots.phase(elapsed: Dots.cycle, index: 0)) < 1e-9)
+        check("第二个 0.18 秒刚起步", abs(Dots.phase(elapsed: 0.18, index: 1)) < 1e-9)
+        check("第三个 0.36 秒刚起步", abs(Dots.phase(elapsed: 0.36, index: 2)) < 1e-9)
+        // 亮度：0 → 0.45 升到 1，0.45 → 1 落回 0，全程只走一趟
+        checkEq("起点最暗", Dots.value(at: 0), 0)
+        checkEq("45% 最亮", Dots.value(at: 0.45), 1)
+        check("结束回到最暗", abs(Dots.value(at: 1)) < 1e-9)
+        checkEq("半程值 0.5（smoothstep 对称）", Dots.value(at: 0.225), 0.5)
+        check("上升单调", Dots.value(at: 0.3) > Dots.value(at: 0.2))
+        check("回落单调", Dots.value(at: 0.7) < Dots.value(at: 0.6))
+        checkEq("最暗透明度就是 0.25", Dots.opacity(0), 0.25)
+        checkEq("最亮透明度就是 1", Dots.opacity(1), 1.0)
 
         // [17] 收尾重测与合并重排门（行为，不只常量）
         print("\n[17] 收尾重测与重排门")
@@ -420,6 +410,92 @@ struct ChatRowMetricsTests {
               !ChatRowMetricsCore.needsReflow(delta: 0.3, isStreaming: true, isTailExempt: true))
         check("普通格子 1pt 重排",
               ChatRowMetricsCore.needsReflow(delta: 1, isStreaming: false, isTailExempt: false))
+
+        // [19] 排队/收尾/延迟/迁移/空行：行为测试，不只常量
+        print("\n[19] 列表行为判定")
+        let u1 = UUID(), a1 = UUID(), u2 = UUID()
+        let queuedWire = [(id: u1, isAssistant: false),
+                          (id: a1, isAssistant: true),
+                          (id: u2, isAssistant: false)]
+        check("排队气泡不抢黄标（认最后一条 assistant）",
+              ChatBehaviorCore.activeReplyId(queuedWire, isProcessing: true) == a1)
+        check("没在生成时没有活跃回复",
+              ChatBehaviorCore.activeReplyId(queuedWire, isProcessing: false) == nil)
+        // 空汇总行：生成中纯思考不占高；有工具成员必须在；轮次结束照旧显示
+        check("生成中纯思考空行不占高",
+              !ChatBehaviorCore.showsTurnSummaryRow(text: "", isWorking: true, hasToolMembers: false))
+        check("生成中工具组空行必须留着（详情入口）",
+              ChatBehaviorCore.showsTurnSummaryRow(text: "", isWorking: true, hasToolMembers: true))
+        check("有字就显示",
+              ChatBehaviorCore.showsTurnSummaryRow(text: "跑了 ls", isWorking: true, hasToolMembers: false))
+        check("轮次结束的兜底摘要照旧显示",
+              ChatBehaviorCore.showsTurnSummaryRow(text: "", isWorking: false, hasToolMembers: false))
+        // 收尾目标：末块/工具组/汇总行/footer 都算；旧回合还在跑工具的也算
+        let oldA = UUID(), liveA = UUID()
+        let refs: [ChatBehaviorCore.TailRow] = [
+            .init(index: 0, messageId: oldA, kind: .other),
+            .init(index: 1, messageId: oldA, kind: .toolGroup),
+            .init(index: 2, messageId: oldA, kind: .block),
+            .init(index: 3, messageId: liveA, kind: .block),
+            .init(index: 4, messageId: liveA, kind: .summary),
+            .init(index: 5, messageId: liveA, kind: .toolGroup),
+            .init(index: 6, messageId: liveA, kind: .footer),
+        ]
+        let targets = ChatBehaviorCore.remeasureTargets(
+            rows: refs, activeMessageId: oldA, liveMessageIds: [liveA])
+        check("回合以工具组结尾：工具组进目标", targets.contains(1))
+        check("旧回合还在跑工具：它的块也进目标", targets.contains(2))
+        check("新回合的块进目标", targets.contains(3))
+        check("汇总行进目标", targets.contains(4))
+        check("footer 进目标", targets.contains(6))
+        // 延迟高度：收尾重测把代次推进后，旧记录不许再写回。
+        // 走真正的状态机（布局读的是同一份），不是两条字面量比较。
+        var epoch = ChatBehaviorCore.DeferredEpoch()
+        epoch.record()
+        check("刚记录的延迟高度算数", epoch.isLive)
+        checkEq("算数时高度原样返回",
+                ChatBehaviorCore.deferredHeightToApply(pending: 45, isLive: epoch.isLive) ?? -1, 45)
+        epoch.invalidate()
+        check("收尾重测后旧延迟高度作废", !epoch.isLive)
+        check("作废的高度不许应用",
+              ChatBehaviorCore.deferredHeightToApply(pending: 45, isLive: epoch.isLive) == nil)
+        epoch.record()
+        check("重测之后新记录的延迟高度算数", epoch.isLive)
+        // 自测量门：尾巴 1.5pt 要收，普通缓存格 1.5pt 不收
+        check("尾巴 1.5pt 接收",
+              ChatBehaviorCore.shouldAcceptSelfSizeDelta(1.5, hasCachedHeight: true, isTailExempt: true))
+        check("普通缓存格 1.5pt 拒绝",
+              !ChatBehaviorCore.shouldAcceptSelfSizeDelta(1.5, hasCachedHeight: true, isTailExempt: false))
+        check("首次测量 0.6pt 接收",
+              ChatBehaviorCore.shouldAcceptSelfSizeDelta(0.6, hasCachedHeight: false, isTailExempt: false))
+        // footer 估算给真实值
+        checkEq("错误/继续条 48",
+                ChatBehaviorCore.footerHeightEstimate(hasError: true, hasResume: false,
+                                                      hasRetryMarker: false, hasUsage: false), 48)
+        checkEq("黄标 24",
+                ChatBehaviorCore.footerHeightEstimate(hasError: false, hasResume: false,
+                                                      hasRetryMarker: true, hasUsage: false), 24)
+        checkEq("空 footer 0",
+                ChatBehaviorCore.footerHeightEstimate(hasError: false, hasResume: false,
+                                                      hasRetryMarker: false, hasUsage: false), 0)
+        // 自动聚焦迁移：只跑一次，之后尊重她的值
+        let suite = "ChatRowMetricsTests.\(UUID().uuidString)"
+        if let defaults = UserDefaults(suiteName: suite) {
+            defaults.removePersistentDomain(forName: suite)
+            defaults.set(true, forKey: ChatBehaviorCore.AutoFocusMigration.valueKey)
+            check("老安装第一次迁移执行",
+                  ChatBehaviorCore.AutoFocusMigration.runIfNeeded(defaults: defaults))
+            check("迁移后值重置为关",
+                  !defaults.bool(forKey: ChatBehaviorCore.AutoFocusMigration.valueKey))
+            defaults.set(true, forKey: ChatBehaviorCore.AutoFocusMigration.valueKey)
+            check("第二次不再执行",
+                  !ChatBehaviorCore.AutoFocusMigration.runIfNeeded(defaults: defaults))
+            check("她后来打开的值保留",
+                  defaults.bool(forKey: ChatBehaviorCore.AutoFocusMigration.valueKey))
+            defaults.removePersistentDomain(forName: suite)
+        } else {
+            check("UserDefaults 可创建", false)
+        }
 
         // [18] CoreText 真排一遍，对照单行 / 三行中文的种子
         //

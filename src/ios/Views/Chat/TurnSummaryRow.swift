@@ -66,10 +66,9 @@ enum TurnSummarySegments {
     /// descriptions while the turn is live, deterministic fallback otherwise.
     ///
     /// [no-thinking-text 12-15] 思考状态只在输入栏显示，聊天区一个「思考中」
-    /// 都不许出现。以前这里 isWorking 时直接返回 AppLocalized("Thinking…")，
-    /// 输入栏上线后它就是漏删的一处。现在工作中只显示工具说明（外壳命令、
-    /// 浏览器动作…），纯思考阶段没有可写的就留空——行本身（图标/箭头/点开
-    /// 详情/47pt 高度账）一个都不动，它仍是思考/工具详情的入口。
+    /// 都不许出现。工作中只显示工具说明（外壳命令、浏览器动作…），纯思考
+    /// 阶段没有可写的就留空——空字 + 纯思考的生成中行不占高、也不渲染，
+    /// 但只要有工具成员，这一行就是这组工具的唯一入口，必须留着。
     static func rowText(message: ChatMessage, memberBlocks: [AssistantBlock], isWorking: Bool) -> String {
         if let s = message.turnSummary, !s.isEmpty { return s }
         if isWorking {
@@ -77,6 +76,19 @@ enum TurnSummarySegments {
             return parts.joined(separator: "、")
         }
         return fallbackSummary(for: memberBlocks)
+    }
+
+    /// 该渲染的段：把「生成中、空字、纯思考」的汇总行整段去掉。
+    /// 视图和快照构建器都读这一份，两条路径表现一致，零高行不留幻影间距。
+    static func visibleSegments(for message: ChatMessage, isWorking: Bool) -> [TurnSummarySegment] {
+        segments(for: message.blocks).filter { segment in
+            guard case .thinkingTools(let blocks) = segment else { return true }
+            let text = rowText(message: message, memberBlocks: blocks, isWorking: isWorking)
+            return ChatBehaviorCore.showsTurnSummaryRow(
+                text: text,
+                isWorking: isWorking,
+                hasToolMembers: blocks.contains { $0.kind.isToolKind })
+        }
     }
 }
 
@@ -104,14 +116,9 @@ struct TurnSummaryRow: View {
     }
 
     var body: some View {
-        // [纯思考不留空行 12-16] 生成中还没有任何文字（没有工具说明、也没
-        // 有轮次摘要）时，这一行整行不渲染——高度为零。只删 Text 会留下
-        // 「图标 + 空白 + 箭头」，跟 1061 一模一样。工具说明/摘要一到，
-        // `text` 非空，行和详情入口一起回来。
-        if text.isEmpty && isWorking {
-            EmptyView()
-        } else {
-            Button(action: onTap) {
+        // 空字的纯思考行由父视图用 `TurnSummarySegments.visibleSegments`
+        // 整段过滤掉，不生成这一行，也就不会留零高间距。
+        Button(action: onTap) {
             HStack(spacing: 10) {
                 // [行常量单源] 图标尺寸和上下留白都读 ChatRowMetrics，
                 // 估算层算种子读的是同一份；改一个两边一起动。
@@ -143,7 +150,6 @@ struct TurnSummaryRow: View {
         .padding(.bottom, ChatRowMetrics.turnSummaryBottomGap)
             .frame(maxWidth: .infinity, alignment: .leading)
             .accessibilityIdentifier("turnSummaryRow")
-        }
     }
 }
 

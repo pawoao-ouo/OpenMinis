@@ -236,36 +236,30 @@ enum ChatRowMetricsCore {
         stickerDisplaySize(pixelSize: pixelSize).height + gap
     }
 
-    // MARK: - 输入栏思考猫头（三只呼吸）
+    // MARK: - 输入栏思考小点（三个轮流亮）
 
-    /// 她 2026-12-15 对过小样的那一组数字，原样照搬，不许自己改。
-    /// 渲染层和 CI 断言读同一份，别再出现「实现一套、小样一套」。
-    enum CatThinkingBreath {
-        /// 每只猫头边长。
-        static let headSize: CGFloat = 30
-        /// 三只之间的间距。
-        static let spacing: CGFloat = 14
-        /// 一个完整呼吸循环的时长（秒）。不是「来回」的半程。
+    /// 三个小点：直径 7、间距 6，只做透明度轮流亮，不缩放、不上下沉。
+    /// 节奏沿用她 12-15 确认过的那组：完整循环 1.35 秒、第二个延迟 0.18、
+    /// 第三个 0.36、最亮在循环 45% 处、ease-in-out。
+    /// 渲染层和 CI 断言读同一份。
+    enum ThinkingDots {
+        /// 每个小点的直径。
+        static let dotSize: CGFloat = 7
+        /// 三个小点之间的间距。
+        static let spacing: CGFloat = 6
+        /// 一个完整循环的时长（秒）。不是「来回」的半程。
         static let cycle: Double = 1.35
-        /// 第二只 / 第三只的启动延迟（秒）。
+        /// 第二个 / 第三个的启动延迟（秒）。
         static let delays: [Double] = [0, 0.18, 0.36]
         /// 最亮出现在一个循环的 45% 处。
         static let peakAt: Double = 0.45
-        /// 最暗：透明度 0.2、缩放 0.84、下沉 1pt。
-        static let darkOpacity: Double = 0.2
-        static let darkScale: CGFloat = 0.84
-        static let darkOffsetY: CGFloat = 1
-        /// 最亮：透明度 1、缩放 1.08、上抬 2pt。
-        static let brightOpacity: Double = 1.0
-        static let brightScale: CGFloat = 1.08
-        static let brightOffsetY: CGFloat = -2
+        /// 最暗 / 最亮透明度。只动透明度，不动大小和位置。
+        static let minOpacity: Double = 0.25
+        static let maxOpacity: Double = 1.0
         /// 减弱动态效果时的静止透明度。
         static let staticOpacity: Double = 0.85
-        /// 缩放中心（相对猫头矩形）——她定在眼睛略下的位置。
-        static let scaleAnchorX: CGFloat = 0.5
-        static let scaleAnchorY: CGFloat = 0.62
 
-        /// 第 index 只猫头在 elapsed 秒时的循环相位（0…1，0 = 最暗起点）。
+        /// 第 index 个点在 elapsed 秒时的循环相位（0…1，0 = 最暗起点）。
         static func phase(elapsed: Double, index: Int) -> Double {
             let i = min(max(index, 0), delays.count - 1)
             var t = (elapsed - delays[i]).truncatingRemainder(dividingBy: cycle)
@@ -273,9 +267,8 @@ enum ChatRowMetricsCore {
             return t / cycle
         }
 
-        /// 相位 → 呼吸强度（0 最暗，1 最亮）。0 → 0.45 用 ease-in-out 升到 1，
-        /// 0.45 → 1 再 ease-in-out 落回 0。整条曲线在 1.35 秒里只走一趟，
-        /// 不是 autoreverses 那种两倍周期。
+        /// 相位 → 亮度（0 最暗，1 最亮）。0 → 0.45 用 ease-in-out 升到 1，
+        /// 0.45 → 1 再 ease-in-out 落回 0。整条曲线在 1.35 秒里只走一趟。
         static func value(at phase: Double) -> Double {
             let p = min(max(phase, 0), 1)
             if p <= peakAt {
@@ -291,15 +284,7 @@ enum ChatRowMetricsCore {
         }
 
         static func opacity(_ v: Double) -> Double {
-            darkOpacity + (brightOpacity - darkOpacity) * v
-        }
-
-        static func scale(_ v: Double) -> CGFloat {
-            darkScale + (brightScale - darkScale) * CGFloat(v)
-        }
-
-        static func offsetY(_ v: Double) -> CGFloat {
-            darkOffsetY + (brightOffsetY - darkOffsetY) * CGFloat(v)
+            minOpacity + (maxOpacity - minOpacity) * v
         }
     }
 
@@ -457,6 +442,132 @@ enum ChatRowMetricsCore {
             let give = absorbed - allowed
             absorbed = allowed
             return give
+        }
+    }
+}
+
+/// 消息列表的行为判定——不碰 UIKit，只做归属和取舍。
+///
+/// 放进 ChatRowMetricsCore.swift 是为了 CI 的 standalone 断言能真跑：
+/// 「谁是正在生成的那条」「空汇总行占不占高」「收尾重测挑哪几格」
+/// 「推迟的高度还算不算数」这些以前散在视图里、只能靠眼睛看，
+/// 现在抽成纯函数，视图和测试读同一份。
+enum ChatBehaviorCore {
+    /// 收尾重测/尾部豁免认的行类别。
+    enum TailRowKind: Equatable {
+        case block
+        case toolGroup
+        case summary
+        case footer
+        case other
+    }
+
+    struct TailRow: Equatable {
+        let index: Int
+        let messageId: UUID
+        let kind: TailRowKind
+    }
+
+    /// 最后一条 assistant 消息（排队中的 user 气泡不算）。
+    static func lastAssistantId(_ messages: [(id: UUID, isAssistant: Bool)]) -> UUID? {
+        messages.last(where: { $0.isAssistant })?.id
+    }
+
+    /// 正在生成/重试的那条 assistant。整轮在跑时它才是黄标和工作态的主人，
+    /// 不按列表最后一条认——排队的气泡会排在它后面。
+    static func activeReplyId(_ messages: [(id: UUID, isAssistant: Bool)],
+                              isProcessing: Bool) -> UUID? {
+        guard isProcessing else { return nil }
+        return lastAssistantId(messages)
+    }
+
+    /// 汇总行要不要占一格。
+    ///
+    /// 生成中、纯思考、还没有任何工具说明时——不渲染也不许占高。
+    /// 但只要有工具成员，这一行就是这组工具的唯一入口，必须留着。
+    static func showsTurnSummaryRow(text: String, isWorking: Bool, hasToolMembers: Bool) -> Bool {
+        if !text.isEmpty { return true }
+        if isWorking { return hasToolMembers }
+        return true
+    }
+
+    /// 收尾重测目标：正在生成的那条（末块/工具组/全部汇总行/footer）
+    /// + 还在跑工具的旧消息（各自最后一块/工具组/汇总行/footer）。
+    static func remeasureTargets(rows: [TailRow],
+                                 activeMessageId: UUID?,
+                                 liveMessageIds: Set<UUID>) -> Set<Int> {
+        var out: Set<Int> = []
+        var ids = liveMessageIds
+        if let activeMessageId { ids.insert(activeMessageId) }
+        for id in ids {
+            let mine = rows.filter { $0.messageId == id }
+            guard !mine.isEmpty else { continue }
+            if let lastBlock = mine.last(where: { $0.kind == .block }) {
+                out.insert(lastBlock.index)
+            }
+            if let lastGroup = mine.last(where: { $0.kind == .toolGroup }) {
+                out.insert(lastGroup.index)
+            }
+            if id == activeMessageId {
+                // turnSummary 是整条消息共用的一句：它一落地，这条消息里
+                // 每一行汇总行都要重测，不只最后一行。
+                for row in mine where row.kind == .summary { out.insert(row.index) }
+            } else if let lastSummary = mine.last(where: { $0.kind == .summary }) {
+                out.insert(lastSummary.index)
+            }
+            if let lastFooter = mine.last(where: { $0.kind == .footer }) {
+                out.insert(lastFooter.index)
+            }
+        }
+        return out
+    }
+
+    /// 一格延迟高度的代次：记录时拍一张当前值，收尾重测把当前值推进；
+    /// 两者不等 = 这条推迟的收缩作废，不许在滚动停下时写回来。
+    struct DeferredEpoch {
+        private(set) var recorded: UInt64 = 0
+        private(set) var current: UInt64 = 0
+
+        mutating func record() { recorded = current }
+        mutating func invalidate() { current &+= 1 }
+        var isLive: Bool { recorded == current }
+    }
+
+    /// 延迟高度要不要应用：代次过期就丢弃。
+    static func deferredHeightToApply(pending: CGFloat, isLive: Bool) -> CGFloat? {
+        isLive ? pending : nil
+    }
+
+    /// 自测量高度是否该被接收（决定 UIKit 会不会问 invalidationContext）。
+    /// 有缓存的普通格子维持 2pt 门；尾巴（末块/汇总行/footer）0.5pt 就收。
+    static func shouldAcceptSelfSizeDelta(_ delta: CGFloat,
+                                          hasCachedHeight: Bool,
+                                          isTailExempt: Bool) -> Bool {
+        if !hasCachedHeight { return delta > 0.5 }
+        return delta > (isTailExempt ? 0.5 : 2)
+    }
+
+    /// footer 的真实估算高度：错误/继续条 48，黄标/用量 24，空 0。
+    /// 以前一律给 4，她上滑时内容高度会短一截。
+    static func footerHeightEstimate(hasError: Bool, hasResume: Bool,
+                                     hasRetryMarker: Bool, hasUsage: Bool) -> CGFloat {
+        if hasError || hasResume { return 48 }
+        if hasRetryMarker || hasUsage { return 24 }
+        return 0
+    }
+
+    /// 一次性迁移：老安装存过的 autoFocus=true（旧默认）重制为关。
+    /// 带版本标记只跑一次；之后她再打开就尊重她。
+    enum AutoFocusMigration {
+        static let valueKey = "chat.autoFocusAfterReply"
+        static let markerKey = "chat.autoFocusAfterReply.migratedDefaultOff"
+
+        @discardableResult
+        static func runIfNeeded(defaults: UserDefaults) -> Bool {
+            guard !defaults.bool(forKey: markerKey) else { return false }
+            defaults.set(false, forKey: valueKey)
+            defaults.set(true, forKey: markerKey)
+            return true
         }
     }
 }

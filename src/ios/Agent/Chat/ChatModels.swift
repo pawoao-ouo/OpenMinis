@@ -205,42 +205,6 @@ final class ChatMessage: Identifiable, ObservableObject {
         }
         return false
     }
-
-    /// [T-ios-typing-indicator-scope] Whether the typing indicator should be
-    /// drawn for this message, given it is the active (last, still-processing)
-    /// one. The single source of truth — the footer's render branch, its
-    /// `hasFooterContent` collapse test, the layout height seed, and the legacy
-    /// list view must all ask THIS, or they drift apart and the footer reserves
-    /// height for a row nobody draws (the "blank strip" bug).
-    ///
-    /// The indicator means "the request is out and nothing has come back yet".
-    /// That is a per-ROUND question, not a per-message one: inside an agent
-    /// loop, every tool round issues a fresh request, and the wait before its
-    /// first token deserves the same feedback as the very first wait. So:
-    ///
-    ///   * `blocks.isEmpty` — the opening wait, before any content exists.
-    ///   * `isAwaitingModelResponse && !hasRunningTool` — the wait between
-    ///     rounds. The view model sets `isAwaitingModelResponse` after each
-    ///     tool round completes and clears it on the next `contentBlockStart`
-    ///     (AIChatViewModel+SSEStream), so it brackets exactly the dead air.
-    ///
-    /// The `!hasRunningTool` half is what keeps this from regressing to the
-    /// original bug: while a tool is actually executing, its card is on screen
-    /// animating its own running state, and stacking a second "thinking…" row
-    /// under it was pure redundancy that reserved ~48pt of visually blank space.
-    /// Earlier blocks from previous rounds deliberately do NOT suppress the
-    /// indicator — content produced two rounds ago says nothing about whether
-    /// THIS round has started producing.
-    var shouldShowTypingIndicator: Bool {
-        if blocks.isEmpty { return true }
-        guard isAwaitingModelResponse else { return false }
-        return !blocks.contains { block in
-            switch block.toolStatus {
-            case .streaming, .running: return true
-            default: return false
-            }
-        }
-    }
 }
 
 /// A user prompt queued while the agent is processing.

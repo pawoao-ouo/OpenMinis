@@ -770,7 +770,7 @@ struct ChatMessageRow: View {
                 bubbleMetaText(message.createdAt)
             }
 
-            ForEach(TurnSummarySegments.segments(for: message.blocks)) { segment in
+            ForEach(TurnSummarySegments.visibleSegments(for: message, isWorking: isActiveMessage)) { segment in
                 switch segment {
                 case .single(let block):
                     AssistantBlockView(

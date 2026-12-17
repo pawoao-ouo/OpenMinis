@@ -348,13 +348,13 @@ struct AIChatView: View {
     @ObservedObject private var deepLink = DeepLinkCoordinator.shared
     @Environment(\.dismiss) private var dismiss
     /// [liquid-collapsed 11-23] 收起态：没输入、没附件、没在编辑、没开语音时，
-    /// 输入栏只占一行（[+][占位][猫头][主键]），照 HTML 的 .is-collapsed。
+    /// 输入栏只占一行（[+][占位][表情][主键]），照 HTML 的 .is-collapsed。
     /// 默认收起——HTML 首屏展开，但我们的会话页一进来就该是干净的。
     @State private var composerCollapsed: Bool = true
 
     /// [voice-tap-collapse 11-23] 「视觉上到底是不是收起态」的唯一判定。
     ///
-    /// 为什么需要一个统一入口：收起外观（圆角 28、底部内边距 10、猫头 22）
+    /// 为什么需要一个统一入口：收起外观（圆角 28、底部内边距 10）
     /// 原来直接读 `composerCollapsed`，但渲染层要多挡一个条件
     /// （语音态不画单行）。两处读的不是同一个东西，只要
     /// `composerCollapsed == true` 而 `voiceInputActive == true`，
@@ -1891,15 +1891,12 @@ struct AIChatView: View {
                 // queues them as they arrive — see speakQueued/extractNewSentences).
                 // No whole-reply speak here; that would double-read everything.
                 // [T-keyboard-auto-pop default flip] Gate behind a Settings
-                // toggle. Default ON — most users want the composer ready
-                // for a follow-up immediately. `object(forKey:)` lets us
-                // distinguish "never toggled" (nil → use new ON default)
-                // from "explicitly set OFF" (NSNumber(false) → respect).
+                // toggle. Default OFF — 她没碰输入栏就不许自己涨成两行。
+                // `object(forKey:)` lets us distinguish "never toggled"
+                // (nil → OFF) from "explicitly set ON" (respect her choice).
                 // Existing length-based skip is still applied so very long
                 // replies still don't trigger the auto-focus.
-                // [composer-one-line 12-15] 默认关：她没碰输入栏就不许自己涨成两行。
                 let autoFocusEnabled = (UserDefaults.standard.object(forKey: "chat.autoFocusAfterReply") as? Bool) ?? false
-                guard autoFocusEnabled else { return }
                 // [T-ios-retry-keyboard] Don't treat the end of a RETRIED turn
                 // as "a reply arrived".
                 //
@@ -1918,8 +1915,12 @@ struct AIChatView: View {
                 // a fresh send fails is existing, accepted behaviour and is
                 // deliberately left alone. Consumed (not just read) so it
                 // governs exactly one turn.
+                // [标记先消费 12-17] 先读并清掉「这轮是重试」的标记，再判断
+                // 设置。以前设置关着时提前 return，标记留到下一轮，下一轮
+                // 该聚焦时被这颗旧标记误跳过。
                 let wasRetry = vm.turnStartedByRetry
                 vm.turnStartedByRetry = false
+                guard autoFocusEnabled else { return }
                 guard !wasRetry else { return }
                 if GCKeyboard.coalesced != nil {
                     inputFocused = true
@@ -3375,7 +3376,7 @@ struct AIChatView: View {
         // 键行和占位合成一行。
         //
         // 切换不许按键跳动：单行和两行的键行用同一套内边距（水平 12、底部
-        // 10），输入栏贴底生长，所以 [+][猫头][主键] 的屏幕位置一格都不动，
+        // 10 / 顶部 10），输入栏贴底生长，所以 [+][表情][主键] 的屏幕位置一格都不动，
         // 只有中间那行占位/文字让出上方一条给输入框。
         if isComposerIdle {
             return AnyView(idleComposerRow)
@@ -3394,11 +3395,11 @@ struct AIChatView: View {
         return AnyView(rows)
     }
 
-    /// [composer-one-line 12-15 醒醒] 空闲：一行 `[+][占位/思考猫头][猫头][主键]`。
+    /// [composer-one-line 12-15 醒醒] 空闲：一行 `[+][占位/思考小点][表情][主键]`。
     ///
     /// 判定只看「用没用输入栏」：没焦点、没字、没附件、没贴纸、没在编辑、
     /// 没开语音、托盘关着。生成中也是空闲（她在看，不占栏），中间显示
-    /// 三只呼吸猫头，生成结束恢复占位人设名。
+    /// 三个轮流亮的小点，生成结束恢复占位人设名。
     private var isComposerIdle: Bool {
         !inputFocused
             && !hasComposerText
@@ -3411,11 +3412,19 @@ struct AIChatView: View {
             && speechManager.state != .recording
     }
 
-    /// 单行态占位文案：用她的人设名，跟两行态的占位同一个人。
-    private var idleComposerPlaceholder: String {
+    /// 输入栏占位文案：单行两行共用这一句、同一字号、同一颜色。
+    /// 人设名为空时两边都用「发消息…」，不许出现英文或双空格。
+    private var composerPlaceholder: String {
         let name = soulName.trimmingCharacters(in: .whitespacesAndNewlines)
         return name.isEmpty ? AppLocalized("发消息…") : AppLocalized("发消息给 \(name)…")
     }
+
+    /// 托盘打开时 ComposerChrome 的外左右/底部留白收成 0；内层补回同样的量，
+    /// 键在屏幕上原地不动（不往外跳 12、不往下掉）。
+    private var composerKeyRowHorizontalPadding: CGFloat { showStickerPanel ? 24 : 12 }
+    private var composerKeyRowBottomPadding: CGFloat { showStickerPanel ? 18 : 10 }
+    /// 托盘打开时外层左右留白收成 0；文字/头部内容补回 12，别横移。
+    private var composerAttachedCompensation: CGFloat { showStickerPanel ? 12 : 0 }
 
     private var idleComposerRow: some View {
         HStack(spacing: 7) {
@@ -3424,15 +3433,15 @@ struct AIChatView: View {
                 // 点占位区 = 展开两行并聚焦，跟点整条胶囊一样。
                 inputFocused = true
             } label: {
-                // [单行猫头居中 12-16] 猫头不塞进中间这颗按钮：左边一个键、
-                // 右边两个键，塞在按钮里整组会往左偏约 21pt。这里只留占位字
-                // （思考时由 hidePlaceholder 藏掉），猫头走整行居中的 overlay。
+                // 占位字不塞进中间按钮的宽高逻辑：左边一个键、右边两个键，
+                // 塞在按钮里整组会往左偏。思考小点走整行居中的 overlay。
                 HStack(spacing: 6) {
-                    Text(idleComposerPlaceholder)
+                    Text(composerPlaceholder)
                         .font(ChatFont.font(15))
                         .foregroundStyle(ChatColors.tertiaryText)
                         .lineLimit(1)
-                        .opacity(showsComposerThinkingCats ? 0 : 1)
+                        .opacity(showsComposerThinkingDots ? 0 : 1)
+                        .accessibilityHidden(showsComposerThinkingDots)
                     Spacer(minLength: 0)
                 }
                 .frame(height: 35)
@@ -3440,16 +3449,19 @@ struct AIChatView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityHidden(showsComposerThinkingDots)
             stickerKey
             sendPauseKey
         }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 10)
-        // [单行猫头居中 12-16] 三只猫头挂在整行上居中，不吃点击（点哪儿
-        // 都能聚焦），左右按键和行高一个都不动。
+        .padding(.horizontal, composerKeyRowHorizontalPadding)
+        // 10 + 35 + 10 = 55：键落在胶囊正中间（以前只有底部 10，键中心
+        // 比胶囊中心高 5pt）。底边距和两行态一样是 10，切两行时键不跳。
+        .padding(.top, 10)
+        .padding(.bottom, composerKeyRowBottomPadding)
+        // 三个小点挂在整行上居中，不吃点击（点哪儿都能聚焦）。
         .overlay(alignment: .center) {
-            if showsComposerThinkingCats {
-                CatThinkingHeads()
+            if showsComposerThinkingDots {
+                ComposerThinkingDots()
                     .allowsHitTesting(false)
             }
         }
@@ -3495,8 +3507,8 @@ struct AIChatView: View {
             stickerKey
             sendPauseKey
         }
-        .padding(.horizontal, 12)
-        .padding(.bottom, 10)
+        .padding(.horizontal, composerKeyRowHorizontalPadding)
+        .padding(.bottom, composerKeyRowBottomPadding)
     }
 
     // MARK: - [voice-inline 11-23] 内联听写条
@@ -3536,7 +3548,10 @@ struct AIChatView: View {
             // hasText 常为假 → .disabled 会把这颗键变灰点不动。
             dictationSendKey
         }
-        .frame(height: 36)
+        // 和正常键行同一套留白：进语音时键不往外跳 12、不往下掉；
+        // 高度由 35 的键自己撑开，不再写死 36（那会让整栏缩 9pt）。
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
     }
 
     /// [voice-inline 11-23] 听写条的发送键：深底浅箭头，和 HTML
@@ -3629,10 +3644,13 @@ struct AIChatView: View {
                 .background(ChatColors.inputIconBg)
                 .clipShape(Circle())
                 .overlay(Circle().stroke(ChatColors.inputIconBorder, lineWidth: 0.5))
+                // 视觉 35，点击区 44；视觉尺寸和间距不跟着变。
+                .contentShape(Circle().inset(by: -4.5))
         }
         // [input-bar-liquid-glass] Press scale on the round keys (HTML
         // .tool-icon-btn:active), reusing the send key's press style.
         .buttonStyle(MorphPressStyle())
+        .contentShape(Circle().inset(by: -4.5))
     }
 
     /// 图片版圆键:和 composerRoundKey 同一套外壳(34pt 圆、主题底、描边),
@@ -3647,9 +3665,11 @@ struct AIChatView: View {
                 .background(ChatColors.inputIconBg)
                 .clipShape(Circle())
                 .overlay(Circle().stroke(ChatColors.inputIconBorder, lineWidth: 0.5))
+                .contentShape(Circle().inset(by: -4.5))
         }
         // [input-bar-liquid-glass] Same press scale as the symbol keys.
         .buttonStyle(MorphPressStyle())
+        .contentShape(Circle().inset(by: -4.5))
     }
 
     /// 加号:开小抽屉卡片(照片/文件/表情包/语音输入/记忆/技能/连接器…)。
@@ -3674,12 +3694,9 @@ struct AIChatView: View {
                 // [liquid-cat 11-23] 换成 HTML 那个猫头 SVG，不再用系统笑脸。
                 // 背景透明、不换色——HTML 的 .cat-sticker-btn 就是这样，
                 // 只有按下才缩 + 逆时针转 8°（--spring-bouncy）。
-                // 原来用 composerRoundKey(active:) 会在托盘打开时把图标染成
-                // accent，"表情键为什么会变色"那个问题就是它。
                 //
-                // [fixed-key 12-06] 只剩展开态了，固定 23。
-                CatStickerKey(action: toggleStickerTray,
-                              glyphSize: isComposerCollapsed ? 22 : 23)
+                // 字形 26：23 时实际墨迹只有约 16×18，比旁边 35 的圆键小一圈。
+                CatStickerKey(action: toggleStickerTray, glyphSize: 26)
             }
         }
         .accessibilityLabel(Text(showStickerPanel ? AppLocalized("收起表情") : AppLocalized("表情包")))
@@ -3734,11 +3751,24 @@ struct AIChatView: View {
         }
         .padding(.leading, 11)
         .padding(.trailing, 10)
-        .frame(height: 34)
+        // 35：跟加号/表情/主键的圆同高，一排键的上沿和下沿齐平。
+        .frame(height: 35)
         .frame(maxWidth: 192)
         .background(ChatColors.inputIconBg)
         .clipShape(Capsule())
         .overlay(Capsule().stroke(ChatColors.inputIconBorder, lineWidth: 0.5))
+    }
+
+    /// 主键的实心圆：35 明着画，里面放 15–17 的字形。
+    /// 四态（发送/暂停/关闭/空闲灰）直径都一样，不再靠符号字号猜大小。
+    private func composerFilledCircle(_ fill: Color, glyph: String, glyphSize: CGFloat) -> some View {
+        ZStack {
+            Circle().fill(fill)
+            Image(systemName: glyph)
+                .font(.system(size: glyphSize, weight: .semibold))
+                .foregroundStyle(CSSThemeVariables.bg(scope: ThemeColorLayer.chat))
+        }
+        .frame(width: 35, height: 35)
     }
 
     /// 发送 / 暂停:同一颗键,按状态换字形,不占两个位置(她要的「一颗键切换」)。
@@ -3806,37 +3836,32 @@ struct AIChatView: View {
                 notifyNoUsableModel()
             }
         } label: {
-            // [upstream-key 12-06 醒醒] 跟上游同一套：一颗图标就是整颗键，
-            // 不铺自定义圆底、不叠多层交叉淡化。发送/排队是 arrow.up.circle.fill，
-            // 暂停是红色的 stop.circle.fill，空输入是灰箭头；尺寸钉死 34，
-            // 换态只换这一张图，位置和大小都不动。
+            // 四态都是同一个 35 的实心圆：底和字形分开画。
+            // 以前拿 34 号系统符号冒充圆——直径不准，实心又显得比旁边大。
+            // 卡片选了图就沿用图片支路，仍是 35，换主题包不会突然大一圈。
             Group {
                 if showPause, let pauseIcon {
                     Image(pauseIcon)
                         .resizable().scaledToFill()
-                        .frame(width: 34, height: 34).clipShape(Circle())
+                        .frame(width: 35, height: 35).clipShape(Circle())
                 } else if showArrow, let sendIcon {
                     Image(sendIcon)
                         .resizable().scaledToFill()
-                        .frame(width: 34, height: 34).clipShape(Circle())
+                        .frame(width: 35, height: 35).clipShape(Circle())
                 } else if showPause {
-                    Image(systemName: "stop.circle.fill")
-                        .font(.system(size: 34))
-                        .foregroundStyle(ChatColors.destructive)
+                    composerFilledCircle(ChatColors.destructive, glyph: "stop.fill", glyphSize: 15)
                 } else if showClose {
-                    Image(systemName: "xmark.circle.fill")
-                        .font(.system(size: 34))
-                        .foregroundStyle(ChatColors.secondaryText)
+                    composerFilledCircle(ChatColors.secondaryText, glyph: "xmark", glyphSize: 15)
                 } else {
-                    Image(systemName: "arrow.up.circle.fill")
-                        .font(.system(size: 34))
-                        .foregroundStyle(showIdle ? ChatColors.sendButtonDisabled : ChatColors.sendButton)
+                    composerFilledCircle(showIdle ? ChatColors.sendButtonDisabled : ChatColors.sendButton,
+                                         glyph: "arrow.up", glyphSize: 17)
                 }
             }
-            .frame(width: 34, height: 34)
-            .contentShape(Circle())
+            .frame(width: 35, height: 35)
+            .contentShape(Circle().inset(by: -4.5))
         }
         .buttonStyle(InstantPressStyle())
+        .contentShape(Circle().inset(by: -4.5))
         // [voice-removed 12-05] 空输入整颗键点不动（跟上游的灰箭头一致）。
         .disabled(!generating && !editing && !hasBody)
         .accessibilityLabel(Text(generating
@@ -3858,7 +3883,7 @@ struct AIChatView: View {
             Spacer()
             editExitButton
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 16)
         .padding(.top, 4)
         .padding(.bottom, 2)
         // [T-regen-truncate-confirm] 编辑提交前的截断确认挂在编辑提示条上：
@@ -3924,11 +3949,10 @@ struct AIChatView: View {
     /// where `AIChatView.inputBar.getter` blew the stack via
     /// `__swift_instantiateConcreteTypeFromMangledNameV2`).
     private var inputFieldOrWaveform: AnyView {
-        // [T-composer-upstream] 单行 52 高（16 上 + 20 字 + 8 下 + 键行），
-        // 跟上游一致：输入区在上面独占整宽，键在下面一行。
-        // [T-composer-upstream 11-10] 16/11 跟上游一致:空栏时文字上方留够
-        // 呼吸量,挂了附件预览时收窄到 11,不然上下两块挤成一块。
-        let topPadding: CGFloat = (vm.attachments.isEmpty && vm.loadingVideoCount == 0) ? 16 : 11
+        // 没有头部内容时文字上方留 16 呼吸量；挂了附件/贴纸/编辑条时
+        // 收到 7，别让头和文字之间堆成一块。以前附件是 11、编辑条另算，
+        // 第一张附件一挂文字就上移 5——现在所有头部状态走同一个值。
+        let topPadding: CGFloat = hasComposerHeaderContent ? 7 : 16
         // [voice-inline 11-23] 语音态**不动上排**，只把下排换成听写条。
         //
         // 原来语音态是整个把上排替换成 InlineVoiceInputView 那块大面板
@@ -3954,14 +3978,11 @@ struct AIChatView: View {
             hasSelection: $inputHasSelection,
             isScrollable: $inputIsScrollable,
             isAtScrollBottom: $inputAtScrollBottom,
-            // `String(localized:)` with an interpolation extracts the
-            // `%@` form ("Message %@ (@ to mention files)") as the lookup
-            // key in Localizable.xcstrings, so translators get one
-            // parameterized entry per locale instead of one per soul name.
-            placeholder: AppLocalized("Message \(soulName) (@ to mention files)"),
-            // [input-bar-typing-dots] While the dots sit in the placeholder's
-            // slot, hide the placeholder itself so the two never overlap.
-            hidePlaceholder: showsComposerThinkingCats,
+            // 和单行占位同一个人、同一句（人设名为空时两边都是「发消息…」），
+            // 展开时占位不换句、不换字号、不换色。
+            placeholder: composerPlaceholder,
+            // 思考小点占着槽位时藏掉占位字，两个不许叠。
+            hidePlaceholder: showsComposerThinkingDots,
             onPasteImage: { image in vm.addImageAttachment(image) },
             onPasteFile: { url in vm.addFileAttachment(from: url) },
             onReturnKey: handleReturnKey,
@@ -4046,11 +4067,19 @@ struct AIChatView: View {
     /// exclusive: fixedSize asks the view for its intrinsic height, which is
     /// exactly what we're overriding once the user has resized. So the two
     /// modes are separate branches rather than modifiers stacked on one view.
-    /// [thinking-cats 12-15 醒醒] 三只呼吸猫头陪完整轮生成：等第一个字、
+    /// [thinking-dots 12-17 醒醒] 三个小点陪完整轮生成：等第一个字、
     /// 出字、跑工具都在；生成结束 / 报错 / 暂停（`isProcessing` 落回 false）
     /// 立刻消失。她开始打字（输入框有字）就收起，把占位和光标让给输入框。
-    private var showsComposerThinkingCats: Bool {
+    private var showsComposerThinkingDots: Bool {
         vm.isProcessing && vm.inputText.isEmpty && vm.editingMessageIndex == nil
+    }
+
+    /// 输入框上方有没有挂头部内容（附件/贴纸/编辑条）。
+    private var hasComposerHeaderContent: Bool {
+        !vm.attachments.isEmpty
+            || vm.loadingVideoCount > 0
+            || (vm.pendingSticker != nil && !hidePendingStickerRow)
+            || vm.editingMessageIndex != nil
     }
 
     private func composerBody(field: PastableTextView, topPadding: CGFloat) -> some View {
@@ -4061,23 +4090,22 @@ struct AIChatView: View {
                 field.fixedSize(horizontal: false, vertical: true)
             }
         }
-        // [T-composer-upstream 11-10] 内边距照上游:左右 16、上 topPadding、
-        // 下 10。单行胶囊时代那套 4/4 是给外层 6pt 让位用的,两行骨架下
-        // 那颗外层 padding 已经没了,再留 4 文字会贴着栏边。
-        .padding(.horizontal, 16)
-        .padding(.top, topPadding)
-        .padding(.bottom, 10)
-        // [thinking-cats 12-15 醒醒] 等待态不写任何文字，只有三只呼吸猫头。
-        // 两行态也**居中**（不许贴左上角）：overlay 挂在含内边距的整块输入区
-        // 上，水平居中就是输入栏中轴，垂直落在文字区中间。
+        // 指示挂在**文字行自己**的中轴上，不挂含上下留白的整块——
+        // 以前 overlay 中心比文字中轴低约 3pt。
         // An overlay, not a layout sibling: it never moves the text or the keys,
         // and never eats taps (allowsHitTesting false — 点一下照样聚焦)。
         .overlay(alignment: .center) {
-            if showsComposerThinkingCats {
-                CatThinkingHeads()
+            if showsComposerThinkingDots {
+                ComposerThinkingDots()
                     .allowsHitTesting(false)
             }
         }
+        // [T-composer-upstream 11-10] 内边距照上游:左右 16、上 topPadding、
+        // 下 10。单行胶囊时代那套 4/4 是给外层 6pt 让位用的,两行骨架下
+        // 那颗外层 padding 已经没了,再留 4 文字会贴着栏边。
+        .padding(.horizontal, 16 + composerAttachedCompensation)
+        .padding(.top, topPadding)
+        .padding(.bottom, 10)
         // [T-composer-rebuild] 输入框本体不再嵌第二颗胶囊。以前外面是输入条、
         // 里面再套一颗 18 圆角的小胶囊，两层半透明叠在一起：底色加深一道，
         // 消息内容从两层里各透一次，看着又脏又挤，像「方框套方框」。
@@ -4145,17 +4173,20 @@ struct AIChatView: View {
                         .frame(height: min(attachmentGridHeight, 160))
                         .onPreferenceChange(AttachmentGridHeightKey.self) { attachmentGridHeight = $0 }
                         .padding(.top, 4)
+                        .padding(.horizontal, composerAttachedCompensation)
                     }
 
                     // [sticker-inline 12-03] 贴纸像图片一样先挂在输入栏，
                     // 可以继续打字，发送时一起出去。
                     if vm.pendingSticker != nil, !hidePendingStickerRow {
                         pendingStickerRow
+                            .padding(.horizontal, composerAttachedCompensation)
                     }
 
                     // 编辑已有消息模式提示与右上退出按钮 (不挤占单行输入条宽度)
                     if vm.editingMessageIndex != nil {
                         editingModeHeader
+                            .padding(.horizontal, composerAttachedCompensation)
                     }
 
                     // [T-ios-moveto-overlaps-send] 「移动到…」不挂在输入区上。
@@ -5595,57 +5626,46 @@ private struct PrimaryPressStyle: ButtonStyle {
     }
 }
 
-/// [thinking-cats 12-15 醒醒] 输入栏等待态：中间三只实心猫头，呼吸灯一样
-/// 轮流亮。
+/// [thinking-dots 12-17 醒醒] 输入栏等待态：三个 7pt 小点轮流亮。
 ///
-/// 她看过小样并按小样定了节奏，参数原样从
-/// `ChatRowMetricsCore.CatThinkingBreath` 取：每只 30、间距 14、完整循环
-/// 1.35 秒（不是来回 0.9）、第二只延迟 0.18、第三只 0.36；最暗透明度 0.2 /
-/// 缩放 0.84 / 下沉 1pt，最亮（循环 45% 处）透明度 1 / 缩放 1.08 / 上抬 2pt，
-/// 缩放中心 (50%, 62%)。
-///
-/// 猫头用 UI 库 01 号实心猫头（`CatHeadShape`，只有一对豆豆眼）：和表情包键
-/// 同一种填法，`primaryText` + `eoFill` 把两只眼睛抠出来。鼻子、嘴、胡须、
-/// 腮红一概不加。
-struct CatThinkingHeads: View {
-    var size: CGFloat = ChatRowMetricsCore.CatThinkingBreath.headSize
-    var spacing: CGFloat = ChatRowMetricsCore.CatThinkingBreath.spacing
+/// 只动透明度（暗 0.25、最亮 1），不缩放、不上下沉。节奏沿用她 12-15
+/// 确认过的那组：完整循环 1.35 秒、第二个延迟 0.18、第三个 0.36、
+/// 最亮在循环 45% 处、ease-in-out。参数原样从
+/// `ChatRowMetricsCore.ThinkingDots` 取，渲染和 CI 断言读同一份。
+struct ComposerThinkingDots: View {
+    var size: CGFloat = ChatRowMetricsCore.ThinkingDots.dotSize
+    var spacing: CGFloat = ChatRowMetricsCore.ThinkingDots.spacing
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    /// 计时起点：相位从它算起，三只按各自的延迟错开。
+    /// 计时起点：相位从它算起，三个点按各自的延迟错开。
     @State private var startedAt = Date()
 
-    private typealias Breath = ChatRowMetricsCore.CatThinkingBreath
+    private typealias Dots = ChatRowMetricsCore.ThinkingDots
 
     var body: some View {
         Group {
             if reduceMotion {
-                heads(elapsed: nil)
+                dots(elapsed: nil)
             } else {
                 TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { context in
-                    heads(elapsed: context.date.timeIntervalSince(startedAt))
+                    dots(elapsed: context.date.timeIntervalSince(startedAt))
                 }
             }
         }
+        .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(AppLocalized("Thinking…")))
     }
 
     @ViewBuilder
-    private func heads(elapsed: Double?) -> some View {
+    private func dots(elapsed: Double?) -> some View {
         HStack(spacing: spacing) {
             ForEach(0..<3, id: \.self) { i in
                 let v: Double = elapsed.map {
-                    Breath.value(at: Breath.phase(elapsed: $0, index: i))
+                    Dots.value(at: Dots.phase(elapsed: $0, index: i))
                 } ?? 0
-                CatHeadShape()
-                    // [豆豆眼] 跟表情包键同一种填法：eoFill 把两只眼睛抠出来，
-                    // 不是三坨实心。颜色用实心黑那档 primaryText。
-                    .fill(ChatColors.primaryText, style: FillStyle(eoFill: true))
+                Circle()
+                    .fill(ChatColors.secondaryText)
                     .frame(width: size, height: size)
-                    .scaleEffect(elapsed == nil ? 1 : Breath.scale(v),
-                                 anchor: UnitPoint(x: Breath.scaleAnchorX,
-                                                   y: Breath.scaleAnchorY))
-                    .offset(y: elapsed == nil ? 0 : Breath.offsetY(v))
-                    .opacity(elapsed == nil ? Breath.staticOpacity : Breath.opacity(v))
+                    .opacity(elapsed == nil ? Dots.staticOpacity : Dots.opacity(v))
             }
         }
     }
@@ -5653,8 +5673,8 @@ struct CatThinkingHeads: View {
 
 private struct CatStickerKey: View {
     var action: () -> Void
-    /// HTML 两处猫头不一样大：收起态 22、展开态 23。键本身都是 35。
-    var glyphSize: CGFloat = 22
+    /// 透明底猫头，字形 26（实际墨迹约 19×21），外围仍是 35 的键位。
+    var glyphSize: CGFloat = 26
     @State private var pressed = false
 
     var body: some View {
@@ -5663,9 +5683,10 @@ private struct CatStickerKey: View {
                 .fill(ChatColors.primaryText, style: FillStyle(eoFill: true))
                 .frame(width: glyphSize, height: glyphSize)
                 .frame(width: 35, height: 35)
-                .contentShape(Circle())
+                .contentShape(Circle().inset(by: -4.5))
         }
         .buttonStyle(CatPressStyle())
+        .contentShape(Circle().inset(by: -4.5))
         .accessibilityLabel(Text(AppLocalized("表情包")))
     }
 }
@@ -5729,7 +5750,7 @@ private struct ComposerChrome: ViewModifier {
     var pulseOpacity: Double
     /// 脉冲环的形状（收起态胶囊 / 展开态圆角矩形）。
     var pulseShape: AnyShape
-    /// [liquid-cat 11-23] 收起态：圆角 28（展开态 20），照 HTML 实测。
+    /// 只有展开态（isComposerCollapsed 恒 false）；圆角 20、底 8。
     var collapsed: Bool = false
 
     func body(content: Content) -> some View {
@@ -5742,9 +5763,9 @@ private struct ComposerChrome: ViewModifier {
                     .allowsHitTesting(false)
             }
             .padding(.horizontal, attached ? 0 : 12)
-            // [liquid-cat 11-23] 收起态底部 10、展开态 8——照 HTML 实测的
-            // padding: 12px 12px 10px（收起）vs 展开态的底 8。
-            .padding(.bottom, attached ? 0 : (collapsed ? 10 : 8))
+            // 展开态底 8（收起态已经没了，collapsed 恒 false）。
+            // 单行空闲那排自己还有 10，合起来键离底 18。
+            .padding(.bottom, attached ? 0 : 8)
     }
 }
 
@@ -9457,9 +9478,8 @@ struct StickerEditSheet: View {
 private struct GlassComposerSurface: ViewModifier {
     var attached: Bool = false
     var topOnly: Bool = false
-    /// [liquid-cat 11-23] 收起态圆角 28、展开态 20——照 HTML 实测：
-    /// 收起时卡片总高 59（12+35+12），圆角 28 才不显得"扁胶囊"；
-    /// 展开时高度大了，20 更贴合。HTML 用 border-radius 过渡切这两个值。
+    /// 展开态圆角 20。收起态已经没了（isComposerCollapsed 恒 false），
+    /// 28 那条路只为兼容旧参数保留。
     var collapsed: Bool = false
 
     @ObservedObject private var appearanceStudio = AppearanceStudio.shared
@@ -9473,9 +9493,11 @@ private struct GlassComposerSurface: ViewModifier {
 
     private var shape: AnyShape {
         if topOnly {
+            // 和输入栏 attached 态同一对圆角（20），接缝才是一条线；
+            // 以前托盘 22、栏 20，差 2pt。
             return AnyShape(UnevenRoundedRectangle(
-                topLeadingRadius: 22, bottomLeadingRadius: 0,
-                bottomTrailingRadius: 0, topTrailingRadius: 22,
+                topLeadingRadius: 20, bottomLeadingRadius: 0,
+                bottomTrailingRadius: 0, topTrailingRadius: 20,
                 style: .continuous))
         }
         if attached {
@@ -9484,9 +9506,7 @@ private struct GlassComposerSurface: ViewModifier {
                 bottomTrailingRadius: 0, topTrailingRadius: 20,
                 style: .continuous))
         }
-        // [liquid-cat 11-23] 收起态 28、展开态 20——照 HTML 实测：
-        // 收起时卡片总高 59（12 + 35 + 12），28 的大圆角才不显得扁；
-        // 展开时高度大，20 更贴合。
+        // 展开态 20（收起态已经没了，collapsed 恒 false）。
         return AnyShape(RoundedRectangle(cornerRadius: collapsed ? 28 : 20,
                                          style: .continuous))
     }

@@ -3667,6 +3667,8 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         // Clear the error on the existing assistant message
         lastMsg.error = nil
         lastMsg.streamInterruptCount = 0
+        // [重试清旧摘要 12-17] 上一轮的一行摘要留着，纯思考阶段会先露出来。
+        lastMsg.turnSummary = nil
 
         // [T-error-persist-retry-clear-ios] Also clear the PERSISTED error_info,
         // and do it BEFORE agentHistory.removeLast() below severs the only link
@@ -5050,6 +5052,9 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
             m.role == .assistant && m.blocks.contains(where: { $0.id == blockId })
         }) else { return }
         let asstMsg = messages[asstMsgIdx]
+        // 从工具块重跑也要清掉上一轮的摘要，不然新的一轮还没工具说明，
+        // 汇总行就先显示旧摘要。
+        asstMsg.turnSummary = nil
         guard let blockIdx = asstMsg.blocks.firstIndex(where: { $0.id == blockId }) else { return }
         guard let targetToolUseId = asstMsg.blocks[blockIdx].toolUseId, !targetToolUseId.isEmpty else {
             // Not a tool block — nothing to anchor on.

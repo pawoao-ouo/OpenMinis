@@ -1437,15 +1437,13 @@ struct PastableTextView: UIViewRepresentable {
         // Install custom drop interaction to intercept file/image drops on iPad
         tv.installDropInteraction()
 
-        // Single-line placeholder — the @-mention hint sits inline in
-        // parentheses, same font and same color as the primary text.
-        // The full string ("Message %@ (@ to mention files)") is one
-        // parameterized xcstrings entry so translators can adapt
-        // word-order per locale (e.g. zh moves the verb and uses fullwidth brackets).
+        // 展开态占位：和单行态同一句、同一字号（15）、同一颜色，
+        // 点单行展开时占位不换句、不变大、不变色。
         let placeholderLabel = UILabel()
         placeholderLabel.text = placeholder
-        placeholderLabel.font = AppearanceFontFamily.resolved().uiFont(size: FontSettings.shared.scaledChatInput(16.5))
-        placeholderLabel.textColor = .placeholderText
+        placeholderLabel.font = AppearanceFontFamily.resolved().uiFont(
+            size: FontSettings.shared.scaledChatInput(15))
+        placeholderLabel.textColor = UIColor(ChatColors.tertiaryText)
         placeholderLabel.tag = 999
         placeholderLabel.translatesAutoresizingMaskIntoConstraints = false
         tv.addSubview(placeholderLabel)

@@ -2043,8 +2043,8 @@ struct ThinkingBlockView: View {
 // MARK: - 输入栏等待态
 //
 // [no-thinking-text 12-15] 聊天区的 TypingDots / ThinkingShimmerLabel /
-// TypingIndicator 全删了：思考状态只在输入栏显示，指示形式是三只呼吸猫头
-// （AIChatView 的 CatThinkingHeads）。这里不再保留任何文字/圆点指示。
+// TypingIndicator 全删了：思考状态只在输入栏显示，形式是三个轮流亮的
+// 小点（AIChatView 的 ComposerThinkingDots）。这里不再保留任何指示。
 
 // MARK: - Thinking Level Sheet
 

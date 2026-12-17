@@ -4271,9 +4271,9 @@ struct DressingOptionBlock: View {
 
 /// 聊天行为控件：原设置 → 聊天页的 4 个控件搬进装扮中心，键与默认值
 /// 一字不动：自动分组默认开（MinisApp.swift 注册 true）、回车键默认换行
-/// （注册表 chat.returnKey defaultIndex 0）、回复后自动聚焦默认开
-/// （AIChatView.swift:1834 `?? true`）、工具预览默认开
-/// （ToolLiveSheet.swift:207 @AppStorage = true）。
+/// （注册表 chat.returnKey defaultIndex 0）、回复后自动聚焦默认关
+/// （AIChatView 的 `?? false`，老安装存过的 true 启动时迁移一次）、
+/// 工具预览默认开（ToolLiveSheet.swift:207 @AppStorage = true）。
 @MainActor
 struct DressingChatSheet: View {
     @ObservedObject private var fontSettings = FontSettings.shared

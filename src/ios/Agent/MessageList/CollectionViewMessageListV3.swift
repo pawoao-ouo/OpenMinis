@@ -231,7 +231,8 @@ struct CollectionViewMessageListV3: UIViewControllerRepresentable {
                 if !wasSmaller {
                     AppLogger(category: "ScrollDiag").info("[ScrollDiag][baseInsetShrink] \(String(format: "%.2f", previousBase))→\(String(format: "%.2f", bottomPad)) inputBar=\(String(format: "%.2f", inputBarHeight)) offset=\(String(format: "%.1f", cv.contentOffset.y)) — re-pinning to hide the UIKit clamp")
                 }
-                coord.scrollMode = .autoScrolling
+                // 只推不翻：她本来在底部附近可以跟着推一下，但不许把
+                // scrollMode 永久改成自动跟随，之后一直被拽回底。
                 if coord.keyboardAnimationInFlight() != nil {
                     // 键盘还在动的时候视口高度是半路的，按这个高度算出来的
                     // 底会冲过头，落地后还得再回来。等它落地再钉一次。
@@ -1741,8 +1742,15 @@ extension CollectionViewMessageListV3 {
             if let layout = viewController?.messageListLayout,
                layout.cachedHeight(at: indexPath.item) == nil,
                !layout.hasPrecalcHeight(at: indexPath.item) {
-                let est = Self.estimateItemHeight(item, messages: messages,
+                let est: CGFloat
+                if case .assistantFooter(let fid) = item,
+                   let fm = messages.first(where: { $0.id == fid }) {
+                    // footer 的高度由它当前真实内容决定（48/24/0）。
+                    est = footerEstimateHeight(for: fm)
+                } else {
+                    est = Self.estimateItemHeight(item, messages: messages,
                                                   width: viewController?.collectionView.bounds.width ?? 390)
+                }
                 layout.setEstimatedHeight(est, at: indexPath.item)
             }
         }
@@ -1811,8 +1819,19 @@ extension CollectionViewMessageListV3 {
             // [askuser-bubble] The "last" row for affordances is the last REAL message:
             // a UI-only Q&A bubble sitting after the assistant row must not steal the
             // retry/resume affordances (or the active-streaming marker) from it.
-            let isLast = message.id == messages.last(where: { !$0.isQABubble })?.id
-            let isActive = isLast && vm.isProcessing
+            // [排队不抢黄标 12-17] 「最后一条」以前有三种问法，排队一发就
+            // 露馅：黄标消失、空汇总行冒出来。这里统一成两条：
+            //   · 正在生成/重试的那条 assistant —— 黄标、工作态、停止键；
+            //   · 最后一条 assistant —— 重试/继续这些回复自己的入口。
+            // 排队中的 user 气泡排在它们后面，不参与这两个判定。
+            // 用 vm 的完整列表（这里传入的 messages 可能已滤掉空壳
+            // assistant 占位，不能拿它认「正在生成的那条」）。
+            let wire = vm.messages.map {
+                (id: $0.id, isAssistant: $0.role == .assistant && !$0.isInternalBridge)
+            }
+            let activeId = ChatBehaviorCore.activeReplyId(wire, isProcessing: vm.isProcessing)
+            let isLastAssistant = message.id == ChatBehaviorCore.lastAssistantId(wire)
+            let isActive = message.role == .assistant && message.id == activeId
 
             // [T-ios-plaf-cache-footer-staleness] Snapshot the height-BEARING
             // subset before writing. These four decide whether the footer shows
@@ -1854,9 +1873,9 @@ extension CollectionViewMessageListV3 {
             // 回调、接管按钮被迫隐藏（BR-2 只做到不显示假按钮）。
             bridge.onBrowserTakeover = { [weak vm] in vm?.browserTakeoverActive = true }
             bridge.onTakeoverDone = { [weak vm] in vm?.resumeFromBrowserTakeover() }
-            bridge.autoRetryAttempt = isLast ? vm.autoRetryAttempt : 0
-            bridge.autoRetryCountdown = isLast ? vm.autoRetryCountdown : 0
-            bridge.autoRetryBudget = isLast ? vm.autoRetryBudget : 0
+            bridge.autoRetryAttempt = isLastAssistant ? vm.autoRetryAttempt : 0
+            bridge.autoRetryCountdown = isLastAssistant ? vm.autoRetryCountdown : 0
+            bridge.autoRetryBudget = isLastAssistant ? vm.autoRetryBudget : 0
             // [T-ios-session-status-mismatch] Defense-in-depth: even if vm.canResume
             // is somehow stale-true and vm.isProcessing hasn't flipped yet, do NOT
             // show the "Interrupted — tap Resume" banner while SessionActivityTracker
@@ -1864,11 +1883,11 @@ extension CollectionViewMessageListV3 {
             // reads). This closes the residual gap where a new/reloaded VM sees a
             // toolResult-tail during a live loop's tool_result → next-model-call gap.
             let trackerActive: Bool = {
-                guard isLast, let sid = vm.sessionId else { return false }
+                guard isLastAssistant, let sid = vm.sessionId else { return false }
                 return SessionActivityTracker.shared.isActive(sid)
             }()
-            bridge.canResume = isLast ? (vm.canResume && !vm.isProcessing && !trackerActive) : false
-            bridge.onResume = isLast ? { [weak self] in self?.onResume?() } : nil
+            bridge.canResume = isLastAssistant ? (vm.canResume && !vm.isProcessing && !trackerActive) : false
+            bridge.onResume = isLastAssistant ? { [weak self] in self?.onResume?() } : nil
             bridge.onWithdraw = message.isQueued ? { [weak self] in self?.onWithdraw?(message.id) } : nil
             // "Read from Start": replay this whole reply via TTS. Only for assistant
             // messages; disabled while it's the actively-streaming reply.
@@ -2022,6 +2041,8 @@ extension CollectionViewMessageListV3 {
             // [retry-marker-last-only 12-15] 黄标只挂当前正在重试的那一条：
             // 除了「重试进行中」，还要求这条是最后一条、且整轮在跑。
             let retryActive = isActive && RetryLogStore.shared.isRetrying(key: vm.retryLogKey)
+            // isActive 已经是「正在生成的那条 assistant」，黄标形状跟着它走，
+            // 不再另算一套「最后一条」。
             let afterShape = FooterHeightShape(bridge: bridge, message: message, retryMarker: retryActive)
             lastFooterShapeByMessage[message.id] = afterShape
             if !isInitialBridgeSetup, afterShape != beforeShape {
@@ -2058,6 +2079,23 @@ extension CollectionViewMessageListV3 {
             }
         }
 
+        /// footer 的真实估算高度（收尾重测和回填共用一份判定）。
+        private func footerEstimateHeight(for message: ChatMessage) -> CGFloat {
+            let bridge = cellBridges[message.id]
+            let processing = vm?.isProcessing == true
+            let hasError = message.error != nil
+            let hasResume = (bridge?.canResume ?? false) && !processing && !hasError
+            let retrying = processing
+                && message.id == vm?.messages.last(where: {
+                    $0.role == .assistant && !$0.isInternalBridge
+                })?.id
+                && RetryLogStore.shared.isRetrying(key: vm?.retryLogKey ?? "")
+            let hasUsage = message.streamInterruptCount > 0 || (bridge?.showUsage == true)
+            return ChatBehaviorCore.footerHeightEstimate(
+                hasError: hasError, hasResume: hasResume,
+                hasRetryMarker: retrying, hasUsage: hasUsage)
+        }
+
         /// [流式结束收尾重排 12-15] 一轮生成结束：把最后一条消息的末块、
         /// 汇总行、footer 的高度缓存和 cell 侧缓存一起作废，重排一次再贴底。
         ///
@@ -2074,40 +2112,57 @@ extension CollectionViewMessageListV3 {
             let items = snap.itemIdentifiers
             guard !items.isEmpty else { return }
 
-            // 最后一条 assistant 消息：只挑「末块 + 汇总行 + footer」三处。
-            // 整轮所有格子都作废太贵（长回合几十块），没那个必要。
-            guard let lastAssistantId = vm?.messages.last(where: { $0.role == .assistant })?.id else { return }
-            var lastBlockIndex: Int? = nil
-            var targets: [Int] = []
-            for (i, item) in items.enumerated() {
-                switch item {
-                case .assistantBlock(let mid, _) where mid == lastAssistantId:
-                    lastBlockIndex = i
-                case .assistantTurnSummary(let mid, _) where mid == lastAssistantId:
-                    targets.append(i)
-                case .assistantFooter(let mid) where mid == lastAssistantId:
-                    targets.append(i)
-                default:
-                    break
-                }
+            // [收尾目标补工具组 12-17] 目标和尾部豁免用同一份选择逻辑：
+            // 最后一条 assistant 的末块/工具组/全部汇总行/footer，
+            // 加上还在跑工具的旧消息。回合以工具组结尾、旧回合工具还在跑
+            // 新回合已经开始，这两种都算到。
+            let msgs = snapshotMessages.isEmpty ? (vm?.messages ?? []) : snapshotMessages
+            let wire = (vm?.messages ?? msgs).map {
+                (id: $0.id, isAssistant: $0.role == .assistant && !$0.isInternalBridge)
             }
-            if let lastBlockIndex { targets.append(lastBlockIndex) }
+            let activeAssistantId = ChatBehaviorCore.lastAssistantId(wire)
+            let liveIds = Self.liveAssistantMessageIds(messages: msgs, isProcessing: true)
+            var rows: [ChatBehaviorCore.TailRow] = []
+            rows.reserveCapacity(items.count)
+            for (i, item) in items.enumerated() {
+                let kind: ChatBehaviorCore.TailRowKind
+                switch item {
+                case .assistantBlock: kind = .block
+                case .assistantToolGroup: kind = .toolGroup
+                case .assistantTurnSummary: kind = .summary
+                case .assistantFooter: kind = .footer
+                default: kind = .other
+                }
+                rows.append(.init(index: i, messageId: item.messageId, kind: kind))
+            }
+            let targets = Array(ChatBehaviorCore.remeasureTargets(
+                rows: rows,
+                activeMessageId: activeAssistantId,
+                liveMessageIds: liveIds)).sorted()
             guard !targets.isEmpty else { return }
+
             // [收尾真重测 12-16] 只清 heightCache 等于按旧种子再排一次：
             // prepare 会退回 precalc/estimated，cell 侧还留着 seededHeight，
             // PLAF 的种子短路直接把旧高度原样返回。所以三处一起清：
-            //   · 布局：cache + precalc + estimate + memo（invalidateForRemeasure）
+            //   · 布局：cache + precalc + estimate + memo + 延迟高度 + 地板
             //   · cell：连 seededHeight 一起清（clearCachedHeightIncludingSeed）
             //   · 流式范围：先撤掉，堵死 PLAF「流式格子回 precalc」那条路
             layout.streamingCellRanges = []
-            let msgs = snapshotMessages.isEmpty ? (vm?.messages ?? []) : snapshotMessages
             let estWidth = maxContentWidth > 0 ? min(cv.bounds.width, maxContentWidth) : cv.bounds.width
             for i in targets {
                 layout.invalidateForRemeasure(at: i)
                 // 旧种子作废后给一个**新鲜估算**占位（不是 200 的全局兜底，
                 // 也不是流式中途的旧 precalc）；真正的高度仍由这次重测决定。
-                layout.setEstimatedHeight(
-                    Self.estimateItemHeight(items[i], messages: msgs, width: estWidth), at: i)
+                // footer 的估算按它当前真实内容给（48/24/0）——以前一律 4，
+                // 她上滑时内容高度会短一截。
+                let est: CGFloat
+                if case .assistantFooter(let mid) = items[i],
+                   let m = msgs.first(where: { $0.id == mid }) {
+                    est = footerEstimateHeight(for: m)
+                } else {
+                    est = Self.estimateItemHeight(items[i], messages: msgs, width: estWidth)
+                }
+                layout.setEstimatedHeight(est, at: i)
                 if let cell = cv.cellForItem(at: IndexPath(item: i, section: 0)) as? SelfSizingCell {
                     cell.clearCachedHeightIncludingSeed()
                 }
@@ -2118,12 +2173,11 @@ extension CollectionViewMessageListV3 {
             cv.layoutIfNeeded()
 
             // [收尾贴底门槛 12-16] 只有她本来就在底部 / 自动滚动时才贴。
-            // 以前是「留白 + 24（约 40pt）」，她上滑 30pt 看旧消息、生成一结束
-            // 就被拽回底部。现在门槛收成 12pt。
+            // 门槛 12pt。只推不翻：她在底部附近看旧消息，推上去这一下
+            // 不许把 scrollMode 永久改成自动跟随，之后不再被拽回底。
             let nearBottom = scrollMode == .autoScrolling || isWithinBottom(12)
             AppLogger(category: "Settle").info("[Settle][finalizeTurn] targets=\(targets) near=\(nearBottom ? 1 : 0) mode=\(scrollMode == .autoScrolling ? "auto" : "browse")")
             if nearBottom {
-                if scrollMode != .autoScrolling { scrollMode = .autoScrolling }
                 scrollToBottomNow(animated: false)
             }
         }
@@ -3181,6 +3235,12 @@ extension CollectionViewMessageListV3 {
             let messages = rawMessages.filter {
                 !$0.isInternalBridge && !$0.isSystemReminderOnly && !$0.isBlankAssistantPlaceholder
             }
+            // 认活跃回复用未过滤的原始列表：空壳 assistant 占位被 UI 滤掉了，
+            // 但它才是这一轮正在生成的那条。
+            let wire = rawMessages.map {
+                (id: $0.id, isAssistant: $0.role == .assistant && !$0.isInternalBridge)
+            }
+            let activeAssistantId = ChatBehaviorCore.lastAssistantId(wire)
 
             // Content changed (new/removed messages) — the up-button's turn-walk
             // anchor may no longer line up, so restart it on the next tap.
@@ -3444,12 +3504,16 @@ extension CollectionViewMessageListV3 {
                             // 别让她看到「图标 + 空白 + 箭头」。工具说明一到
                             // （或轮次结束出摘要），分组内容变了，条目自然回来，
                             // 详情入口跟着回来。
-                            let isWorkingRow = message.id == messages.last(where: { !$0.isQABubble })?.id
-                                && vm.isProcessing
-                            if isWorkingRow,
-                               TurnSummarySegments.rowText(message: message,
-                                                           memberBlocks: blocks,
-                                                           isWorking: true).isEmpty {
+                            // 生成中的「纯思考、还没有工具说明」不占格；
+                            // 空行判定和视图读同一份（hasToolMembers 有工具
+                            // 就必须留着，那是这组工具唯一的详情入口）。
+                            let isWorkingRow = message.id == activeAssistantId && vm.isProcessing
+                            let rowText = TurnSummarySegments.rowText(
+                                message: message, memberBlocks: blocks, isWorking: isWorkingRow)
+                            if !ChatBehaviorCore.showsTurnSummaryRow(
+                                text: rowText,
+                                isWorking: isWorkingRow,
+                                hasToolMembers: blocks.contains { $0.kind.isToolKind }) {
                                 break
                             }
                             let groupKey = blocks.map { $0.id.uuidString }.joined(separator: ",")
@@ -3482,26 +3546,29 @@ extension CollectionViewMessageListV3 {
                 // [尾巴不吃 2pt 门] 最后一条 assistant 消息的末块 / 汇总行 /
                 // footer：高度差 1–2pt 也要立刻重排。这里按新 items 算好索引，
                 // 布局的合并重排门读这一份。
-                if let lastAssistantId = messages.last(where: { $0.role == .assistant })?.id {
-                    var tail: Set<Int> = []
-                    var lastBlockIndex: Int? = nil
-                    for (i, item) in newItems.enumerated() {
-                        switch item {
-                        case .assistantBlock(let mid, _) where mid == lastAssistantId:
-                            lastBlockIndex = i
-                        case .assistantTurnSummary(let mid, _) where mid == lastAssistantId:
-                            tail.insert(i)
-                        case .assistantFooter(let mid) where mid == lastAssistantId:
-                            tail.insert(i)
-                        default:
-                            break
-                        }
+                // [尾巴目标补工具组 12-17] 目标不再只挑 assistantBlock /
+                // summary / footer：回合以工具组结尾时也要算进去；旧回合
+                // 工具还在跑、新回合已经开始时同理。选择逻辑在 Core，
+                // 快照和收尾重测共用，CI 真跑。
+                let liveIds = Self.liveAssistantMessageIds(messages: messages,
+                                                           isProcessing: vm.isProcessing)
+                var tailRows: [ChatBehaviorCore.TailRow] = []
+                tailRows.reserveCapacity(newItems.count)
+                for (i, item) in newItems.enumerated() {
+                    let kind: ChatBehaviorCore.TailRowKind
+                    switch item {
+                    case .assistantBlock: kind = .block
+                    case .assistantToolGroup: kind = .toolGroup
+                    case .assistantTurnSummary: kind = .summary
+                    case .assistantFooter: kind = .footer
+                    default: kind = .other
                     }
-                    if let lastBlockIndex { tail.insert(lastBlockIndex) }
-                    layout.tailRemeasureIndices = tail
-                } else {
-                    layout.tailRemeasureIndices = []
+                    tailRows.append(.init(index: i, messageId: item.messageId, kind: kind))
                 }
+                layout.tailRemeasureIndices = ChatBehaviorCore.remeasureTargets(
+                    rows: tailRows,
+                    activeMessageId: activeAssistantId,
+                    liveMessageIds: liveIds)
 
                 // [T-ios-first-block-footer-gap] Collapse the footer the moment
                 // a turn's FIRST block appears.
@@ -3637,13 +3704,19 @@ extension CollectionViewMessageListV3 {
                     // 2026-07-21). Mirrors BridgedAssistantFooterV3's sections.
                     var footerProminent = false
                     var footerHasContent = false
+                    var footerHasError = false
+                    var footerShowsResume = false
+                    var footerHasRetry = false
+                    var footerHasUsage = false
                     if case .assistantFooter(let footerMsgId) = item {
                         let footerMsg = messageIndex[footerMsgId].flatMap {
                             $0 < messages.count ? messages[$0] : nil
                         }
-                        let isLastMsg = messages.last(where: { !$0.isQABubble })?.id == footerMsgId
+                        // 继续/黄标挂在最后一条 assistant 上，不跟列表末尾的
+                        // 排队气泡（排队一发，黄标不能当场消失）。
+                        let isActiveReplyMsg = footerMsgId == activeAssistantId
                         let hasError = footerMsg?.error != nil
-                        let showsResume = isLastMsg && !hasError
+                        let showsResume = isActiveReplyMsg && !hasError
                             && vm.canResume && !vm.isProcessing
                         // [T-ios-first-block-footer-gap] `isActive` must mirror
                         // the VIEW's typing-indicator condition VERBATIM, which
@@ -3664,12 +3737,16 @@ extension CollectionViewMessageListV3 {
                         // [no-thinking-text 12-15] 种子只看重试 / 错误 / 继续 /
                         // 用量——思考指示已经不在聊天区，footer 的高度账不能再
                         // 跟着它走（否则它不画了还占着 48pt，就是一条空白带）。
-                        let hasRetryMarker = isLastMsg && vm.isProcessing
+                        let hasRetryMarker = isActiveReplyMsg && vm.isProcessing
                             && RetryLogStore.shared.isRetrying(key: vm.retryLogKey)
                         let hasUsage = (footerMsg?.streamInterruptCount ?? 0) > 0
                             || (cellBridges[footerMsgId]?.showUsage == true)
                         footerHasContent = hasError || showsResume || hasRetryMarker || hasUsage
                         footerProminent = hasError || showsResume
+                        footerHasError = hasError
+                        footerShowsResume = showsResume
+                        footerHasRetry = hasRetryMarker
+                        footerHasUsage = hasUsage
                         // [T-bubble-stick 12-07 醒醒] 空 footer 是零高，它自己的
                         // 间距本来就不加；如果上一块还按 hug 把 block→footer 的
                         // 间距也吃掉，下一条消息就会直接黏在气泡上（916 偶尔黏
@@ -3758,7 +3835,15 @@ extension CollectionViewMessageListV3 {
                         // correction (and its scroll shift) small.
                         // (footerProminent computed above, pre-guard.)
                         // 黄标单独一行约 22pt；banner（错误/继续）才按 48 算。
-                        layout.setEstimatedHeight(footerProminent ? 48 : (footerHasContent ? 24 : 4), at: i)
+                        // 真实值：错误/继续 48、黄标/用量 24、空 0。
+                        // 以前空 footer 给 4，她上滑时内容高度短一截。
+                        layout.setEstimatedHeight(
+                            ChatBehaviorCore.footerHeightEstimate(
+                                hasError: footerHasError,
+                                hasResume: footerShowsResume,
+                                hasRetryMarker: footerHasRetry,
+                                hasUsage: footerHasUsage),
+                            at: i)
                         #if DEBUG
                         // [BottomGapDiag] The footer is the item DIRECTLY BELOW
                         // the last block of the live assistant turn — i.e.
@@ -3781,7 +3866,7 @@ extension CollectionViewMessageListV3 {
                         // real height the layout already holds, so the estimate
                         // can be compared against the truth.
                         AppLogger(category: "BottomGapDiag").info(
-                            "[BottomGapDiag][footer] idx=\(i) seeded=\(footerProminent ? 48 : (footerHasContent ? 24 : 4)) "
+                            "[BottomGapDiag][footer] idx=\(i) seeded=\(ChatBehaviorCore.footerHeightEstimate(hasError: footerHasError, hasResume: footerShowsResume, hasRetryMarker: footerHasRetry, hasUsage: footerHasUsage)) "
                             + "prominent=\(footerProminent) isProcessing=\(vm.isProcessing) "
                             + "cached=\(layout.cachedHeight(at: i).map { String(format: "%.1f", $0) } ?? "-") "
                             + "precalc=\(layout.precalcHeight(at: i).map { String(format: "%.1f", $0) } ?? "-")")
@@ -4921,7 +5006,10 @@ extension CollectionViewMessageListV3 {
                 // 不再写死 44。
                 return ChatRowMetrics.turnSummaryHeight
             case .assistantFooter:
-                return 4
+                // 状态相关的真实值由 Coordinator.footerEstimateHeight 给；
+                // 这里兜底只给「有内容但不知道状态」的最小真实高度 24，
+                // 不再给 4 —— 4 会让内容高度短一截。
+                return 24
             case .timeDivider:
                 // 胶囊本身 22pt + 上下各 6pt 内边距。
                 return 34
@@ -5560,7 +5648,7 @@ extension CollectionViewMessageListV3 {
                     AppLogger(category: "ScrollDiag").info("[ScrollDiag][composerLiveGrow] delta=\(String(format: "%+.1f", delta)) live=\(String(format: "%.1f", live)) committed=\(String(format: "%.1f", composerShrink.committed)) extra=\(String(format: "%.1f", targetExtra)) base=\(String(format: "%.1f", baseBottomInset)) near=\(wasNearBottomForGrow ? 1 : 0)")
                     if wasNearBottomForGrow {
                         // 她本来就在底部附近：跟着推，和 scrollMode 无关。
-                        if scrollMode != .autoScrolling { scrollMode = .autoScrolling }
+                        // 只推不翻——推完仍是浏览态，下一帧不会被锁回跟随。
                         scrollToBottomNow(animated: false, smooth: glideSmallStep(in: cv))
                     }
                 }

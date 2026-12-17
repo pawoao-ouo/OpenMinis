@@ -436,13 +436,9 @@ struct MinisApp: App {
                     // 存过 chat.autoFocusAfterReply = true（旧默认），回复后
                     // 会自动聚焦、输入栏自己涨成两行盖住最后一条气泡。把
                     // 存值重置为关一次；带版本号只跑一次，之后她自己再开就
-                    // 尊重她的选择。
-                    let autoFocusKey = "chat.autoFocusAfterReply"
-                    let autoFocusMigrationKey = "chat.autoFocusAfterReply.migratedDefaultOff"
-                    if !UserDefaults.standard.bool(forKey: autoFocusMigrationKey) {
-                        UserDefaults.standard.set(false, forKey: autoFocusKey)
-                        UserDefaults.standard.set(true, forKey: autoFocusMigrationKey)
-                    }
+                    // 尊重她的选择。逻辑抽进 ChatBehaviorCore，CI 真跑
+                    // 「只跑一次、之后尊重她的值」。
+                    ChatBehaviorCore.AutoFocusMigration.runIfNeeded(defaults: .standard)
                     // [batch9-voice-1b] 自动朗读已删——老用户的开关键静默关掉（不提示）。
                     if UserDefaults.standard.bool(forKey: "voice.output.readRepliesAloud") {
                         UserDefaults.standard.set(false, forKey: "voice.output.readRepliesAloud")
