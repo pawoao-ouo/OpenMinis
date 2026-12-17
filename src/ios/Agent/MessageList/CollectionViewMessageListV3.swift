@@ -3550,8 +3550,8 @@ extension CollectionViewMessageListV3 {
                 // summary / footer：回合以工具组结尾时也要算进去；旧回合
                 // 工具还在跑、新回合已经开始时同理。选择逻辑在 Core，
                 // 快照和收尾重测共用，CI 真跑。
-                let liveIds = Self.liveAssistantMessageIds(messages: messages,
-                                                           isProcessing: vm.isProcessing)
+                let tailLiveIds = Self.liveAssistantMessageIds(messages: messages,
+                                                               isProcessing: vm.isProcessing)
                 var tailRows: [ChatBehaviorCore.TailRow] = []
                 tailRows.reserveCapacity(newItems.count)
                 for (i, item) in newItems.enumerated() {
@@ -3568,7 +3568,7 @@ extension CollectionViewMessageListV3 {
                 layout.tailRemeasureIndices = ChatBehaviorCore.remeasureTargets(
                     rows: tailRows,
                     activeMessageId: activeAssistantId,
-                    liveMessageIds: liveIds)
+                    liveMessageIds: tailLiveIds)
 
                 // [T-ios-first-block-footer-gap] Collapse the footer the moment
                 // a turn's FIRST block appears.

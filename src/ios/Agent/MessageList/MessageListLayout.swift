@@ -748,6 +748,10 @@ final class MessageListLayout: UICollectionViewLayout {
         // 原来的 pendingFooterReflow，一个 runloop tick 最多一次 prepare()。
         // 钉底那条 contentOffsetAdjustment 保持不变，重排只补下面格子的 y。
         let isStreaming = isStreamingCell(index)
+        // 这一格是不是尾巴（末格 / 收尾重测目标）——重排门和“不吃 2pt 门”
+        // 共用同一个判定；shouldInvalidateLayout 里那份管接收，这里管重排。
+        let isTailExempt = index == itemAttributes.count - 1
+            || tailRemeasureIndices.contains(index)
         let needsReflow = ChatRowMetricsCore.needsReflow(
             delta: appliedDelta, isStreaming: isStreaming, isTailExempt: isTailExempt)
         if needsReflow, !pendingFooterReflow {
