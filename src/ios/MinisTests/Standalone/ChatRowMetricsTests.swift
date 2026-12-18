@@ -630,7 +630,7 @@ struct ChatRowMetricsTests {
         check("选完立刻 setLanguage 生效并落盘",
               voiceSettingsSrc.contains("speechManager.setLanguage(Locale(identifier: id))")
               && speechSrc.contains("VoiceLanguages.lastUsed = newLocale.identifier")
-              && speechSrc.contains("init()") )
+              && speechSrc.contains("resolvedLocale = Locale(identifier: VoiceLanguages.lastUsed)"))
         // 手动 AI 纠错入口补回听写条
         check("听写条有手动 AI 纠错键",
               chatSrc.contains("dictationCorrectionKey")
