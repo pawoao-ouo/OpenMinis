@@ -644,6 +644,7 @@ extension DressingShopView {
             (AppLocalized("回车键"), AppLocalized("回车键说明"), "bubble.left.and.bubble.right.fill"),
             (AppLocalized("回复后自动聚焦"), AppLocalized("自动聚焦说明"), "bubble.left.and.bubble.right.fill"),
             (AppLocalized("工具预览"), AppLocalized("工具预览说明"), "bubble.left.and.bubble.right.fill"),
+            (AppLocalized("思考自动展开"), AppLocalized("思考自动展开说明"), "bubble.left.and.bubble.right.fill"),
         ]
         for (title, subtitle, icon) in chatEntries {
             entries.append(DressingSearchEntry(
@@ -668,6 +669,25 @@ extension DressingShopView {
                 category: AppLocalized("通用"),
                 icon: icon,
                 destination: .sheet(.general)
+            ))
+        }
+
+        // 「细节与图标」抽屉：补进全店搜索（搜“图标”“细节”都能进）。
+        let detailsEntries: [(String, String)] = [
+            (AppLocalized("细节与图标"), AppLocalized("界面图标自定义 · 代码块折叠 · 渲染细项")),
+            (AppLocalized("代码块折叠设置"), AppLocalized("细节与图标说明")),
+            (AppLocalized("常用界面图标"), AppLocalized("细节与图标说明")),
+            (AppLocalized("列表图标形状"), AppLocalized("细节与图标说明")),
+            (AppLocalized("标签符号"), AppLocalized("细节与图标说明")),
+        ]
+        for (title, subtitle) in detailsEntries {
+            entries.append(DressingSearchEntry(
+                id: "details-\(title)",
+                title: title,
+                subtitle: subtitle,
+                category: AppLocalized("细节与图标"),
+                icon: "sparkle.magnifyingglass",
+                destination: .sheet(.detailsIcons)
             ))
         }
 
@@ -4281,6 +4301,7 @@ struct DressingChatSheet: View {
     @AppStorage("returnKeyBehavior") private var returnKeyBehavior: Int = 0
     @AppStorage("chat.autoFocusAfterReply") private var autoFocusAfterReply: Bool = false
     @AppStorage("toolPreviewEnabled") private var toolPreviewEnabled: Bool = true
+    @AppStorage("chat.autoExpandThinking") private var autoExpandThinking: Bool = true
 
     var body: some View {
         NavigationStack {
@@ -4329,6 +4350,12 @@ struct DressingChatSheet: View {
                 title: AppLocalized("工具预览"),
                 detail: AppLocalized("工具预览说明"),
                 isOn: $toolPreviewEnabled
+            )
+
+            DressingToggleRow(
+                title: AppLocalized("思考自动展开"),
+                detail: AppLocalized("思考自动展开说明"),
+                isOn: $autoExpandThinking
             )
         }
         .padding(DressingTokens.Padding.section)
