@@ -2850,7 +2850,6 @@ struct AIChatView: View {
     /// [T-floatbtn-follows-composer] 悬浮键（回顶 / 到底 / 下载）。
     /// 它就住在输入栏那一摞里，位置由布局决定，不需要任何高度/坐标计算——
     /// 键盘收放、托盘展开、胶囊出现，整摞一起动，不存在"没跟住"。
-    @ViewBuilder
     /// 最后一条助手消息里正在跑的工具块。没有在跑的就返回空。
     /// 开关关了直接空——拨动开关立刻出现/消失。
     private var toolPreviewBlocks: [AssistantBlock] {
@@ -2870,8 +2869,8 @@ struct AIChatView: View {
 
     private var toolPreviewVisible: Bool { !toolPreviewBlocks.isEmpty }
 
-    @ViewBuilder
     private var toolPreviewBar: some View {
+        Group {
         if toolPreviewVisible {
             FloatingToolBar(
                 toolBlocks: toolPreviewBlocks,
@@ -2889,8 +2888,10 @@ struct AIChatView: View {
                 if abs(toolPreviewBarHeight - h) > 0.5 { toolPreviewBarHeight = h }
             }
         }
+        }
     }
 
+    @ViewBuilder
     private var floatingComposerButtons: some View {
         // [T-composer-rebuild] 抽屉/语音面板打开时收起这两颗：成熟产品的
         // 输入栏一旦被下面的托盘顶上来，浮在半空的滚动键只会挡视线。
