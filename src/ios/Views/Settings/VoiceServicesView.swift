@@ -65,6 +65,7 @@ struct VoiceServicesView: View {
             // the current answer, and it used to require reading three sections
             // and knowing which one wins.
             summarySection
+            dictationSection
             groupsSection
             servicesSection
             providerVoiceSection
@@ -138,6 +139,35 @@ struct VoiceServicesView: View {
     // MARK: Summary
 
     /// One line: who speaks right now, plus the reason when nothing can.
+    // MARK: Dictation
+
+    /// 听写（语音输入）识别语言。此前这个选择入口只挂在旧版语音面板上，
+    /// 换上新听写条后没人能改它了——识别语言只能用上次残留值。这里补回来：
+    /// 选完立刻生效（setLanguage 会重建识别器），并写回 lastUsed，重启不丢。
+    @ObservedObject private var speechManager = SpeechRecognitionManager.shared
+
+    private var dictationSection: some View {
+        Section {
+            Picker("Dictation language", selection: Binding(
+                get: { speechManager.locale.identifier },
+                set: { id in
+                    guard id != speechManager.locale.identifier else { return }
+                    speechManager.setLanguage(Locale(identifier: id))
+                }
+            )) {
+                ForEach(VoiceLanguages.options) { opt in
+                    Text(opt.label).tag(opt.code)
+                }
+            }
+        } header: {
+            Text("Dictation")
+        } footer: {
+            Text("Used by voice dictation (\u{201C}speaking\u{201D} into the input bar). Applies to the next recording; your choice is remembered.")
+                .font(.system(size: fontSettings.scaledApp(11)))
+                .foregroundStyle(MinisTheme.secondaryText)
+        }
+    }
+
     private var summarySection: some View {
         let label = VoiceProviderResolver.effectiveVoiceLabel()
         // [B09-V1 2026-10-22] Same single chain the player uses. This block had

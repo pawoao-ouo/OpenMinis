@@ -601,6 +601,65 @@ struct ChatRowMetricsTests {
         check("自动聚焦说明不再写默认开启",
               stringsSrc.contains("默认关闭；若你希望回复后自动弹出键盘、方便继续追问，可开启。"))
 
+        // 死开关打包：四件都是接线，断言必须落在视图层（开关有人读 / 入口在）
+        let shopSrc = readSource("Views/Settings/DressingShopView.swift")
+        let voiceSettingsSrc = readSource("Views/Settings/VoiceServicesView.swift")
+        let blockSrc = readSource("Views/Chat/AssistantBlockView.swift")
+        let speechSrc = readSource("Agent/Speech/SpeechRecognitionManager.swift")
+
+        // 1) 工具预览：开关有人读，悬浮工具条真的挂在聊天页底栏
+        check("工具预览开关接进聊天页",
+              chatSrc.contains("@AppStorage(\"toolPreviewEnabled\") private var toolPreviewEnabled: Bool = true"))
+        check("聊天页真的挂上悬浮工具条",
+              chatSrc.contains("FloatingToolBar(")
+              && chatSrc.contains("toolPreviewBar")
+              && chatSrc.contains("toolPreviewVisible ? toolPreviewBarHeight : 0"))
+        check("工具预览开关写入后立刻影响显隐",
+              chatSrc.contains("guard toolPreviewEnabled else { return [] }"))
+        check("工具条有高度测量，给最后一条让位",
+              chatSrc.contains("toolPreviewBarHeight = h"))
+        check("装扮中心聊天里工具预览开关还在",
+              shopSrc.contains("isOn: $toolPreviewEnabled")
+              && shopSrc.contains("AppLocalized(\"工具预览\")"))
+
+        // 2) 听写语言：设置页能选，选了写进识别器并持久化
+        check("设置页有听写语言选择器",
+              voiceSettingsSrc.contains("dictationSection")
+              && voiceSettingsSrc.contains("Dictation language")
+              && voiceSettingsSrc.contains("ForEach(VoiceLanguages.options)"))
+        check("选完立刻 setLanguage 生效并落盘",
+              voiceSettingsSrc.contains("speechManager.setLanguage(Locale(identifier: id))")
+              && speechSrc.contains("VoiceLanguages.lastUsed = newLocale.identifier")
+              && speechSrc.contains("init()") )
+        // 手动 AI 纠错入口补回听写条
+        check("听写条有手动 AI 纠错键",
+              chatSrc.contains("dictationCorrectionKey")
+              && chatSrc.contains("runDictationCorrection()")
+              && chatSrc.contains("VoiceCorrectionEngine.shared.correct("))
+        let dictationBar = slice(chatSrc, from: "private var dictationToolbar", to: "private var dictationCorrectionKey")
+        check("纠错键在听写条里且只在有字时出现",
+              dictationBar.contains("dictationCorrectionKey")
+              && dictationBar.contains("!vm.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty"))
+
+        // 3) thinking 自动展开：开关在装扮中心聊天组，与读它的代码同键
+        check("思考自动展开开关进了装扮中心聊天组",
+              shopSrc.contains("@AppStorage(\"chat.autoExpandThinking\") private var autoExpandThinking: Bool = true")
+              && shopSrc.contains("isOn: $autoExpandThinking")
+              && shopSrc.contains("AppLocalized(\"思考自动展开\")"))
+        check("自动展开读的就是这个键、默认开",
+              blockSrc.contains("UserDefaults.standard.object(forKey: \"chat.autoExpandThinking\") as? Bool) ?? true"))
+        check("思考开关有本地化说明",
+              stringsSrc.contains("\"思考自动展开\"") && stringsSrc.contains("\"思考自动展开说明\""))
+
+        // 4) 细节与图标抽屉进全店搜索
+        check("搜索清单包含细节与图标抽屉",
+              shopSrc.contains("id: \"details-\\(title)\"")
+              && shopSrc.contains("destination: .sheet(.detailsIcons)")
+              && shopSrc.contains("AppLocalized(\"细节与图标\")"))
+        check("细节与图标的子项也能搜到",
+              shopSrc.contains("AppLocalized(\"常用界面图标\")")
+              && shopSrc.contains("AppLocalized(\"标签符号\")"))
+
         // [18] CoreText 真排一遍，对照单行 / 三行中文的种子
         //
         // 前面几条都是算式自洽；这一条真的拿系统字体排一遍字，把「种子」和

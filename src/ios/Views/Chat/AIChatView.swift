@@ -529,6 +529,10 @@ struct AIChatView: View {
     }
 
     @State private var floatingBarHeight: CGFloat = 0
+    /// 装扮中心 → 聊天 →「工具预览」。开了才挂悬浮工具条，拨动立刻生效。
+    @AppStorage("toolPreviewEnabled") private var toolPreviewEnabled: Bool = true
+    /// 悬浮工具条当前高度，给消息列表底部留白用（不挡最后一条消息）。
+    @State private var toolPreviewBarHeight: CGFloat = 0
     @State private var showFileBrowser = false
     // [T-browser-download-ux-v2] Downloads panel + "Show in Files" locate target.
     @State private var showDownloadsPanel = false
@@ -599,6 +603,10 @@ struct AIChatView: View {
         nonmutating set { voiceMode.isVoiceActive = newValue }
     }
     @StateObject private var voiceVM = VoiceInputViewModel()
+    /// 听写条里手动 AI 纠错：跑的过程中防重复点；
+    /// 首次使用先弹一次同意（数据只留在本机）。
+    @State private var dictationCorrecting = false
+    @State private var showDictationCorrectionConsent = false
     // Observe the in-app language so the view's body re-runs the moment
     // the user switches it. Without this, parts of the chat surface that
     // hold UIKit-bridged strings (PastableTextView placeholder, etc.)
@@ -889,6 +897,12 @@ struct AIChatView: View {
                             // 没跟下去。放进同一个容器，布局自己保证它贴着输入栏，
                             // 键盘、托盘、胶囊怎么动都跟得住，不需要任何坐标。
                             floatingComposerButtons
+                            // [工具预览 12-18] 真把悬浮工具条挂上：
+                            // 装扮中心 → 聊天 →「工具预览」开，且最后一条
+                            // 助手消息里有正在跑的工具块时才出现。高度记进
+                            // floatingBarHeight，消息列表底部留白跟着让位，
+                            // 不挡输入栏也不挡最后一条消息。
+                            toolPreviewBar
                             if showTogetherBar {
                                 // [T-together-capsule-only 11-10] onOpen 原本通向那块
                                 // 全屏「一起听」页,页面整块删了,这一跳也撤掉。
@@ -2800,8 +2814,8 @@ struct AIChatView: View {
                     fullBrowserURL = url
                 },
                 maxContentWidth: maxContentWidth ?? 0,
-                // 胶囊的高度也要给消息列表留出来：不留，最后一条气泡就盖在胶囊底下。
-                floatingBarHeight: floatingBarHeight + togetherBarInset,
+                // 胶囊/工具条的高度也要给消息列表留出来：不留，最后一条气泡就盖在下面。
+                floatingBarHeight: floatingBarHeight + togetherBarInset + (toolPreviewVisible ? toolPreviewBarHeight : 0),
                 inputBarHeight: inputBarHeight,
                 composerLiveHeight: composerLiveHeight
             )
@@ -2837,6 +2851,46 @@ struct AIChatView: View {
     /// 它就住在输入栏那一摞里，位置由布局决定，不需要任何高度/坐标计算——
     /// 键盘收放、托盘展开、胶囊出现，整摞一起动，不存在"没跟住"。
     @ViewBuilder
+    /// 最后一条助手消息里正在跑的工具块。没有在跑的就返回空。
+    /// 开关关了直接空——拨动开关立刻出现/消失。
+    private var toolPreviewBlocks: [AssistantBlock] {
+        guard toolPreviewEnabled else { return [] }
+        guard let msg = vm.messages.last(where: { $0.role == .assistant && !$0.isInternalBridge }) else {
+            return []
+        }
+        let all = msg.blocks.filter { $0.toolStatus != nil }
+        let live = all.contains { block in
+            switch block.toolStatus {
+            case .streaming, .running: return true
+            default: return false
+            }
+        }
+        return live ? all : []
+    }
+
+    private var toolPreviewVisible: Bool { !toolPreviewBlocks.isEmpty }
+
+    @ViewBuilder
+    private var toolPreviewBar: some View {
+        if toolPreviewVisible {
+            FloatingToolBar(
+                toolBlocks: toolPreviewBlocks,
+                toolSnapshots: vm.toolSnapshots,
+                browserPool: vm.browserTabPool,
+                onBrowserTakeover: { vm.browserTakeoverActive = true },
+                onTakeoverDone: { vm.resumeFromBrowserTakeover() }
+            )
+            .frame(maxWidth: maxContentWidth)
+            .padding(.horizontal, 12)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.height
+            } action: { h in
+                guard h > 1 else { return }
+                if abs(toolPreviewBarHeight - h) > 0.5 { toolPreviewBarHeight = h }
+            }
+        }
+    }
+
     private var floatingComposerButtons: some View {
         // [T-composer-rebuild] 抽屉/语音面板打开时收起这两颗：成熟产品的
         // 输入栏一旦被下面的托盘顶上来，浮在半空的滚动键只会挡视线。
@@ -3615,6 +3669,13 @@ struct AIChatView: View {
             DictationWave(levels: speechManager.audioLevels)
                 .frame(maxWidth: .infinity)
 
+            // [纠错入口 12-18] 手动 AI 纠错键：旧 InlineVoiceInputView 不再
+            // 出场后它跟着没了，补回听写条——有转写内容才出现，点了才跑，
+            // 不自动纠。文案/同意弹窗沿用旧面板那套 key。
+            if !vm.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                dictationCorrectionKey
+            }
+
             composerRoundKey("stop.fill", hitEdge: .middle) {
                 VoiceLog.log("dictation stop → transcribe")
                 stopDictationAndTranscribe(send: false)
@@ -3633,6 +3694,103 @@ struct AIChatView: View {
         // 高度由 35 的键自己撑开，不再写死 36（那会让整栏缩 9pt）。
         .padding(.horizontal, 12)
         .padding(.bottom, 10)
+        .alert(AppLocalized("Improve voice corrections?",
+                            comment: "One-time prompt: enable correction data collection"),
+               isPresented: $showDictationCorrectionConsent) {
+            Button(AppLocalized("Enable", comment: "Enable correction data collection")) {
+                VoiceCorrectionCollectionConsent.shared.isEnabled = true
+                VoiceCorrectionCollectionConsent.shared.hasPrompted = true
+                runDictationCorrection()
+            }
+            Button(AppLocalized("Not Now", comment: "Decline correction data collection"),
+                   role: .cancel) {
+                VoiceCorrectionCollectionConsent.shared.hasPrompted = true
+                runDictationCorrection()
+            }
+        } message: {
+            Text("嘟嘟 can store your transcript fixes (original → corrected pairs) and accepted AI corrections in a local on-device database to make future voice corrections smarter. Nothing is uploaded. You can change this or clear the data anytime in Settings → Permissions.",
+                 comment: "One-time prompt body: correction data collection")
+        }
+    }
+
+    /// 听写条上的手动 AI 纠错键：和取消/停止/发送同一颗 35 圆，
+    /// 纠错中显示转圈。不自动跑，点一下才纠。
+    private var dictationCorrectionKey: some View {
+        Button {
+            if !VoiceCorrectionCollectionConsent.shared.hasPrompted {
+                showDictationCorrectionConsent = true
+            } else {
+                runDictationCorrection()
+            }
+        } label: {
+            ZStack {
+                Circle()
+                    .fill(ChatColors.inputIconBg)
+                    .overlay(Circle().stroke(ChatColors.inputIconBorder, lineWidth: 0.5))
+                if dictationCorrecting {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 17, weight: .medium))
+                        .foregroundStyle(ChatColors.secondaryText)
+                }
+            }
+            .frame(width: 35, height: 35)
+            .contentShape(composerKeyHitShape(.middle))
+        }
+        .buttonStyle(MorphPressStyle())
+        .contentShape(composerKeyHitShape(.middle))
+        .disabled(dictationCorrecting)
+        .accessibilityLabel(Text("Correct transcript with AI",
+                                 comment: "Voice manual-correction button"))
+    }
+
+    /// 对现在输入框里的转写跑一次手动 AI 纠错（用户点了才跑）。
+    private func runDictationCorrection() {
+        let original = vm.inputText
+        let trimmed = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !dictationCorrecting else { return }
+        dictationCorrecting = true
+        let localeKey = PhoneticNormalizerRegistry.normalizedLocaleKey(speechManager.locale.identifier)
+        let context = voiceCorrectionContext(from: vm.messages)
+        VoiceLog.log("[VoiceCorrection] manual correction requested transcript=\"\(trimmed.prefix(40))\" len=\(trimmed.count)")
+        Task { @MainActor in
+            let suggestion = await VoiceCorrectionEngine.shared.correct(
+                transcript: original,
+                locale: localeKey,
+                context: context,
+                trigger: "manual")
+            dictationCorrecting = false
+            // 期间她改了字（又说了、打字、发了）就丢掉结果，别盖回去。
+            guard vm.inputText == original else {
+                VoiceLog.log("[VoiceCorrection] manual result discarded — transcript changed during run")
+                return
+            }
+            if suggestion.hasChange {
+                VoiceLog.log("[VoiceCorrection] manual applied: \(suggestion.diffSummary)")
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    vm.inputText = suggestion.corrected
+                }
+                Task.detached(priority: .utility) {
+                    await VoiceCorrectionRecorder.shared.recordSuggestionAccepted(
+                        original: suggestion.original,
+                        corrected: suggestion.corrected,
+                        summary: suggestion.diffSummary)
+                }
+            } else {
+                let reason = suggestion.rejectedReason ?? "none"
+                VoiceLog.log("[VoiceCorrection] manual: no change (reason=\(reason))")
+                if reason == "llm_timeout" || reason.hasPrefix("llm_error") {
+                    MinisToast.show(AppLocalized("Correction failed, original kept",
+                                                 comment: "Voice: AI correction call failed (timeout/error); transcript left unchanged"),
+                                    systemImage: "exclamationmark.triangle.fill")
+                } else {
+                    MinisToast.show(AppLocalized("No corrections needed",
+                                                 comment: "Voice: AI found nothing to fix"),
+                                    systemImage: "sparkles")
+                }
+            }
+        }
     }
 
     /// [voice-inline 11-23] 听写条的发送键：深底浅箭头，和 HTML
