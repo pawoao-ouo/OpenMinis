@@ -764,6 +764,13 @@ struct AIChatView: View {
     }
 
     var body: some View {
+        chatStageLifecycle
+    }
+
+    /// body 拆成七段：原来整条修饰链（1200 行、近百个 modifier）挤在同一个
+    /// 表达式里，慢一点的机器上编译器类型检查会超时。每段一个 `some View`
+    /// 属性，类型树和原来一模一样，只是分成几个表达式分别检查。
+    private var chatStageBase: some View {
         ZStack {
             // [10-19 醒醒] 视觉小说模式。立绘铺在最底下，不改消息数据。
             if novelMode == .stage || novelMode == .galgame {
@@ -1032,6 +1039,10 @@ struct AIChatView: View {
             onImport: { json in configStore.importInstanceJSON(json) },
             onAttach: { url in vm.addFileAttachment(from: url) }
         ))
+    }
+
+    private var chatStageAlerts: some View {
+        chatStageBase
         // [T-browser-download-ux-v2] Downloads panel opened from the floating
         // download button (mounted next to the scroll buttons, see
         // downloadFloatingButton). Completed rows jump to the file browser
@@ -1231,6 +1242,10 @@ struct AIChatView: View {
         .fullScreenCover(item: $imageGallery) { presentation in
             MessageImageGallery(items: presentation.items, startIndex: presentation.startIndex)
         }
+    }
+
+    private var chatStageSheets: some View {
+        chatStageAlerts
         // [T-one-clock] 记下键盘这一次动画的时长和曲线。
         //
         // 面板开合要用它,不要再自己起一条弹簧:键盘 0.25 秒、面板弹簧 0.34 秒、
@@ -1360,6 +1375,10 @@ struct AIChatView: View {
                 }
             })
         }
+    }
+
+    private var chatStageCovers: some View {
+        chatStageSheets
         .sheet(isPresented: $showFileBrowser) {
             NavigationStack {
                 let base = RootfsManager.shared.dataPath
@@ -1521,6 +1540,10 @@ struct AIChatView: View {
                 }
             }
         }
+    }
+
+    private var chatStagePickers: some View {
+        chatStageCovers
 
         // [T-together-room-entry 11-11] 从加号抽屉进来。人设照会话传,和胶囊同一份。
         .fullScreenCover(isPresented: $showTogetherRoom) {
@@ -1657,6 +1680,10 @@ struct AIChatView: View {
             }
             .ignoresSafeArea(edges: .bottom)
         }
+    }
+
+    private var chatStageSessionEvents: some View {
+        chatStagePickers
         .onAppear {
             handleChatAppear()
         }
@@ -1764,6 +1791,10 @@ struct AIChatView: View {
             .keyboard,
             edges: (voiceInputActive && !voiceVM.isEditingTranscript) ? .bottom : []
         )
+    }
+
+    private var chatStageLifecycle: some View {
+        chatStageSessionEvents
         .onChange(of: scenePhase) { phase in
             if phase == .active {
                 // [T-voice-inputbar-fg-stale-debounce] iOS changes safe area
@@ -3685,7 +3716,14 @@ struct AIChatView: View {
     private func composerRoundKey(_ symbol: String, active: Bool = false,
                                   hitEdge: ComposerKeyEdge = .middle,
                                   action: @escaping () -> Void) -> some View {
-        Button(action: action) {
+        // 按边挑点击区：左键吃左半格间距，右键吃右半格，中间键两边各半格。
+        let hitShape: ComposerHitShape
+        switch hitEdge {
+        case .leading: hitShape = composerKeyHitShape(.leading)
+        case .middle: hitShape = composerKeyHitShape(.middle)
+        case .trailing: hitShape = composerKeyHitShape(.trailing)
+        }
+        return Button(action: action) {
             Image(systemName: symbol)
                 .font(.system(size: 18, weight: .medium))
                 // [input-bar-liquid-glass] Active key reads in the theme
@@ -3699,12 +3737,12 @@ struct AIChatView: View {
                 .clipShape(Circle())
                 .overlay(Circle().stroke(ChatColors.inputIconBorder, lineWidth: 0.5))
                 // 视觉 35，点击区 44 高；横向不越界抢邻居。
-                .contentShape(composerKeyHitShape(hitEdge))
+                .contentShape(hitShape)
         }
         // [input-bar-liquid-glass] Press scale on the round keys (HTML
         // .tool-icon-btn:active), reusing the send key's press style.
         .buttonStyle(MorphPressStyle())
-        .contentShape(composerKeyHitShape(hitEdge))
+        .contentShape(hitShape)
     }
 
     /// 图片版圆键：和 composerRoundKey 同一套外壳（35 的键位、主题底、描边），
