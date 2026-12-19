@@ -271,8 +271,11 @@ class SelfSizingCell: UICollectionViewCell {
     /// (01939f73 / 34143a73): this performs NO measurement — it returns a
     /// height UIKit itself measured earlier. It only SKIPS work, never adds a
     /// measurement path.
-    private var seededHeight: CGFloat?
-    private var seededWidth: CGFloat?
+    /// [真实高度指纹 12-19] 这一格当前装着的内容版本，configureCell 写入。
+    /// 缓存（lastComputedHeight / seed）只有在指纹一致时才许短路；
+    /// 文字长度、贴纸、工具状态一变，指纹就变，必须重新测量。
+    var contentFingerprint: String?
+    private var lastComputedFingerprint: String?
 
     /// [T-ios-scroll-decel-height-drift] Stable content key for the item this
     /// cell currently hosts, set by configureCell. Used to memoize the real
@@ -288,15 +291,6 @@ class SelfSizingCell: UICollectionViewCell {
     var metricsTag: String?
     #endif
 
-    /// Seed the cell with a previously-measured real height so its first
-    /// self-size after reuse short-circuits without re-entering SwiftUI's
-    /// layout. Call AFTER applyContentConfiguration (which clears the seed).
-    func seedMeasuredHeight(_ height: CGFloat, width: CGFloat) {
-        guard height >= 4, width > 1 else { return }
-        seededHeight = height
-        seededWidth = width
-    }
-
     /// Track configuration changes without overriding the property
     /// (UICollectionViewCell.contentConfiguration is declared in an extension
     /// on newer SDKs and cannot be overridden).
@@ -309,12 +303,8 @@ class SelfSizingCell: UICollectionViewCell {
         configGeneration &+= 1
         lastComputedHeight = nil
         lastComputedWidth = nil
+        lastComputedFingerprint = nil
         lastMeasureMediaTime = nil
-        // [T-ios-scroll-decel-height-drift] Drop any prior seed — content just
-        // changed, so a seed from the old content would be wrong. configureCell
-        // re-seeds (from the memo, keyed by the NEW content) right after this.
-        seededHeight = nil
-        seededWidth = nil
         if wasHidden {
             let generation = revealGeneration
             CATransaction.begin()
@@ -371,9 +361,29 @@ class SelfSizingCell: UICollectionViewCell {
         // `lastMeasureMediaTime` is kept (still written, still cleared) — it
         // remains useful diagnostics and leaves the 50ms window one line away
         // if a height-staleness case this reasoning missed ever shows up.
-        if let cached = lastComputedHeight,
+        // 当前内容指纹以 layout 为权威（每次快照都刷新，文字/贴纸/工具状态
+        // 一变就不同）；拿不到时退回 configureCell 写进来的那一份。
+        //
+        // [流式格子永远实测 12-19] 流式期间正文在同一个 block 里逐字长，
+        // 快照不重发，指纹也就不会变——若让缓存短路生效，这一格会永远停在
+        // 第一次量到的高度。所以流式格子一律跳过所有缓存短路。
+        let liveLayout: MessageListLayout? = {
+            guard let cv = superview as? UICollectionView else { return nil }
+            return cv.collectionViewLayout as? MessageListLayout
+        }()
+        // 复用中的格子 indexPath 可能是旧的（甚至越界）——只在确有这一格时问。
+        let itemIndex = layoutAttributes.indexPath.item
+        let hasItem = ((superview as? UICollectionView)?.numberOfItems(inSection: 0) ?? 0) > itemIndex
+        let isStreamingNow = hasItem && (liveLayout?.isStreamingCell(itemIndex) ?? false)
+        let liveFingerprint: String? = {
+            if let fp = liveLayout?.contentFingerprint(at: itemIndex) { return fp }
+            return contentFingerprint
+        }()
+        if !isStreamingNow,
+           let cached = lastComputedHeight,
            let cachedW = lastComputedWidth,
-           abs(layoutAttributes.size.width - cachedW) < 1 {
+           abs(layoutAttributes.size.width - cachedW) < 1,
+           lastComputedFingerprint == liveFingerprint {
             let copy = layoutAttributes.copy() as! UICollectionViewLayoutAttributes
             copy.size.width = cachedW
             copy.size.height = cached
@@ -452,55 +462,29 @@ class SelfSizingCell: UICollectionViewCell {
         //     everything authoritatively.
         if let cv = superview as? UICollectionView,
            let layout = cv.collectionViewLayout as? MessageListLayout {
-            let item = layoutAttributes.indexPath.item
+            let item = itemIndex
             let streamingActive = layout.hasActiveStreaming
-            let isStreamingItem = streamingActive && layout.isStreamingCell(item)
+            let isStreamingItem = isStreamingNow
             if layout.deferSelfSizing || streamingActive,
                !isStreamingItem,
                let cached = lastComputedHeight, let cachedW = lastComputedWidth,
-               abs(layoutAttributes.size.width - cachedW) < 1 {
+               abs(layoutAttributes.size.width - cachedW) < 1,
+               lastComputedFingerprint == liveFingerprint {
                 let copy = layoutAttributes.copy() as! UICollectionViewLayoutAttributes
                 copy.size.width = cachedW
                 copy.size.height = cached
                 return copy
             }
-            if isStreamingItem,
-               let precalc = layout.precalcHeight(at: item) {
-                let copy = layoutAttributes.copy() as! UICollectionViewLayoutAttributes
-                copy.size.height = precalc
-                return copy
-            }
+            // [真实高度当权威 12-19] 流式格子不再回 precalc 估高：
+            // precalc 只当首帧占位，最终高度必须由这一格自己测。
+            // 防崩短路只留给上面「内容指纹没变」的缓存命中。
         }
 
-        // [T-ios-scroll-decel-height-drift] Seed short-circuit: this cell was
-        // pre-seeded (in configureCell) with the real height the SAME content
-        // measured on a prior appearance. If the width still matches, return it
-        // WITHOUT calling super.preferredLayoutAttributesFitting /
-        // systemLayoutSizeFitting — that 2.5–3.8ms re-measure on a recycled
-        // cell scrolling back into view is the decel-jitter cost we traced.
-        // Promote the seed to lastComputedHeight so the broad/window caches
-        // take over for subsequent passes, then drop the seed. Placed AFTER the
-        // off-collection crash guard so seeded off-screen cells are still safe.
-        //
-        // WIDTH BASIS: the seed is keyed on the collection view's BOUNDS width
-        // (what configureCell + the layout memo use), NOT `layoutAttributes.
-        // size.width`, which at self-size time is the cell's inner CONTENT width
-        // (bounds minus hosting-config margins). Compare against the live bounds
-        // width so the seed isn't rejected by that constant offset. The returned
-        // attributes still carry the content width UIKit proposed — we only
-        // override the height.
-        if let sh = seededHeight, let sw = seededWidth,
-           let cv = superview as? UICollectionView,
-           abs(cv.bounds.width - sw) < 1 {
-            seededHeight = nil
-            seededWidth = nil
-            lastComputedHeight = sh
-            lastComputedWidth = layoutAttributes.size.width
-            lastMeasureMediaTime = CACurrentMediaTime()
-            let copy = layoutAttributes.copy() as! UICollectionViewLayoutAttributes
-            copy.size.height = sh
-            return copy
-        }
+        // [真实高度当权威 12-19] 种子短路已删：种子/缓存降级为首帧估高，
+        // 不再「promote 成实测」。上一版这里把 memo 高度写进
+        // lastComputedHeight 并直接返回，流式中途量到的矮高度就成了永久的
+        // 最终高度，尾巴最后几行叠在一起。现在种子只经 layout 的
+        // estimatedHeight 参与首帧占位，真正的高度必须走下面的测量。
 
         // [T-ios-selfsizingcell-super-plaf-async-race, crash3 build 43 iOS 18.3]
         // `super.preferredLayoutAttributesFitting` is NOT a passive attribute
@@ -543,22 +527,9 @@ class SelfSizingCell: UICollectionViewCell {
         }
         let attrs = superAttrs
 
-        // Same-width cache hit (no time bound). Same rationale as the
-        // dedup-window above but covers the broader "width never changed"
-        // case across longer scroll runs.
-        if let cached = lastComputedHeight,
-           abs(layoutAttributes.size.width - attrs.size.width) < 1 {
-            attrs.size.height = cached
-            // [ScrollStall] Count broad cache hits; flush summary 1Hz.
-            Self.broadHits &+= 1
-            let now = CACurrentMediaTime()
-            if now - Self.broadLastFlush > 1.0 {
-                AppLogger(category: "ScrollStall").debug("[CACHE-BROAD] last1s hits=\(Self.broadHits)")
-                Self.broadHits = 0
-                Self.broadLastFlush = now
-            }
-            return attrs
-        }
+        // [真实高度当权威 12-19] super 刚量出来的高度就是这次的真实值；
+        // 旧的同宽缓存不许把它盖回去（旧 broad-cache 分支已删除）。
+        // 缓存只在内容指纹没变时于函数开头短路。
 
         let gen = configGeneration
         let targetSize = CGSize(width: layoutAttributes.size.width, height: UIView.layoutFittingCompressedSize.height)
@@ -733,6 +704,7 @@ class SelfSizingCell: UICollectionViewCell {
         if fittingSize.height >= 4 {
             lastComputedHeight = fittingSize.height
             lastComputedWidth = layoutAttributes.size.width
+            lastComputedFingerprint = liveFingerprint
             lastMeasureMediaTime = CACurrentMediaTime()
             // [T-ios-scroll-decel-height-drift] Memoize the real height under the
             // content key so a later re-entry can seed it and skip this measure.
@@ -813,6 +785,7 @@ class SelfSizingCell: UICollectionViewCell {
     func clearCachedHeight() {
         lastComputedHeight = nil
         lastComputedWidth = nil
+        lastComputedFingerprint = nil
         lastMeasureMediaTime = nil
     }
 
@@ -821,14 +794,13 @@ class SelfSizingCell: UICollectionViewCell {
     /// 种下的高度，量不到新内容，动画目标就成了旧高度。
     func clearCachedHeightIncludingSeed() {
         clearCachedHeight()
-        seededHeight = nil
-        seededWidth = nil
     }
 
     override func prepareForReuse() {
         super.prepareForReuse()
         lastComputedHeight = nil
         lastComputedWidth = nil
+        lastComputedFingerprint = nil
         lastMeasureMediaTime = nil
         // [T-ios-contextmenu-liquidmorph-reuse] Cancel any context-menu
         // presentation still in flight for THIS cell before UIKit hands it to a

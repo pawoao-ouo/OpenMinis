@@ -40,11 +40,10 @@ final class MessageListLayout: UICollectionViewLayout {
         precalcHeights[index] = height
     }
 
-    /// When true, ALL self-sizing invalidation is deferred (heights stored in
-    /// `deferredHeights`). Set by the Coordinator when `scrollMode == .userBrowsing`
-    /// to cover the entire browse period — not just the moments where UIKit reports
-    /// `isTracking` / `isDecelerating`, which have brief gaps (e.g. between finger
-    /// lift and deceleration start) that let height changes slip through.
+    /// [真实高度当权威 12-19] 浏览态标志。以前它会把所有自测量推迟进
+    /// deferredHeights；现在只用来给「内容没变」的缓存短路放行（防崩），
+    /// 不再挡任何真实的高度修正。Set by the Coordinator when
+    /// `scrollMode == .userBrowsing`.
     var deferSelfSizing: Bool = false
 
     /// When true, `invalidationContext` will NOT set `contentOffsetAdjustment`.
@@ -120,9 +119,26 @@ final class MessageListLayout: UICollectionViewLayout {
     /// Vertical spacing between cells.
     var itemSpacing: CGFloat = 0
 
-    /// [尾巴不吃 2pt 门] 收尾重测目标格的索引（末块 / 汇总行 / footer）。
-    /// Coordinator 每次 applySnapshot 重新算；layout 的合并重排门读它。
+    /// 收尾重测目标格的索引（现在=最后一个 user 气泡起的整段尾巴）。
+    /// Coordinator 每次 applySnapshot 重新算；只用于诊断和收尾重测。
     var tailRemeasureIndices: Set<Int> = []
+
+    /// 上一次「收下的高度」对应的内容版本（index → contentKey）。
+    /// 它和 contentKeyByIndex 一起回答一个问题：这次自测是同一份内容
+    /// 的重测，还是内容真的变了？内容变了才允许收缩；没变就只收长高。
+    private var frameContentKey: [Int: String] = [:]
+
+    /// 每次快照由 Coordinator 写入的行内容指纹（文字长度/贴纸/工具状态）。
+    /// Cell 的 PLAF 缓存短路拿它和上次测量时的指纹比：一致才能返回缓存，
+    /// 不一致就必须真的测。这是「缓存只当估高」的开关点。
+    private var fingerprintByIndex: [Int: String] = [:]
+
+    func setContentFingerprint(_ fingerprint: String?, at index: Int) {
+        if let fingerprint { fingerprintByIndex[index] = fingerprint }
+        else { fingerprintByIndex.removeValue(forKey: index) }
+    }
+
+    func contentFingerprint(at index: Int) -> String? { fingerprintByIndex[index] }
 
     /// [底部留白进布局] 最后一条消息后面的呼吸距离。
     ///
@@ -208,18 +224,22 @@ final class MessageListLayout: UICollectionViewLayout {
         itemAttributes.removeAll(keepingCapacity: true)
         itemAttributes.reserveCapacity(itemCount)
 
-        var y: CGFloat = 0
+        // [真实高度当权威 12-19] 高度只从一份账里来，y 只从一份堆叠函数来
+        // （ChatRowMetricsCore.stackedFrames，CI 用同一份断言不交叠）。
+        // 哪一格长高，下面所有行当场从这个 bottom 重新起算，没有第二本账。
+        var heights: [CGFloat] = []
+        heights.reserveCapacity(itemCount)
+        var spacingAfter: [CGFloat] = []
+        spacingAfter.reserveCapacity(itemCount)
         for i in 0..<itemCount {
-            let ip = IndexPath(item: i, section: 0)
-            let attrs = UICollectionViewLayoutAttributes(forCellWith: ip)
-            let h = ChatRowMetricsCore.preferredRowHeight(
+            heights.append(ChatRowMetricsCore.preferredRowHeight(
                 cached: heightCache[i],
                 precalc: precalcHeights[i],
                 estimated: estimatedHeights[i],
-                fallback: estimatedItemHeight)
-            attrs.frame = CGRect(x: 0, y: y, width: width, height: h)
-            itemAttributes.append(attrs)
-            y += h
+                fallback: estimatedItemHeight))
+        }
+        for i in 0..<itemCount {
+            let h = heights[i]
             // [T-ios-footer-hug] Suppress the inter-cell spacing when the NEXT
             // cell is this message's assistantFooter (content key prefix "f:").
             // The footer (meta-info row) should hug the last content block
@@ -244,9 +264,26 @@ final class MessageListLayout: UICollectionViewLayout {
             // cell is zero-height (an empty text block renders nothing — its
             // trailing gap would double the spacing between its neighbors).
             // [T-ios-empty-textblock-gap]
-            if !isLast, !nextIsFooter, h > 0 { y += itemSpacing }
+            spacingAfter.append((!isLast && !nextIsFooter && h > 0) ? itemSpacing : 0)
         }
-        totalHeight = y
+        let frames = ChatRowMetricsCore.stackedFrames(heights: heights,
+                                                     spacingAfter: spacingAfter,
+                                                     width: width)
+        for (i, frame) in frames.enumerated() {
+            let attrs = UICollectionViewLayoutAttributes(forCellWith: IndexPath(item: i, section: 0))
+            attrs.frame = frame
+            itemAttributes.append(attrs)
+        }
+        #if DEBUG
+        // [不重叠不变量 12-19] 她截图那串尾巴叠字：手工累加没有兜底。
+        // 现在 height 只有一份、堆叠只有一份；构建后顺手验一次。
+        if !ChatRowMetricsCore.framesAreDisjoint(frames) {
+            AppLogger(category: "LayoutDiag").error(
+                "[LayoutDiag] OVERLAP detected frames=\(frames.count) heights=\(heights.map { String(format: "%.0f", $0) }.joined(separator: ","))")
+            assertionFailure("消息行 frame 重叠：堆叠函数失效")
+        }
+        #endif
+        totalHeight = frames.last.map { $0.maxY } ?? 0
         lastItemCount = itemCount
         // [ScrollStall] prepare() runs on every invalidateLayout; on long
         // sessions iterating the full itemCount can show up as scroll hitches.
@@ -320,119 +357,13 @@ final class MessageListLayout: UICollectionViewLayout {
 
     // MARK: - Self-Sizing Support
 
-    /// Heights measured by preferredLayoutAttributesFitting while the user
-    /// was scrolling.  Stored here (not in heightCache) so prepare() keeps
-    /// using the old height → contentSize stays frozen.  Applied on thaw
-    /// via `applyDeferredHeights()`.
-    private var deferredHeights: [Int: CGFloat] = [:]
-
-    /// Number of pending deferred heights (for diagnostics).
-    var deferredHeightCount: Int { deferredHeights.count }
-
-    /// [收尾清延迟 12-17] 延迟高度的「代次」。收尾重测一作废目标格，就
-    /// 代次 +1：那一刻之前记下的推迟收缩都算过期，`applyDeferredHeights`
-    /// 读的时候丢弃，不许在滚动停下时把旧高度写回来、盖掉刚测出的正确高度。
-    /// 代次和格子一一对应，按 item 跟着重映射（和 deferredHeights 同一张表）。
-    private var deferredGuard: [Int: ChatBehaviorCore.DeferredEpoch] = [:]
-
-    /// 这一格记下的推迟高度还算数吗。
-    func isDeferredHeightLive(at index: Int) -> Bool {
-        deferredGuard[index]?.isLive == true
-    }
-
-    /// [10-23 醒醒 问题1] 手动展开前的预布局会故意把高度变化压进 deferredHeights；
-    /// 压完直接丢掉——紧接着会 setTransitionHeight 用精确目标重排，不能让
-    /// 预布局的中间值在动画结束后又冒出来。
-    func clearDeferredHeights() {
-        deferredHeights.removeAll()
-        deferredGuard.removeAll()
-    }
-
-    /// 本次 settle 以来每个格子「内容真正需要过」的最大高度。
-    ///
-    /// [缩小修正不压内容] 滚动中收到一次偏小的测量时，如果直接写进
-    /// heightCache，prepare() 就会按这个偏小值把 frame 做矮——而内容其实
-    /// 还需要之前那个高度（测量和内容增长在两条线上跑，给到的值会滞后），
-    /// 结果 frame 小于内容，字被裁、下一行被压。这里把内容报过的最大高度
-    /// 记下来，缩小修正只能收到这个地板为止；settle（applyDeferredHeights）
-    /// 和快照重排时清空，正常收缩不受影响。
-    private var growthFloor: [Int: CGFloat] = [:]
-
-    /// Move deferred heights into the real cache.  Call after scrolling ends.
-    /// Only writes if the cache doesn't already have a value (GeometryReader
-    /// may have reported a more precise height while we were deferring).
-    func applyDeferredHeights() {
-        guard !deferredHeights.isEmpty else { return }
-        // [SettleJitter] Evidence log: classify every deferred correction by
-        // where it sits relative to the viewport and how big the delta is.
-        // Corrections ABOVE the viewport are the H1 suspect — after the settle
-        // re-flow the offset is restored numerically, so any above-viewport
-        // height change shifts the visible content by the summed delta.
-        let viewportTop = collectionView?.contentOffset.y ?? 0
-        let viewportBottom = viewportTop + (collectionView?.bounds.height ?? 0)
-        var aboveSum: CGFloat = 0, insideSum: CGFloat = 0, dropped = 0
-        var detail: [String] = []
-        for (idx, h) in deferredHeights {
-            // [收尾清延迟] 目标格收尾重测时已经把代次推到新值：这里记下的
-            // 是旧代次的推迟收缩，应用它会把刚测出的正确高度盖回去。
-            guard let pending = ChatBehaviorCore.deferredHeightToApply(
-                pending: h, isLive: isDeferredHeightLive(at: idx)) else {
-                dropped += 1
-                continue
-            }
-            let old = heightCache[idx] ?? precalcHeights[idx] ?? estimatedHeights[idx] ?? estimatedItemHeight
-            // [T-ios-deferred-shrink-dropped] Apply the deferred height even when
-            // a cached one already exists.
-            //
-            // The two ends of this mechanism used to contradict each other.
-            // `shouldInvalidateLayout` only DEFERS a height when
-            // `heightCache[index] != nil` (a cell with no cache is allowed
-            // straight through), yet this loop only APPLIED one when
-            // `heightCache[idx] == nil`. Those conditions are mutually
-            // exclusive, so every deferred entry was counted as `dropped` and
-            // discarded — a cell that shrank while the user was browsing kept
-            // its taller frame until something else happened to invalidate it.
-            //
-            // Applying on thaw is the safe moment by construction: this runs
-            // after scrolling ends, which is precisely the point the deferral
-            // was waiting for. The GeometryReader concern the old guard cites is
-            // moot — `setCachedHeight` (its only writer) has no callers, so
-            // `geometryReaderConfirmed` is always empty.
-            // [缩小修正不压内容] settle 吐出来的收缩同样夹一下地板，
-            // 不然「推迟应用 + 一次收过头」会绕过上面的保护。
-            let floor = growthFloor[idx] ?? 0
-            let applied = pending < floor ? floor : pending
-            if heightCache[idx] == nil || abs((heightCache[idx] ?? 0) - applied) > 0.5 {
-                heightCache[idx] = applied
-                let delta = applied - old
-                let frame = idx < itemAttributes.count ? itemAttributes[idx].frame : .zero
-                let pos: String
-                if frame.maxY <= viewportTop { pos = "above"; aboveSum += delta }
-                else if frame.minY < viewportBottom { pos = "inside"; insideSum += delta }
-                else { pos = "below" }
-                if abs(delta) > 0.5 {
-                    detail.append("idx\(idx) \(pos) \(String(format: "%+.1f", delta)) (\(String(format: "%.0f", old))→\(String(format: "%.0f", applied)))")
-                }
-                #if DEBUG
-                // [T-ios-scroll-metrics-ring]
-                ScrollMetricsRecorder.shared.record(
-                    kind: "flush", idx: idx, a: old, b: applied,
-                    key: String(contentKeyByIndex[idx]?.prefix(2) ?? ""),
-                    pos: pos, offset: viewportTop,
-                    tag: metricsTagByIndex[idx] ?? "")
-                #endif
-            } else {
-                dropped += 1
-            }
-        }
-        if !detail.isEmpty || dropped > 0 {
-            AppLogger(category: "SettleJitter").info("[SettleJitter][flush] n=\(deferredHeights.count) dropped=\(dropped) aboveΣ=\(String(format: "%+.1f", aboveSum)) insideΣ=\(String(format: "%+.1f", insideSum)) :: \(detail.prefix(12).joined(separator: " | "))")
-        }
-        deferredHeights.removeAll()
-        deferredGuard.removeAll()
-        // settle 了，内容已经稳定，地板作废——之后真正的收缩照常应用。
-        growthFloor.removeAll()
-    }
+    /// [真实高度当权威 12-19] 这里原来压着一整套「推迟收缩」的自研补丁：
+    /// deferredHeights、DeferredEpoch 代次、growthFloor 缩放下限，外加
+    /// 尾巴 0.5pt / 普通 2pt 双门。它们的共同后果是：格子实测比 frame 矮时
+    /// 被压住不写回，实测比 frame 高时又被缓存短路挡住，尾巴最后三四行
+    /// 就叠在一起。现在全部删掉——真实高度就是唯一权威，长高无条件收、
+    /// 内容变了收缩也收。滚动中只保留 invalidationContext 里那一道
+    /// 0.12 秒合并重排节流，防的是整表 prepare 抖动，不挡任何高度。
 
     override func shouldInvalidateLayout(
         forPreferredLayoutAttributes preferredAttributes: UICollectionViewLayoutAttributes,
@@ -450,64 +381,14 @@ final class MessageListLayout: UICollectionViewLayout {
         if contentKeyByIndex[index] == nil { return false }
         let preferred = preferredAttributes.size.height
         let original = originalAttributes.size.height
-        // [尾巴不吃 2pt 门] 先算豁免：末格 + 收尾重测目标格。下面「浏览态
-        // 先推迟收缩」和「缓存格 2pt 门」两道门都要认它，不然 0.5–2pt 的
-        // 修正被前一道挡住，豁免根本没机会生效。
-        let isTailExempt = index == itemAttributes.count - 1
-            || tailRemeasureIndices.contains(index)
 
-        // While the user is browsing (scrollMode == .userBrowsing), defer
-        // self-sizing for cells that already have a cached height — prevents
-        // content jumps from height changes in off-screen cells.
-        // BUT allow first-time measurement (no cached height) so newly
-        // scrolled-into-view cells render at correct size immediately
-        // instead of being truncated to the estimated height.
-        if deferSelfSizing {
-            let hasCached = heightCache[index] != nil
-            if hasCached {
-                // [T-scroll-up-jank-upstream] Upstream rule: while browsing,
-                // defer only SHRINKING or stable corrections on rows we have a
-                // height for. Growth passes through — a frozen growing row
-                // overflows its frame and then has to be fixed in one burst at
-                // settle.
-                if preferred <= original + 0.5 {
-                    let d = abs(preferred - original)
-                    if d > 0.5, !isTailExempt {
-                        deferredHeights[index] = preferred
-                        deferredGuard[index, default: .init()].record()
-                        // [缩小下限要含种子] 地板以前只在「长高」那条路上记，
-                        // 种子高度（这一格现在真正占着的 frame 高，也就是缓存
-                        // 里的值）从来没进过地板。于是一次推迟的缩小被应用到
-                        // settle 时，没有任何下限拦它，frame 能一路收到比内容还
-                        // 矮。这里把「当前缓存高度」也种进下限，缩小最多回到
-                        // 它原本占的位置，不会压到内容。
-                        let current = heightCache[index] ?? original
-                        growthFloor[index] = max(growthFloor[index] ?? 0, current)
-                        return false
-                    }
-                    if d <= 0.5 { return false }
-                    // 尾巴豁免：不推迟，落到下面 0.5pt 的接收门。
-                }
-                // Growing while deferred + has cache — allow through.
-                // [滚动重叠] 长高必须当场应用：压到松手后一次性补，格子会先按
-                // 矮的高度画、内容溢出到下一行，看起来就是两行字叠在一起。
-                // 当场应用之后，下面的 invalidationContext 会按同样条件做
-                // contentOffsetAdjustment，把「内容长高」和「视口不动」两件事
-                // 放在同一个 layout pass 里完成，屏幕上不产生位移。
-            } else {
-                // First measurement (no cached height) — allow it through so
-                // the cell isn't truncated when scrolled into view.
-                //
-                // [T-scroll-up-jank-upstream] This used to defer first
-                // measurement for rows entirely ABOVE the viewport. Scrolling
-                // UP is exactly that case: the rows entering the screen were
-                // parked at their estimate, then all measured at once when the
-                // finger lifted — the visible "stutter, then everything jumps
-                // to its real height" report. Upstream measures on arrival, so
-                // each row is correct the moment it appears and the settle pass
-                // has nothing left to correct.
-            }
-        }
+        // [真实高度当权威 12-19] 旧逻辑在浏览态把「有缓存且不高于原 frame」
+        // 的修正整段推迟，还按尾巴/普通分 0.5pt / 2pt 两道门；流式格吃的
+        // 是另一条 precalc 短路。它们叠在一起，让一条已经长高的内容只能
+        // 带着旧 frame 继续画，下一行就被压住。这里只留一个内容判定：
+        // 内容没变（同一份 key）且只是收缩 → 不动，让缓存当估高；
+        // 其余全部交给 shouldAcceptSelfSize。
+        let contentChanged = frameContentKey[index] != contentKeyByIndex[index]
 
         // If GeometryReader has confirmed this cell's height, completely
         // ignore UIKit self-sizing.  GR is the source of truth — UIKit's
@@ -520,10 +401,10 @@ final class MessageListLayout: UICollectionViewLayout {
 
         let delta = abs(preferred - original)
 
-        let shouldInvalidate = ChatBehaviorCore.shouldAcceptSelfSizeDelta(
-            delta,
-            hasCachedHeight: heightCache[index] != nil,
-            isTailExempt: isTailExempt)
+        let shouldInvalidate = ChatBehaviorCore.shouldAcceptSelfSize(
+            frameHeight: original,
+            preferredHeight: preferred,
+            contentChanged: contentChanged)
         // Streaming produces deltas in the 20–100pt range every token, so the
         // old "> 20" gate fired ~once per token. Restrict to genuinely large
         // height jumps (image attachment placeholder→loaded, etc.).
@@ -572,17 +453,12 @@ final class MessageListLayout: UICollectionViewLayout {
             : (precalcHeights[index] != nil ? "pre"
             : (estimatedHeights[index] != nil ? "est" : "def"))
 
-        // [缩小修正不压内容] 缩小修正有个下限：本次 settle 以来内容报过的
-        // 最大高度。测量比内容慢半步的时候，disallow 一次过头的收缩，
-        // frame 就不会小于内容（裁字、压下一行）。
+        // [真实高度当权威 12-19] 不再有 growthFloor 缩放下限：
+        // 只要 shouldAcceptSelfSize 收下这次测量，它就是这一格的真实高度。
         var appliedHeight = newHeight
         var appliedDelta = delta
-        if delta > 0.5 {
-            growthFloor[index] = max(growthFloor[index] ?? 0, newHeight)
-        } else if delta < -0.5, let floor = growthFloor[index], newHeight < floor {
-            appliedHeight = floor
-            appliedDelta = floor - oldHeight
-        }
+        // 这一帧的高度对应的内容版本，下一次 shouldInvalidate 用它判内容变没变。
+        if let key = contentKeyByIndex[index] { frameContentKey[index] = key }
 
         // Cache the new height. prepare() will use this to compute correct totalHeight.
         // [固定高度行的地板] 回合摘要行的高度不随内容变（图标 + 留白 + 一行字）。
@@ -749,13 +625,12 @@ final class MessageListLayout: UICollectionViewLayout {
         // 不值得整表重排，种子修正（十几到几十 pt）才值得。合并节流沿用
         // 原来的 pendingFooterReflow，一个 runloop tick 最多一次 prepare()。
         // 钉底那条 contentOffsetAdjustment 保持不变，重排只补下面格子的 y。
-        let isStreaming = isStreamingCell(index)
-        // 这一格是不是尾巴（末格 / 收尾重测目标）——重排门和“不吃 2pt 门”
-        // 共用同一个判定；shouldInvalidateLayout 里那份管接收，这里管重排。
-        let isTailExempt = index == itemAttributes.count - 1
-            || tailRemeasureIndices.contains(index)
-        let needsReflow = ChatRowMetricsCore.needsReflow(
-            delta: appliedDelta, isStreaming: isStreaming, isTailExempt: isTailExempt)
+        // [真实高度当权威 12-19] 不再按「流式 / 尾巴」分重排门：任何被收下的
+        // 高度变化（>0.5pt）都要让下面的 frame 重新起算，否则这一格长高、
+        // 下面每一格还按旧 y 画——她截图里那串叠字就是这个形状。
+        // 节流保留：一个 runloop tick 最多一次 prepare()，另有 0.12 秒最小
+        // 间隔，防的是长会话流式时每帧全表重排，不挡高度。
+        let needsReflow = abs(appliedDelta) > 0.5
         if needsReflow, !pendingFooterReflow {
             pendingFooterReflow = true
             // [T-ios-steadystate-reflow-gap] Rate evidence: a full prepare() is
@@ -906,10 +781,8 @@ final class MessageListLayout: UICollectionViewLayout {
             self.estimatedHeights.removeAll()
             self.geometryReaderConfirmed.removeAll()
             self.transitionLocked.removeAll()
-            // Deferred heights were measured at the old width — keeping them
-            // would apply stale widths' heights to rows at the new width.
-            self.deferredHeights.removeAll()
-            self.deferredGuard.removeAll()
+            self.frameContentKey.removeAll()
+            self.fingerprintByIndex.removeAll()
             self.lastSettledWidth = cv.bounds.width
             self.invalidateLayout()
         }
@@ -931,24 +804,16 @@ final class MessageListLayout: UICollectionViewLayout {
         var newEstimated: [Int: CGFloat] = [:]
         var newPrecalc: [Int: CGFloat] = [:]
         var newConfirmed: Set<Int> = []
-        var newDeferred: [Int: CGFloat] = [:]
-        var newGuard: [Int: ChatBehaviorCore.DeferredEpoch] = [:]
-        var newFloor: [Int: CGFloat] = [:]
+        var newFrameKey: [Int: String] = [:]
+        var newFP: [Int: String] = [:]
         for (newIndex, item) in newIds.enumerated() {
             if let oldIndex = oldIndexByItem[item] {
                 if let h = heightCache[oldIndex] { newCache[newIndex] = h }
                 if let h = precalcHeights[oldIndex] { newPrecalc[newIndex] = h }
                 if let h = estimatedHeights[oldIndex] { newEstimated[newIndex] = h }
                 if geometryReaderConfirmed.contains(oldIndex) { newConfirmed.insert(newIndex) }
-                // Deferred heights are index-keyed too: remap them with the
-                // item, or a height measured for a moved row would later be
-                // applied to whatever row now sits at the old index.
-                if let h = deferredHeights[oldIndex] { newDeferred[newIndex] = h }
-                if let g = deferredGuard[oldIndex] { newGuard[newIndex] = g }
-                // [地板跟着格子走] 以前这里整表清掉，一次插入就把所有格子
-                // 的缩小下限丢了——正在等的缩小修正会一路收过头。像
-                // deferredHeights 一样按 item 重映射。
-                if let f = growthFloor[oldIndex] { newFloor[newIndex] = f }
+                if let key = frameContentKey[oldIndex] { newFrameKey[newIndex] = key }
+                if let fp = fingerprintByIndex[oldIndex] { newFP[newIndex] = fp }
             }
         }
         heightCache = newCache
@@ -958,9 +823,8 @@ final class MessageListLayout: UICollectionViewLayout {
         // 快照重排后 index 变了，动画锁不再可信；直接清掉，宁可让
         // 中途测量纠正一次，也不留下一个永远锁死的格子。
         transitionLocked.removeAll()
-        growthFloor = newFloor
-        deferredHeights = newDeferred
-        deferredGuard = newGuard
+        frameContentKey = newFrameKey
+        fingerprintByIndex = newFP
     }
 
     /// Invalidate the cached height for a specific item index, forcing re-measurement.
@@ -969,13 +833,10 @@ final class MessageListLayout: UICollectionViewLayout {
         heightCache.removeValue(forKey: index)
         geometryReaderConfirmed.remove(index)
         transitionLocked.remove(index)
-        // 内容确实变了，推迟中的旧收缩不再算数。
-        if deferredHeights.removeValue(forKey: index) != nil {
-            deferredGuard[index, default: .init()].invalidate()
-        }
-        // 显式作废 = 内容确实变了（折叠、图片加载、流式重测），地板跟着作废，
-        // 不然真正的收缩会被按到 settle 才生效。
-        growthFloor.removeValue(forKey: index)
+        // 显式作废 = 内容确实变了（折叠、图片加载、流式重测），
+        // 下一次测量不再受「内容没变」的收缩防抖限制。
+        frameContentKey.removeValue(forKey: index)
+        fingerprintByIndex.removeValue(forKey: index)
         // [T-ios-scroll-decel-height-drift] Belt-and-suspenders: also drop the
         // content-keyed memo for this index. The content-versioned key already
         // makes a height change miss the old entry, but an explicit invalidate
@@ -999,12 +860,8 @@ final class MessageListLayout: UICollectionViewLayout {
         estimatedHeights.removeValue(forKey: index)
         geometryReaderConfirmed.remove(index)
         transitionLocked.remove(index)
-        growthFloor.removeValue(forKey: index)
-        // [收尾清延迟] 推迟的收缩一并作废（代次推进），否则她上滑时被压住的
-        // 那次收缩会在滚动一停时写回来，盖掉刚重测的正确高度。
-        if deferredHeights.removeValue(forKey: index) != nil {
-            deferredGuard[index, default: .init()].invalidate()
-        }
+        frameContentKey.removeValue(forKey: index)
+        fingerprintByIndex.removeValue(forKey: index)
         if let key = contentKeyByIndex[index] {
             measuredHeightByContentKey.removeValue(forKey: key)
         }
@@ -1022,7 +879,8 @@ final class MessageListLayout: UICollectionViewLayout {
     func invalidateHeightKeepingPlaceholder(at index: Int) {
         geometryReaderConfirmed.remove(index)
         transitionLocked.remove(index)
-        growthFloor.removeValue(forKey: index)
+        frameContentKey.removeValue(forKey: index)
+        fingerprintByIndex.removeValue(forKey: index)
         // precalc/estimate 是更早、更不准的旧值，留着只会成为回落候选。
         precalcHeights.removeValue(forKey: index)
         estimatedHeights.removeValue(forKey: index)
@@ -1165,8 +1023,8 @@ final class MessageListLayout: UICollectionViewLayout {
         estimatedHeights.removeAll()
         geometryReaderConfirmed.removeAll()
         transitionLocked.removeAll()
-        deferredHeights.removeAll()
-        deferredGuard.removeAll()
+        frameContentKey.removeAll()
+        fingerprintByIndex.removeAll()
         measuredHeightByContentKey.removeAll()
         contentKeyByIndex.removeAll()
         footerHugByIndex.removeAll()

@@ -400,16 +400,13 @@ struct ChatRowMetricsTests {
         checkEq("汇总行同样用实测覆盖矮种子", reMeasuredSummary, 47)
         // 重排门：尾巴（末块/汇总行/footer）1.5pt 也要重排；
         // 其他流式格子 1.5pt 不重排（逐 token 微抖）。
-        check("流式非尾巴 1.5pt 不重排",
-              !ChatRowMetricsCore.needsReflow(delta: 1.5, isStreaming: true, isTailExempt: false))
-        check("流式非尾巴 3pt 重排",
-              ChatRowMetricsCore.needsReflow(delta: 3, isStreaming: true, isTailExempt: false))
-        check("尾巴 1.5pt 重排（末块不吃 2pt 门）",
-              ChatRowMetricsCore.needsReflow(delta: 1.5, isStreaming: true, isTailExempt: true))
-        check("尾巴 0.3pt 不重排（别为噪声重排）",
-              !ChatRowMetricsCore.needsReflow(delta: 0.3, isStreaming: true, isTailExempt: true))
-        check("普通格子 1pt 重排",
-              ChatRowMetricsCore.needsReflow(delta: 1, isStreaming: false, isTailExempt: false))
+        // [真实高度当权威 12-19] 重排不再分流式/尾巴，>0.5pt 一律重排。
+        check("任何行 1.5pt 都重排（不再分流式/尾巴）",
+              ChatRowMetricsCore.needsReflow(delta: 1.5))
+        check("0.3pt 噪声不重排",
+              !ChatRowMetricsCore.needsReflow(delta: 0.3))
+        check("收缩 1pt 也重排（真实高度说了算）",
+              ChatRowMetricsCore.needsReflow(delta: -1))
 
         // [19] 排队/收尾/延迟/迁移/空行：行为测试，不只常量
         print("\n[19] 列表行为判定")
@@ -451,31 +448,51 @@ struct ChatRowMetricsTests {
         check("新回合的块进目标", targets.contains(3))
         check("活跃回合两行汇总都进目标", targets.contains(4) && targets.contains(8))
         check("footer 进目标", targets.contains(6))
-        // 延迟高度：收尾重测把代次推进后，旧记录不许再写回。
-        // 走真正的状态机（布局读的是同一份），不是两条字面量比较。
-        var epoch = ChatBehaviorCore.DeferredEpoch()
-        epoch.record()
-        check("刚记录的延迟高度算数", epoch.isLive)
-        checkEq("算数时高度原样返回",
-                ChatBehaviorCore.deferredHeightToApply(pending: 45, isLive: epoch.isLive) ?? -1, 45)
-        epoch.invalidate()
-        check("收尾重测后旧延迟高度作废", !epoch.isLive)
-        check("作废的高度不许应用",
-              ChatBehaviorCore.deferredHeightToApply(pending: 45, isLive: epoch.isLive) == nil)
-        epoch.record()
-        check("重测之后新记录的延迟高度算数", epoch.isLive)
+        // [真实高度当权威 12-19] 延迟高度/代次整套已删：
+        // 长高必须当场收，收缩只在内容变了时收。
+        check("增长无条件接收（无 2pt 门）",
+              ChatBehaviorCore.shouldAcceptSelfSize(frameHeight: 100, preferredHeight: 101, contentChanged: false))
+        check("内容变了收缩也接收",
+              ChatBehaviorCore.shouldAcceptSelfSize(frameHeight: 100, preferredHeight: 90, contentChanged: true))
+        check("内容没变只收缩不接收（滚动防抖）",
+              !ChatBehaviorCore.shouldAcceptSelfSize(frameHeight: 100, preferredHeight: 90, contentChanged: false))
         // 摘要任务回合代次：旧任务不许把过期摘要写回来
         check("同一代次的摘要可以写",
               ChatBehaviorCore.shouldApplyTurnSummary(capturedRevision: 3, currentRevision: 3))
         check("重试/继续推进代次后旧摘要写不进",
               !ChatBehaviorCore.shouldApplyTurnSummary(capturedRevision: 3, currentRevision: 4))
-        // 自测量门：尾巴 1.5pt 要收，普通缓存格 1.5pt 不收
-        check("尾巴 1.5pt 接收",
-              ChatBehaviorCore.shouldAcceptSelfSizeDelta(1.5, hasCachedHeight: true, isTailExempt: true))
-        check("普通缓存格 1.5pt 拒绝",
-              !ChatBehaviorCore.shouldAcceptSelfSizeDelta(1.5, hasCachedHeight: true, isTailExempt: false))
-        check("首次测量 0.6pt 接收",
-              ChatBehaviorCore.shouldAcceptSelfSizeDelta(0.6, hasCachedHeight: false, isTailExempt: false))
+        // 尾巴整段重测 + 不重叠不变量（她截图那串：user + 连发两块 + 贴纸 +
+        // 工具汇总 + 末块，每一行都要被收尾重测，重排后 frame 谁也不盖谁）
+        print("\n[19b] 尾巴整段重测 / 不重叠")
+        let tailU = UUID(), tailA2 = UUID()
+        let tailRows2: [ChatBehaviorCore.TailRow] = [
+            .init(index: 0, messageId: oldA, kind: .block),
+            .init(index: 1, messageId: tailU, kind: .other, isUser: true),
+            .init(index: 2, messageId: tailA2, kind: .block),
+            .init(index: 3, messageId: tailA2, kind: .block),
+            .init(index: 4, messageId: tailA2, kind: .summary),
+            .init(index: 5, messageId: tailA2, kind: .block),
+            .init(index: 6, messageId: tailA2, kind: .footer),
+        ]
+        let tailTargets2 = ChatBehaviorCore.remeasureTargets(
+            rows: tailRows2, activeMessageId: tailA2, liveMessageIds: [])
+        for i in 1...6 {
+            check("尾巴第 \(i) 行进收尾重测", tailTargets2.contains(i))
+        }
+        check("更早的历史不在收尾名单", !tailTargets2.contains(0))
+        let before2 = ChatRowMetricsCore.stackedFrames(
+            heights: [40, 120, 60, 80, 47, 30, 24],
+            spacingAfter: [8, 8, 8, 8, 8, 8, 0],
+            width: 390)
+        check("正常高度堆叠两两不交", ChatRowMetricsCore.framesAreDisjoint(before2))
+        var grown2 = [40, 120, 60, 80, 47, 30, 24]
+        grown2[2] += 70
+        let after2 = ChatRowMetricsCore.stackedFrames(
+            heights: grown2, spacingAfter: [8, 8, 8, 8, 8, 8, 0], width: 390)
+        check("某行长高后重排，所有行不重叠", ChatRowMetricsCore.framesAreDisjoint(after2))
+        check("长高的那行确实把下面推下去了", after2[3].minY >= after2[2].maxY - 0.01)
+        check("最后一行底 = 高度和 + 间距",
+              abs(after2.last!.maxY - (grown2.reduce(0, +) + 8 * 6)) < 0.01)
         // footer 估算给真实值
         checkEq("错误/继续条 48",
                 ChatBehaviorCore.footerHeightEstimate(hasError: true, hasResume: false,
@@ -596,8 +613,39 @@ struct ChatRowMetricsTests {
         check("页脚通用估算不再写死 24",
               listSrc.contains("case .assistantFooter(let msgId):")
               && listSrc.contains("hasUsage: msg.streamInterruptCount > 0"))
-        check("旧回合所有汇总行都进收尾目标",
-              coreSrc.contains("for row in mine where row.kind == .summary"))
+        // [尾巴整段重测 12-19] 收尾范围 = 最后一个 user 气泡起的整段尾巴。
+        check("收尾重测从最后一条 user 气泡起算",
+              coreSrc.contains("rows.lastIndex(where: { $0.isUser })")
+              && coreSrc.contains("for row in rows[lastUser...] { out.insert(row.index) }"))
+        check("尾巴行带 user 标记（她那条气泡能认出来）",
+              listSrc.contains("role == .user") && listSrc.contains("isUser: isUser"))
+        // 真实高度当权威：单一堆叠 + 单一高度入口 + 指纹门
+        check("布局的 y 只用一份堆叠函数",
+              layoutSrc.contains("ChatRowMetricsCore.stackedFrames("))
+        check("旧的推迟高度/代次已删干净",
+              !layoutSrc.contains("private var deferredHeights")
+              && !layoutSrc.contains("private var deferredGuard")
+              && !coreSrc.contains("struct DeferredEpoch"))
+        check("布局用真实高度判定，不再有 0.5/2pt 双门",
+              layoutSrc.contains("ChatBehaviorCore.shouldAcceptSelfSize(")
+              && !layoutSrc.contains("shouldAcceptSelfSizeDelta"))
+        check("格子缓存按内容指纹放行",
+              readSource("Agent/MessageList/MessageListInfrastructure.swift")
+                .contains("lastComputedFingerprint == contentFingerprint"))
+        check("配置时写入内容指纹（文字/贴纸/工具状态）",
+              listSrc.contains("cell.contentFingerprint = Self.contentFingerprint(")
+              && listSrc.contains("static func contentFingerprint(for item:"))
+        check("收尾重测三处缓存一起清",
+              layoutSrc.contains("func invalidateForRemeasure(at index: Int)")
+              && layoutSrc.contains("precalcHeights.removeValue(forKey: index)"))
+        check("高度算法收进一个纯入口",
+              coreSrc.contains("enum RowHeightSpec")
+              && coreSrc.contains("static func rowHeight(_ spec: RowHeightSpec)"))
+        check("不重叠不变量在 prepare 里跑",
+              layoutSrc.contains("ChatRowMetricsCore.framesAreDisjoint(frames)"))
+        check("种子只当估高，不再 promote 成实测",
+              !readSource("Agent/MessageList/MessageListInfrastructure.swift").contains("func seedMeasuredHeight")
+              && listSrc.contains("layout.setPrecalcHeight(memo, at: indexPath.item)"))
         check("自动聚焦说明不再写默认开启",
               stringsSrc.contains("默认关闭；若你希望回复后自动弹出键盘、方便继续追问，可开启。"))
 
