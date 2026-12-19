@@ -480,19 +480,20 @@ struct ChatRowMetricsTests {
             check("尾巴第 \(i) 行进收尾重测", tailTargets2.contains(i))
         }
         check("更早的历史不在收尾名单", !tailTargets2.contains(0))
+        let baseHeights: [CGFloat] = [40, 120, 60, 80, 47, 30, 24]
+        let gaps: [CGFloat] = [8, 8, 8, 8, 8, 8, 0]
         let before2 = ChatRowMetricsCore.stackedFrames(
-            heights: [40, 120, 60, 80, 47, 30, 24],
-            spacingAfter: [8, 8, 8, 8, 8, 8, 0],
-            width: 390)
+            heights: baseHeights, spacingAfter: gaps, width: 390)
         check("正常高度堆叠两两不交", ChatRowMetricsCore.framesAreDisjoint(before2))
-        var grown2 = [40, 120, 60, 80, 47, 30, 24]
-        grown2[2] += 70
+        var grown2: [CGFloat] = baseHeights
+        grown2[2] = grown2[2] + 70
         let after2 = ChatRowMetricsCore.stackedFrames(
-            heights: grown2, spacingAfter: [8, 8, 8, 8, 8, 8, 0], width: 390)
+            heights: grown2, spacingAfter: gaps, width: 390)
         check("某行长高后重排，所有行不重叠", ChatRowMetricsCore.framesAreDisjoint(after2))
         check("长高的那行确实把下面推下去了", after2[3].minY >= after2[2].maxY - 0.01)
-        check("最后一行底 = 高度和 + 间距",
-              abs(after2.last!.maxY - (grown2.reduce(0, +) + 8 * 6)) < 0.01)
+        let expectedBottom: CGFloat = 40 + 120 + 130 + 80 + 47 + 30 + 24 + 8 * 6
+        let actualBottom: CGFloat = after2.last?.maxY ?? 0
+        checkEq("最后一行底 = 高度和 + 间距", actualBottom, expectedBottom)
         // footer 估算给真实值
         checkEq("错误/继续条 48",
                 ChatBehaviorCore.footerHeightEstimate(hasError: true, hasResume: false,
