@@ -735,7 +735,7 @@ struct ChatRowMetricsTests {
               && compactSrc.contains("AppearanceStudio.shared.userDisplayName"))
         check("对话文本带时间戳",
               compactSrc.contains("fmt.dateFormat = \"yyyy-MM-dd HH:mm\"")
-              && compactSrc.contains("lines.append(\"[\\(role)] \\(stamp)\\(t)\"))"))
+              && compactSrc.contains("lines.append(\"[\\(role)] \\(stamp)\\(t)\")"))
         check("工具结果截断长度不变",
               compactSrc.contains("String(content.prefix(500))"))
         check("分段重试与合并都走同一套人设提示词",
