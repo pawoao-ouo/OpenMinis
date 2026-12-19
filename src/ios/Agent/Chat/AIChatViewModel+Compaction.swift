@@ -463,11 +463,14 @@ extension AIChatViewModel {
     /// Wrap a compact summary in the `<context-summary>` envelope used both
     /// by the standalone `summaryAsAgentMessage` form (legacy) and by v2's
     /// inline injection into the next user message's content array.
+    ///
+    /// [压缩带人设 12-19] 框里的说明改成第一人称：这是「我」自己记下来的
+    /// 事，不是第三方写的交接单。她的最新话永远优先，和记忆冲突听最新的。
+    /// 标签保留，Offloading 等处靠 `<context-summary>` 认这一段。
     static func compactSummaryWrappedText(_ summary: String) -> String {
         """
         <context-summary>
-        The following is a summary of the earlier conversation that was compacted to save context space.
-        Treat it as background context only. The user's most recent message (below or in the next turn) takes precedence — if it changes the task, the goal, or any numbers/scope, follow the new instruction and do not resume the old plan from this summary. Do not re-run discovery (reading memory, scanning skills, re-reading files) unless the new instruction requires it.
+        这是我之前记下来的，接着往下聊；她最新说的话优先，和记忆冲突听最新的。
 
         \(summary)
         </context-summary>
@@ -1060,16 +1063,40 @@ extension AIChatViewModel {
         }
     }
 
+    /// [压缩带人设 12-19] 压缩用的双方名字：她 = 人设里记的用户名，
+    /// 当前会话人设 = 它的名字。都拿不到就退回中性称呼，不编造。
+    var compactSpeakerNames: (user: String, assistant: String) {
+        // 不传会话人设时的名称可能回落全局槽，所以必须显式传
+        // sessionPersonaId，和别的「当前会话人设」读取点同一套。
+        let personaId = SoulStore.displayPersonaId(sessionPersonaId)
+        let assistant = SoulStore.displayName(for: personaId).trimmingCharacters(in: .whitespacesAndNewlines)
+        let user = AppearanceStudio.shared.userDisplayName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (user.isEmpty ? "她" : user,
+                assistant.isEmpty ? "助手" : assistant)
+    }
+
     /// Build a text representation of messages for summarization.
+    /// 每行带说话人和时间（消息本来存了时间），不再只有 [User]/[Assistant]。
+    /// 工具与结果的截断长度保持不变。
     private func buildConversationTextForSummary(_ messages: [AgentMessage]) -> String {
+        let names = compactSpeakerNames
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = .current
+        fmt.dateFormat = "yyyy-MM-dd HH:mm"
         var lines: [String] = []
+        var lastStamp = ""
         for msg in messages {
-            let role = msg.role == .user ? "User" : "Assistant"
+            let role = msg.role == .user ? names.user : names.assistant
+            if let sentAt = msg.sentAt {
+                lastStamp = fmt.string(from: sentAt)
+            }
+            let stamp = lastStamp.isEmpty ? "" : "\(lastStamp) "
             for part in msg.parts {
                 switch part {
                 case .text(let t):
                     if !t.isEmpty {
-                        lines.append("[\(role)] \(t)")
+                        lines.append("[\(role)] \(stamp)\(t)")
                     }
                 case .toolUse(_, let name, let input):
                     // Extract the most informative input fields for each tool type
@@ -1092,7 +1119,7 @@ extension AIChatViewModel {
                     let preview = String(content.prefix(500))
                     lines.append("[Result\(isError ? " ERROR" : "")] \(name): \(preview)")
                 case .imageData:
-                    lines.append("[\(role)] [Image attached]")
+                    lines.append("[\(role)] \(stamp)[图片]")
                 }
             }
         }
@@ -1108,9 +1135,17 @@ extension AIChatViewModel {
     ) async throws -> String {
         var conversationText = buildConversationTextForSummary(messages)
 
-        // Prepend previous summary so the LLM merges old + new into one summary
+        // [压缩带人设 12-19] 旧总结是「我」第一人称的记忆，合并时原样带进
+        // 用户消息里，让同一套人设提示词把它和新对话一起压成一份新记忆。
+        // 不许把它当成英文交接单改写回去。
         if let prev = previousSummary {
-            conversationText = "Previous context summary:\n\(prev)\n\nNew conversation to merge:\n\(conversationText)"
+            conversationText = """
+            这是我之前记下的记忆：
+            \(prev)
+
+            之后我们又聊了这些：
+            \(conversationText)
+            """
         }
 
         do {
@@ -1232,35 +1267,17 @@ extension AIChatViewModel {
         let provider = try await Self.makeLLMProvider(for: entry)
         let contextWindow = effectiveContextWindow(for: entry.model)
 
-        let systemPrompt = """
-        You are a context compaction engine. Your summary will REPLACE the original messages in the \
-        conversation context window. It is then read as past context, and the conversation proceeds \
-        from the user's NEXT message — the summary is background, not a standing work order. \
-        Write the summary in the same language the user used in the conversation.
-
-        MUST PRESERVE (never omit or shorten):
-        - All file paths, directory names, URLs, UUIDs, and identifiers — copy verbatim
-        - Commands executed and their outcomes (success/failure/output)
-        - What was requested and what was done (record as past events, not as ongoing goals)
-        - Key decisions made and their rationale
-        - Errors encountered and how they were resolved
-        - Important constraints, rules, or user preferences mentioned
-        - Any tool calls and their results that affect current state
-
-        STRUCTURE:
-        1. Start with a one-line description of what the conversation was about (use past tense and \
-           passive voice — "User asked X; Y was done", NOT "Goal: X").
-        2. Then a concise narrative of what happened, preserving technical details.
-        3. End with a "What had been done so far" section listing completed work — NOT a "todo" \
-           or "pending" list. Do not invent ongoing objectives or carry-over tasks from old turns; \
-           if the user wants to continue, they will say so in their next message.
-
-        PRIORITIZE recent context over older history — recent decisions and recent file/path \
-        references are most useful for continuity.
-
-        Do NOT translate or alter code snippets, file paths, identifiers, or error messages. \
-        Be concise but never lose information needed for continuity.
+        // [压缩带人设 12-19] 和聊天共用同一套系统提示词组装：
+        // base（会话人设/身份）＋ 当前模型能力/行为 ＋ 技能/MCP/子代理/TTS
+        // ＋ 当前会话人设的记忆与每日记忆 ＋ 客户端规矩 ＋ 时间/环境 ＋ 自审。
+        // 多人设的记忆隔离由 buildTurnSystemPrompt 自己按 sessionPersonaId
+        // 走（别的会话/别的 persona 的记忆不会混进来）。最后追加压缩指令，
+        // 一字不改。
+        let compactionInstruction = """
+        现在把上面这段对话压成一份我自己的记忆，之后我只靠它接着聊，原文就看不到了。用我自己的口吻、第一人称写，像我记下来的事，不写「用户问了」「已完成」这种交接话。要留住的：她说过的事、定过的事、她的喜好和情绪，发生了什么、当时什么感觉；我们之间没说完的话头、约好的事、她在意但还没解决的；干活的硬事实原样留，文件路径、命令和结果、决定和理由、报错和怎么解决的、数字和名字一个字不改；最近聊的比早先的细。不要接着对话往下聊，不要替她决定接下来做什么。只写记忆本身。
         """
+        let systemPrompt = buildTurnSystemPrompt(base: baseSystemPrompt, model: entry.model)
+            + "\n\n" + compactionInstruction
 
         // Estimate input tokens and cap maxTokens to fit in context window
         let inputEstimate = conversationText.count / 4 + 600  // rough: ~4 chars/token + system prompt
@@ -1271,17 +1288,16 @@ extension AIChatViewModel {
             maxOutputTokens = 4096
         }
 
+        // [压缩带人设 12-19] 用户消息只负责送材料，不再夹英文的
+        // 「past tense / 交接单」要求——那会和系统提示最后那段第一人称
+        // 记忆指令互相打架。
         let compactUserMessage = """
-        Compact this conversation into a context summary:
+        这是我们要压的对话：
 
         \(conversationText)
 
         ---
-        END OF CONVERSATION TO COMPACT.
-
-        Now generate a structured context summary following the system prompt instructions. \
-        Do NOT continue the conversation above — summarize it. Write everything in past tense, \
-        framed as "what was discussed / what was done", NOT as an ongoing goal or todo list.
+        对话到此结束。按系统提示最后那段，把它写成我自己的记忆。
         """
 
         let stream = try await provider.streamMessage(

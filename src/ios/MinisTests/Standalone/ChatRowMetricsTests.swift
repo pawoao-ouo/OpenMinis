@@ -711,6 +711,44 @@ struct ChatRowMetricsTests {
               shopSrc.contains("AppLocalized(\"常用界面图标\")")
               && shopSrc.contains("AppLocalized(\"标签符号\")"))
 
+        // [21] 压缩带人设：提示词/框/对话文本都落在视图层源码上
+        print("\n[21] 压缩带人设")
+        let compactSrc = readSource("Agent/Chat/AIChatViewModel+Compaction.swift")
+        let vmMainSrc = readSource("Agent/Chat/AIChatViewModel.swift")
+        let composeInstruction = "现在把上面这段对话压成一份我自己的记忆，之后我只靠它接着聊，原文就看不到了。用我自己的口吻、第一人称写，像我记下来的事，不写「用户问了」「已完成」这种交接话。要留住的：她说过的事、定过的事、她的喜好和情绪，发生了什么、当时什么感觉；我们之间没说完的话头、约好的事、她在意但还没解决的；干活的硬事实原样留，文件路径、命令和结果、决定和理由、报错和怎么解决的、数字和名字一个字不改；最近聊的比早先的细。不要接着对话往下聊，不要替她决定接下来做什么。只写记忆本身。"
+        check("压缩系统提示词复用聊天同一套组装",
+              compactSrc.contains("buildTurnSystemPrompt(base: baseSystemPrompt, model: entry.model)")
+              && !compactSrc.contains("You are a context compaction engine"))
+        check("压缩指令一字不改地追加在系统提示词最后",
+              compactSrc.contains(composeInstruction)
+              && compactSrc.contains("+ \"\\n\\n\" + compactionInstruction"))
+        check("塞回去的框是第一人称",
+              compactSrc.contains("这是我之前记下来的，接着往下聊；她最新说的话优先，和记忆冲突听最新的。")
+              && !compactSrc.contains("The following is a summary of the earlier conversation"))
+        check("v1/v2 两条注入路都走同一个框",
+              readSource("Agent/Chat/AIChatViewModel+Persistence.swift")
+                .contains("Self.compactSummaryWrappedText(marker.summary)")
+              && compactSrc.contains("parts: [.text(compactSummaryWrappedText(summary))]"))
+        check("对话文本带双方名字（用户 + 会话人设）",
+              compactSrc.contains("var compactSpeakerNames")
+              && compactSrc.contains("SoulStore.displayName(for: personaId)")
+              && compactSrc.contains("AppearanceStudio.shared.userDisplayName"))
+        check("对话文本带时间戳",
+              compactSrc.contains("fmt.dateFormat = \"yyyy-MM-dd HH:mm\"")
+              && compactSrc.contains("lines.append(\"[\\(role)] \\(stamp)\\(t)\"))"))
+        check("工具结果截断长度不变",
+              compactSrc.contains("String(content.prefix(500))"))
+        check("分段重试与合并都走同一套人设提示词",
+              compactSrc.contains("generateCompactSummaryWithSplitting")
+              && !compactSrc.contains("Previous context summary")
+              && compactSrc.contains("这是我之前记下的记忆"))
+        check("用户消息不再要求英文交接腔",
+              !compactSrc.contains("Write everything in past tense")
+              && !compactSrc.contains("NOT as an ongoing goal or todo list"))
+        check("触发阈值/保留轮数没动",
+              vmMainSrc.contains("func buildTurnSystemPrompt(base: String, model: LLMModel)")
+              && compactSrc.contains("static let compactKeepRecentUserTurns: Int = 3"))
+
         // [18] CoreText 真排一遍，对照单行 / 三行中文的种子
         //
         // 前面几条都是算式自洽；这一条真的拿系统字体排一遍字，把「种子」和
