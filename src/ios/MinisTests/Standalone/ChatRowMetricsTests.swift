@@ -630,9 +630,11 @@ struct ChatRowMetricsTests {
         check("布局用真实高度判定，不再有 0.5/2pt 双门",
               layoutSrc.contains("ChatBehaviorCore.shouldAcceptSelfSize(")
               && !layoutSrc.contains("shouldAcceptSelfSizeDelta"))
+        // 格子的缓存短路只认「指纹一致 + 非流式」：内容一变就必须重测。
+        let infraSrc = readSource("Agent/MessageList/MessageListInfrastructure.swift")
         check("格子缓存按内容指纹放行",
-              readSource("Agent/MessageList/MessageListInfrastructure.swift")
-                .contains("lastComputedFingerprint == contentFingerprint"))
+              infraSrc.contains("lastComputedFingerprint == liveFingerprint")
+              && infraSrc.contains("liveFingerprint"))
         check("配置时写入内容指纹（文字/贴纸/工具状态）",
               listSrc.contains("cell.contentFingerprint = Self.contentFingerprint(")
               && listSrc.contains("static func contentFingerprint(for item:"))
