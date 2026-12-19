@@ -1,5 +1,5 @@
 {
- "total": 73,
+ "total": 70,
  "byFile": {
   "src/ios/Agent/Chat/AIChatViewModel.swift": 16,
   "src/ios/Agent/Chat/AIChatViewModel+ToolDefinitions.swift": 17,
@@ -10,7 +10,6 @@
   "src/ios/Agent/Chat/AIChatViewModel+ManualTools.swift": 6,
   "src/ios/Agent/Session/SoulStore.swift": 3,
   "src/ios/Agent/Session/PersonaStore.swift": 1,
-  "src/ios/Agent/Chat/AIChatViewModel+Compaction.swift": 3,
   "src/ios/Views/Chat/AIChatView.swift": 1,
   "src/ios/Agent/Jobs/HelperRunner.swift": 8,
   "src/ios/Agent/Jobs/ScheduledJobRunner.swift": 1
@@ -19,5 +18,5 @@
  "docByFile": {
   "src/ios/Agent/Session/SkillStore.swift": 2
  },
- "_note": "只许降不许升。数字是当前存量，不是合格线——每次清理后手动下调基线，新加的祈使句会直接撞红。改动口径（词表/扫描范围）必须同时重写这个文件并在此说明。docTotal 是技能手册正文，只在技能加载时进上下文，单独统计不作验收。"
+ "_note": "只许降不许升。数字是当前存量，不是合格线——每次清理后手动下调基线，新加的祈使句会直接撞红。改动口径（词表/扫描范围）必须同时重写这个文件并在此说明。2026-12-19：压缩提示词改成聊天同款人设组装 + 第一人称记忆指令（见 redo-949），严格祈使句 73→70，整个文件这一类降到 0；扫描器同时修正为「0 命中也写入统计表」，不再把清零误报成「扫描范围缩小」。docTotal 是技能手册正文，只在技能加载时进上下文，单独统计不作验收。"
 }

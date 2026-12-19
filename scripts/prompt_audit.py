@@ -282,8 +282,9 @@ def _count(rel_list, sink):
             marker = any(w in text for w in ("核心原则", "规则：", "规则:", "You are", "You should"))
             if strong or marker:
                 n += 1
-        if n:
-            sink[rel] = n
+        # 命中数为 0 也要写进表：基线里有的文件这次扫到 0 条是「清完了」，
+        # 不是「没扫到」；以前整个跳过导致误报「扫描范围缩小」。
+        sink[rel] = n
 
 _count(SCAN_FILES, current)
 doc_hits = {}
