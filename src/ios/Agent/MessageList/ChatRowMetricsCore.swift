@@ -238,8 +238,8 @@ enum ChatRowMetricsCore {
                                      verticalPadding: verticalPadding,
                                      bottomGap: bottomGap)
         case let .footer(hasError, hasResume, hasRetryMarker, hasUsage):
-            return footerHeightEstimate(hasError: hasError, hasResume: hasResume,
-                                        hasRetryMarker: hasRetryMarker, hasUsage: hasUsage)
+            return ChatBehaviorCore.footerHeightEstimate(hasError: hasError, hasResume: hasResume,
+                                                         hasRetryMarker: hasRetryMarker, hasUsage: hasUsage)
         case let .fixed(h):
             return max(0, h)
         case .empty:
