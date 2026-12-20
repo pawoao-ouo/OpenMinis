@@ -19,7 +19,7 @@ import Foundation
 @main
 struct TogetherCoreTests {
 
-    static var failures = 0
+    nonisolated(unsafe) static var failures = 0
 
     static func check(_ name: String, _ cond: Bool) {
         if cond { print("  OK \(name)") }
