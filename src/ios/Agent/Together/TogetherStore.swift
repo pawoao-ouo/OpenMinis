@@ -22,6 +22,7 @@
 //
 
 import Foundation
+import AVFoundation
 import UIKit
 import Darwin
 
@@ -240,18 +241,89 @@ final class TogetherStore {
         }
     }
 
-    /// 播到某句时的歌词。没有歌词文件返回 nil，面板显示歌名。
-    /// `.lrc` 按通用格式解析（抓来的都是这种），`.json` 走解码。
+    /// 播到某句时的歌词。没有歌词返回 nil，面板显示歌名。
+    ///
+    /// [歌词 12-20] 不再只认 track.lyrics 那一条相对路径：
+    ///  · 兜底探测照 audioURL 的多路退路：容忍 shared/ 前缀、绝对路径、
+    ///    只写文件名（或 lyrics/ 前缀的任意写法）。
+    ///  · 旁挂同名 .lrc（和音频同目录同名）也认——歌先进库、词后到，
+    ///    不用等她重扫。
+    ///  · 四种失败各打一条日志（字段空 / 文件不在 / 读不出 / 解析零行），
+    ///    不许全返回同一个 nil 装没词。
+    ///  · 编码回退 UTF-8→GBK→UTF-16，剥 BOM。
     func lyrics(for track: TogetherTrack) -> TogetherLyrics? {
-        guard let rel = track.lyrics, !rel.isEmpty else { return nil }
-        let url = rootURL.appendingPathComponent(rel)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        if url.pathExtension.lowercased() == "lrc" {
-            guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
-            let parsed = TogetherLyrics.parseLRC(text, trackId: track.id)
-            return parsed.lines.isEmpty ? nil : parsed
+        let fm = FileManager.default
+        guard let rel = track.lyrics, !rel.isEmpty else {
+            // 字段空：先试旁挂同名 .lrc 和 lyrics/<id>.lrc（见 resolveLyricsURL）。
+            if let url = resolveLyricsURL(for: track) {
+                return parseLyricsFile(url, trackId: track.id, source: "fallback")
+            }
+            togetherLogger.info("[Together][Lyrics] field empty and no sidecar/id file track=\(track.id) title=\(track.title)")
+            return nil
         }
-        return Self.decode(TogetherLyrics.self, at: url)
+        guard let url = resolveLyricsURL(for: track) else {
+            togetherLogger.warning("[Together][Lyrics] file missing track=\(track.id) path=\(rel)")
+            return nil
+        }
+        return parseLyricsFile(url, trackId: track.id, source: "field")
+    }
+
+    /// 把 lyrics 字段 / 旁挂 / lyrics/<id>.lrc 解析成真实文件 URL。
+    /// 多路退路：原样相对 rootURL；去掉 shared/ 前缀；绝对路径；只写文件名
+    /// 或 lyrics/<名> 就依次找 rootURL/lyrics/ 与 rootURL/。
+    func resolveLyricsURL(for track: TogetherTrack) -> URL? {
+        let fm = FileManager.default
+        var candidates: [URL] = []
+        if let rel = track.lyrics?.trimmingCharacters(in: .whitespacesAndNewlines), !rel.isEmpty {
+            var trimmed = rel
+            if trimmed.hasPrefix("shared/") { trimmed = String(trimmed.dropFirst("shared/".count)) }
+            if trimmed.hasPrefix("/") {
+                candidates.append(URL(fileURLWithPath: trimmed))
+            }
+            candidates.append(rootURL.appendingPathComponent(trimmed))
+            candidates.append(Self.sharedRootURL.appendingPathComponent(trimmed))
+            let base = (trimmed as NSString).lastPathComponent
+            if !base.isEmpty {
+                candidates.append(lyricsDirectory.appendingPathComponent(base))
+                candidates.append(rootURL.appendingPathComponent(base))
+            }
+        }
+        // 旁挂同名 .lrc（和音频同目录）
+        if let audio = audioURL(for: track) {
+            let side = audio.deletingPathExtension().appendingPathExtension("lrc")
+            candidates.append(side)
+        }
+        // lyrics/<id>.lrc
+        candidates.append(lyricsDirectory.appendingPathComponent("\(track.id).lrc"))
+        for url in candidates {
+            if fm.fileExists(atPath: url.path) { return url }
+        }
+        return nil
+    }
+
+    /// 读一份歌词文件：字节解码走回退链，解析走 parseLRC；读不出 / 零行各打日志。
+    private func parseLyricsFile(_ url: URL, trackId: String, source: String) -> TogetherLyrics? {
+        if url.pathExtension.lowercased() == "lrc" || url.pathExtension.lowercased() == "txt" {
+            guard let data = try? Data(contentsOf: url) else {
+                togetherLogger.warning("[Together][Lyrics] unreadable track=\(trackId) path=\(url.lastPathComponent)")
+                return nil
+            }
+            guard let text = TogetherLyrics.decodeLyricData(data) else {
+                togetherLogger.warning("[Together][Lyrics] unreadable (decode failed) track=\(trackId) path=\(url.lastPathComponent) bytes=\(data.count)")
+                return nil
+            }
+            let parsed = TogetherLyrics.parseLRC(text, trackId: trackId)
+            guard parsed.hasAnyLines else {
+                togetherLogger.warning("[Together][Lyrics] parsed zero lines track=\(trackId) path=\(url.lastPathComponent) chars=\(text.count)")
+                return nil
+            }
+            return parsed
+        }
+        if let decoded = Self.decode(TogetherLyrics.self, at: url), decoded.hasAnyLines {
+            return decoded
+        }
+        togetherLogger.warning("[Together][Lyrics] parsed zero lines (json) track=\(trackId) path=\(url.lastPathComponent)")
+        return nil
     }
 
     private func loadLocked() -> TogetherState {
@@ -328,27 +400,38 @@ final class TogetherStore {
 
     /// 扫一遍音乐目录，把目录里有、index 里没有的歌补进来。
     /// 返回是否改动过（改动才回写，别每次读库都写盘）。
+    ///
+    /// [歌词 12-20] 三件补课：
+    ///  · 递归子目录（按相对路径记 file，稳定 id 按相对路径算）。
+    ///  · 已入库但 lyrics 为空的老歌也补查旁挂同名 .lrc 和 lyrics/<id>.lrc，
+    ///    查到就登记——歌先进库、词后到，必须能挂上。
+    ///  · 入册前验可播（AVFoundation 说 isPlayable 才入册），ogg/opus 这类
+    ///    iOS 播不了的别进库占一条记录。
     private func reconcileLibraryLocked(_ lib: inout TogetherLibrary) -> Bool {
         let fm = FileManager.default
-        guard let items = try? fm.contentsOfDirectory(
-            at: musicDirectory,
-            includingPropertiesForKeys: [.isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        ) else { return false }
+        guard let items = Self.audioFilesRecursively(in: musicDirectory) else { return false }
 
         var known = Set(lib.tracks.compactMap { $0.file })
         var changed = false
 
-        for url in items.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+        for url in items.sorted(by: { $0.path < $1.path }) {
             guard Self.audioExtensions.contains(url.pathExtension.lowercased()) else { continue }
-            let rel = "music/\(url.lastPathComponent)"
+            let relPath = Self.relativePath(of: url, under: musicDirectory)
+            let rel = "music/\(relPath)"
             guard !known.contains(rel) else { continue }
+            // 可播才入册：iOS 播不了的（ogg/opus 等）不入库，也不占记录。
+            guard Self.isPlayableSync(url) else {
+                togetherLogger.info("[Together] 跳过不可播文件 \(relPath)")
+                continue
+            }
 
             let base = url.deletingPathExtension().lastPathComponent
             let (title, artist) = Self.splitDisplayName(base)
             let id = Self.stableTrackID(rel)
             var lyrics: String?
             if let lrc = Self.sidecarLRC(beside: url), copyLyricsFile(lrc, id: id) {
+                lyrics = "lyrics/\(id).lrc"
+            } else if fm.fileExists(atPath: lyricsDirectory.appendingPathComponent("\(id).lrc").path) {
                 lyrics = "lyrics/\(id).lrc"
             }
 
@@ -363,6 +446,21 @@ final class TogetherStore {
             ))
             known.insert(rel)
             changed = true
+        }
+
+        // [歌词自愈] 老歌 lyrics 空着但词已经到位（旁挂同名 .lrc / lyrics/<id>.lrc）：
+        // 补登记，不用等她重扫整库。
+        for i in lib.tracks.indices {
+            let t = lib.tracks[i]
+            if let l = t.lyrics, !l.isEmpty { continue }
+            if let audio = audioURL(for: t), let lrc = Self.sidecarLRC(beside: audio),
+               copyLyricsFile(lrc, id: t.id) {
+                lib.tracks[i].lyrics = "lyrics/\(t.id).lrc"
+                changed = true
+            } else if fm.fileExists(atPath: lyricsDirectory.appendingPathComponent("\(t.id).lrc").path) {
+                lib.tracks[i].lyrics = "lyrics/\(t.id).lrc"
+                changed = true
+            }
         }
 
         // 文件被删了/改名了，index 里那条也别留着当幽灵。
@@ -384,6 +482,34 @@ final class TogetherStore {
         }
 
         return changed
+    }
+
+    /// 递归收集音乐目录下所有音频文件（含子目录）。
+    private static func audioFilesRecursively(in dir: URL) -> [URL]? {
+        let fm = FileManager.default
+        guard let en = fm.enumerator(at: dir,
+                                    includingPropertiesForKeys: [.isRegularFileKey],
+                                    options: [.skipsHiddenFiles]) else { return nil }
+        var out: [URL] = []
+        for case let url as URL in en {
+            guard audioExtensions.contains(url.pathExtension.lowercased()) else { continue }
+            out.append(url)
+        }
+        return out
+    }
+
+    private static func relativePath(of url: URL, under dir: URL) -> String {
+        let base = dir.standardizedFileURL.path
+        let full = url.standardizedFileURL.path
+        if full.hasPrefix(base + "/") { return String(full.dropFirst(base.count + 1)) }
+        return url.lastPathComponent
+    }
+
+    /// 同步判一下能不能播：AVFoundation 的 isPlayable 是异步的，这里用
+    /// AVAsset.isPlayable 的同步属性（文件小、扫库时只调一次）。
+    private static func isPlayableSync(_ url: URL) -> Bool {
+        let asset = AVURLAsset(url: url)
+        return asset.isPlayable
     }
 
     /// 把旁挂的 .lrc 收进 lyrics/。已经收过就当作成功。
@@ -523,6 +649,10 @@ final class TogetherStore {
                     let keep = state.loopLines.keys.sorted().suffix(TogetherStore.loopLineCap)
                     state.loopLines = Dictionary(uniqueKeysWithValues: keep.map { ($0, state.loopLines[$0]!) })
                 }
+                for (p, dict) in state.loopLinesByPersona where dict.count > TogetherStore.loopLineCap {
+                    let keep = dict.keys.sorted().suffix(TogetherStore.loopLineCap)
+                    state.loopLinesByPersona[p] = Dictionary(uniqueKeysWithValues: keep.map { ($0, dict[$0]!) })
+                }
 
                 guard writeLocked(state) else { return nil }
                 didWrite = true
@@ -651,16 +781,8 @@ extension TogetherStore {
             state.playback.playing = true
             state.playback.by = actor.rawValue
             state.playback.updatedAt = TogetherStore.now()
-            // [P2-C] 攥住的暂停只认"她亲手换歌"才作废：用户显式换歌
-            // 就是"要它响"，这一刻清掉——不清，AI 推了歌、播放器也认了，
-            // 可文件里 heldPause 还写着 true，冷启动/压音恢复都会被它
-            // 拦住，表现就是"推了但没声音"。
-            // AI 推歌不许清：AI 路径的 heldPause 由门口的门控先判——
-            // 跟随回放的门管 AI 事件，playTrackForAI 在调用前就先判、
-            // 被攥住直接拒掉；这里顺手清掉，等于 AI 换歌顶掉了她攥住的暂停。
-            if actor == .user {
-                state.playback.heldPause = false
-            }
+            // [一起听全修 12-20] heldPause 不再是锁：任何一方显式放歌都写 false。
+            state.playback.heldPause = TogetherPolicy.heldPauseAfterStop()
             if let q = queue {
                 state.playback.queue = q
                 if let source = queueSource {
@@ -833,20 +955,25 @@ extension TogetherStore {
         }
     }
 
-    func toggleLike(trackId: String, by actor: TogetherActor) {
+    /// 喜欢按人设分：同一首歌，A 人设喜欢、B 人设看不到。
+    func toggleLike(trackId: String, by actor: TogetherActor, personaId: String = TogetherState.defaultPersona) {
         mutate(by: actor, event: "like",
                detail: TogetherEventDetail(trackId: trackId)) { state in
-            if let idx = state.liked.firstIndex(of: trackId) {
-                state.liked.remove(at: idx)
+            var mine = state.likedByPersona[personaId] ?? (personaId == TogetherState.defaultPersona ? state.liked : [])
+            if let idx = mine.firstIndex(of: trackId) {
+                mine.remove(at: idx)
             } else {
-                state.liked.append(trackId)
+                mine.append(trackId)
             }
+            state.likedByPersona[personaId] = mine
+            // 旧字段只维护 default 人设，老 UI 读它也能看到这个人设的喜欢。
+            if personaId == TogetherState.defaultPersona { state.liked = mine }
         }
     }
 
     /// 我在某一秒留一句话。
     @discardableResult
-    func addNote(at second: Double, text: String, by actor: TogetherActor, trackId: String? = nil) -> Bool {
+    func addNote(at second: Double, text: String, by actor: TogetherActor, trackId: String? = nil, personaId: String = TogetherState.defaultPersona) -> Bool {
         guard let target = trackId ?? load().track?.id, !target.isEmpty else { return false }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return false }
@@ -869,7 +996,8 @@ extension TogetherStore {
                 at: second,
                 from: actor.rawValue,
                 text: trimmed,
-                ts: TogetherStore.now()
+                ts: TogetherStore.now(),
+                persona: personaId == TogetherState.defaultPersona ? nil : personaId
             ))
             if state.listen.trackId == target {
                 if actor == .user { state.listen.userSpoke = true }
@@ -912,22 +1040,32 @@ extension TogetherStore {
     }
 
     /// 没歌词的歌，我写一句放进去循环。她也能改。
-    func setLoopLine(trackId: String, text: String, by actor: TogetherActor = .ai) {
+    func setLoopLine(trackId: String, text: String, by actor: TogetherActor = .ai, personaId: String = TogetherState.defaultPersona) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         mutate(by: actor, event: "loopline", detail: TogetherEventDetail(trackId: trackId, text: trimmed)) { state in
+            var mine = state.loopLinesByPersona[personaId] ?? (personaId == TogetherState.defaultPersona ? state.loopLines : [:])
             if trimmed.isEmpty {
-                state.loopLines.removeValue(forKey: trackId)
+                mine.removeValue(forKey: trackId)
             } else {
-                state.loopLines[trackId] = trimmed
+                mine[trackId] = trimmed
+            }
+            state.loopLinesByPersona[personaId] = mine
+            if personaId == TogetherState.defaultPersona {
+                state.loopLines = mine
             }
         }
     }
 
-    func setMood(_ word: String, intensity: Int = 3) {
+    func setMood(_ word: String, intensity: Int = 3, personaId: String = TogetherState.defaultPersona) {
         let clamped = min(5, max(1, intensity))
         mutate(by: .ai, event: "mood") { state in
-            state.me.presence.mood = TogetherMood(word: word, intensity: clamped)
+            let mood = TogetherMood(word: word, intensity: clamped,
+                                     persona: personaId == TogetherState.defaultPersona ? nil : personaId)
+            if personaId == TogetherState.defaultPersona {
+                state.me.presence.mood = mood
+            }
             state.me.presence.updatedAt = TogetherStore.now()
+            state.moodByPersona[personaId] = mood
         }
     }
 
@@ -1450,6 +1588,9 @@ extension TogetherStore {
                 state.playlists[i].tracks.removeAll { deadIds.contains($0) }
             }
             state.liked.removeAll { deadIds.contains($0) }
+            for (p, list) in state.likedByPersona {
+                state.likedByPersona[p] = list.filter { !deadIds.contains($0) }
+            }
             for tid in deadIds {
                 state.loopLines.removeValue(forKey: tid)
             }
@@ -1469,14 +1610,52 @@ extension TogetherStore {
         }
     }
 
-    /// 小惊喜：双人和角色的心动共振
-    func triggerResonance(from actor: TogetherActor, whisper: String) {
+    /// 小惊喜：双人和角色的心动共振（按人设分：键是 personaId，缺省是 "default"）。
+    func triggerResonance(from actor: TogetherActor, whisper: String, personaId: String = "default") {
         mutate(by: actor, event: "resonance") { state in
             state.resonance = TogetherResonance(
                 from: actor.rawValue,
                 whisper: whisper,
                 ts: TogetherStore.now()
             )
+            state.resonanceByPersona[personaId] = state.resonance
         }
+    }
+
+    /// 当前人设的心动共振（没分人设的旧数据归到 "default"）。
+    func resonance(for personaId: String) -> TogetherResonance? {
+        let st = load()
+        if let r = st.resonanceByPersona[personaId] { return r }
+        return personaId == "default" ? st.resonance : nil
+    }
+
+    // MARK: 队列可删可排可清
+
+    /// 用一串 trackId 替换播放队列（不存在的 id 会被过滤）。返回是否写盘成功。
+    @discardableResult
+    func setQueue(_ ids: [String], by actor: TogetherActor = .user) -> Bool {
+        let lib = library()
+        let live = ids.filter { lib.track(id: $0) != nil }
+        return mutate(by: actor, event: "queue") { state in
+            state.playback.queue = live
+            state.playback.updatedBy = actor.rawValue
+        } != nil
+    }
+
+    /// 从队列里删一个 id。
+    @discardableResult
+    func removeFromQueue(_ id: String, by actor: TogetherActor = .user) -> Bool {
+        mutate(by: actor, event: "queue") { state in
+            state.playback.queue.removeAll { $0 == id }
+        } != nil
+    }
+
+    /// 清空队列（回落到曲库顺序）。
+    @discardableResult
+    func clearQueue(by actor: TogetherActor = .user) -> Bool {
+        mutate(by: actor, event: "queue") { state in
+            state.playback.queue = []
+            state.playback.queueSource = nil
+        } != nil
     }
 }

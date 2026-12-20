@@ -10,7 +10,6 @@
 //
 
 import SwiftUI
-import UIKit
 
 /// 所有一起听按钮的按压态。代替各处手写的 .buttonStyle(.plain)。
 struct TogetherPressStyle: ButtonStyle {
@@ -33,19 +32,5 @@ extension View {
     }
 }
 
-enum TogetherHaptics {
-    private static let selection = UISelectionFeedbackGenerator()
-    private static let light = UIImpactFeedbackGenerator(style: .light)
-
-    /// 选了一个东西（切歌、换模式、开抽屉、点喜欢）。
-    static func select() {
-        selection.prepare()
-        selection.selectionChanged()
-    }
-
-    /// 播/停这一类"落下去"的动作。
-    static func tap() {
-        light.prepare()
-        light.impactOccurred()
-    }
-}
+// [一起听全修 12-20] 振动整层删除：全局禁振动，点按反馈统一由
+// TogetherPressStyle 的缩放+淡化承担（她明令禁止）。

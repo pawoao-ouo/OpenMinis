@@ -144,6 +144,12 @@ jobs:
           swiftc -O -o /tmp/row-metrics-tests \
             ../../Agent/MessageList/ChatRowMetricsCore.swift ChatRowMetricsTests.swift
           /tmp/row-metrics-tests
+          # [一起听 12-20] 歌词登记自愈 / 无时间轴词显示 / AI 平等权（暂停不是锁）/
+          # 加载中暂停 / 打断不锁 / 遥控归属只管显示。纯逻辑两文件，CI 真跑。
+          swiftc -O -o /tmp/together-tests \
+            ../../Agent/Together/TogetherPolicy.swift \
+            ../../Agent/Together/TogetherLyricsCore.swift TogetherCoreTests.swift
+          /tmp/together-tests
 
       - name: Archive OpenMinis clone app unsigned
         run: |

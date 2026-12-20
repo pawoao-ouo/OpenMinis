@@ -153,6 +153,22 @@ enum TogetherCopy {
     static var engravedMark: String { AppLocalized("Engraved", comment: "一起听 · 这句是你刻下的") }
     static var followNow: String { AppLocalized("Back to the line", comment: "一起听 · 歌词幕:回到正在唱的那句") }
     static var progressLabel: String { AppLocalized("Playback progress", comment: "一起听 · 无障碍：播放进度") }
+    /// 胶囊/浮卡显示的那句话副标题兜底
+    static var sharedLibraryNote: String { AppLocalized("Shared library · likes and engravings are per persona", comment: "一起听 · 曲库共享、喜欢和刻字分人设") }
+    static var togetherBadge: String { AppLocalized("TOGETHER", comment: "一起听 · 徽章字样") }
+    static var resonanceBadge: String { AppLocalized("RESONANCE", comment: "一起听 · 共振徽章") }
+    static var whisper: [String] {
+        [
+            AppLocalized("Listening, hand held the whole way.", comment: "一起听 · 情话 1"),
+            AppLocalized("I love this line too.", comment: "一起听 · 情话 2"),
+            AppLocalized("Lean on me and just listen.", comment: "一起听 · 情话 3"),
+            AppLocalized("This intro is lovely, isn't it?", comment: "一起听 · 情话 4"),
+            AppLocalized("Hearts beating together — look at the lyrics, not just me.", comment: "一起听 · 情话 5"),
+            AppLocalized("Temperature's just right, stay cozied up.", comment: "一起听 · 情话 6"),
+            AppLocalized("Want to listen as long as you want — I'm right here.", comment: "一起听 · 情话 7"),
+            AppLocalized("Don't take the earphones off. I'm here.", comment: "一起听 · 情话 8"),
+        ]
+    }
 }
 
 extension View {

@@ -228,6 +228,14 @@ struct AuditIsolationTests {
         checkEq("chmod .env 仍放行", kind(ShellCommandPolicy.evaluate("chmod 600 .env")), .allow)
         checkEq("chmod id_rsa 仍放行", kind(ShellCommandPolicy.evaluate("chmod 600 ~/.ssh/id_rsa")), .allow)
         checkEq("普通命令仍放行", kind(ShellCommandPolicy.evaluate("echo done")), .allow)
+        // [一起听全修 12-20] 列目录被拦的误报：通配符列名单不是读密钥
+        checkEq("ls 通配列目录仍放行", kind(ShellCommandPolicy.evaluate("ls /var/minis/shared/together/*")), .allow)
+        checkEq("ls -la 列目录仍放行", kind(ShellCommandPolicy.evaluate("ls -la /var/minis/offloads/tools/*")), .allow)
+        checkEq("find 列文件名仍放行", kind(ShellCommandPolicy.evaluate("find /var/minis/shared/together -name '*.lrc'")), .allow)
+        checkEq("find 通配仍放行", kind(ShellCommandPolicy.evaluate("find /proc -name '*.conf' 2>/dev/null")), .allow)
+        checkEq("find -exec 还是拦", kind(ShellCommandPolicy.evaluate("find /tmp -name .env -exec cat {} \;")), .deny)
+        checkEq("find -delete 不算列目录（落到危险检查）", kind(ShellCommandPolicy.evaluate("find /var/minis/workspace -delete")), .allow)
+
         checkEq("ls 仍放行", kind(ShellCommandPolicy.evaluate("ls -la")), .allow)
         checkEq("解释器无密钥名仍放行", kind(ShellCommandPolicy.evaluate(#"python3 -c "import os; print(os.environ)""#)), .allow)
         // [P2] 样板文件不是密钥

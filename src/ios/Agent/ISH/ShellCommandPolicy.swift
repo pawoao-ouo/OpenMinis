@@ -300,8 +300,10 @@ enum ShellCommandPolicy {
     /// 「只看存在、不读内容」的命令：`ls .env`、`test -f .env`、`stat .env`。
     /// 这类不泄露值，降成放行。注意 `ls` 后面接的要是自己的参数——
     /// `ls .env | xargs cat` 会在切段后的后段被管道判定接住。
-    private static let metadataCommandPrefixes = ["ls ", "test ", "[ ", "stat ", "du ", "df ", "file "]
-    private static let metadataCommandPattern = #"^\[?\s*(ls|test|stat|du|df|file)\b"#
+    /// `find` 只列名（-name/-iname/-path/-type）也算列名字；带 -exec/-execdir/-ok/-delete/-fprint 就不算，
+    /// 那是执行或写盘。列出 `shared/together/*` 这类目录名单不是读密钥。
+    private static let metadataCommandPrefixes = ["ls ", "test ", "[ ", "stat ", "du ", "df ", "file ", "find ", "fd "]
+    private static let metadataCommandPattern = #"^\[?\s*(ls|test|stat|du|df|file|find|fd)\b"#
 
     static func secretReference(in segment: String, aliases: Set<String>) -> String? {
         // 先还原反斜杠转义：`cat \.env` 读的就是 `.env`。
@@ -428,6 +430,11 @@ enum ShellCommandPolicy {
         if trimmed.contains("|") { return false }
         // 带输入重定向读内容 → 不是纯看
         if !redirectSources(trimmed).isEmpty { return false }
+        // find/fd 列名可以，但 -exec / -ok / -delete / -fprintf 那些是执行或写盘，
+        // 不能当"只看存在"。
+        if firstMatch([#"(?:^|\s)-(exec|execdir|ok|okdir|delete|fprint|fprintf|fls)\b"#], in: trimmed) != nil {
+            return false
+        }
         return true
     }
 

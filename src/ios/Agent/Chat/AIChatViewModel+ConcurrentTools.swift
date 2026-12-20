@@ -24,6 +24,103 @@ extension AIChatViewModel {
     /// for emulator scheduling.
     static let maxConcurrentTools = 10
 
+    /// [一起听全修 12-20] 一起听原生工具的执行体：一次调用一个动作，
+    /// 结果文本原样回给模型（只有成功的那句才可以说做到了）。
+    static func runTogetherTool(name: String, args: [String: Any]) async -> (output: String, success: Bool) {
+        func str(_ k: String) -> String {
+            (args[k] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        func num(_ k: String) -> Double? {
+            if let n = args[k] as? NSNumber { return n.doubleValue }
+            if let s = args[k] as? String, let d = Double(s.trimmingCharacters(in: .whitespaces)) { return d }
+            return nil
+        }
+        switch name {
+        case "together_lib":
+            let q = str("query").lowercased()
+            let lib = TogetherStore.shared.library()
+            let rows = lib.tracks.filter { t in
+                q.isEmpty || t.title.lowercased().contains(q) || t.artist.lowercased().contains(q)
+            }.map { t -> String in
+                let lyr = TogetherStore.shared.lyrics(for: t) != nil ? "lyrics" : "no-lyrics"
+                return "\(t.id) | \(t.title) | \(t.artist) | \(lyr)"
+            }
+            let state = TogetherStore.shared.load()
+            let head = "Now: \(state.track?.title ?? "nothing") (playing=\(state.playback.playing))"
+            return (([head] + rows).joined(separator: "\n"), true)
+        case "together_play":
+            let id = str("trackId")
+            guard !id.isEmpty else {
+                return ("Could not play: missing 'trackId'. Call together_lib first, then together_play again.", false)
+            }
+            let pos = max(0, num("position") ?? 0)
+            let queue: [String]? = {
+                if let a = args["queue"] as? [String] { return a }
+                if let s = args["queue"] as? String, let d = s.data(using: .utf8),
+                   let a = try? JSONSerialization.jsonObject(with: d) as? [String] { return a }
+                return nil
+            }()
+            let src = str("queueSource")
+            let r = await TogetherPlayer.shared.playTrackForAI(
+                trackId: id, from: pos, queue: queue, queueSource: src.isEmpty ? nil : src)
+            return (r.message, r.succeeded)
+        case "together_pause":
+            let r = TogetherPlayer.shared.pauseForAI()
+            return (r, r.hasPrefix("Paused"))
+        case "together_resume":
+            let r = TogetherPlayer.shared.resumeForAI()
+            return (r, r.hasPrefix("Playing"))
+        case "together_next":
+            let r = TogetherPlayer.shared.nextForAI()
+            return (r, r.hasPrefix("Now on"))
+        case "together_prev":
+            let r = TogetherPlayer.shared.prevForAI()
+            return (r, r.hasPrefix("Now on"))
+        case "together_seek":
+            guard let p = num("position") else { return ("Missing 'position' (seconds).", false) }
+            let r = TogetherPlayer.shared.seekForAI(to: p)
+            return (r, r.hasPrefix("Seeked"))
+        case "together_mode":
+            var out: [String] = []
+            if let sh = args["shuffle"] as? Bool { out.append(TogetherPlayer.shared.setShuffleForAI(sh)) }
+            let rep = str("repeat").lowercased()
+            if !rep.isEmpty { out.append(TogetherPlayer.shared.setRepeatForAI(rep)) }
+            return (out.isEmpty ? "No mode change given." : out.joined(separator: " "), !out.isEmpty)
+        case "together_queue":
+            let action = str("action").lowercased()
+            let store = TogetherStore.shared
+            switch action {
+            case "get":
+                let st = store.load()
+                let lib = store.library()
+                let q = st.playback.queue.isEmpty ? lib.tracks.map(\.id) : st.playback.queue
+                return ("Queue (\(q.count)): \(q.joined(separator: ","))", true)
+            case "set":
+                let ids: [String] = {
+                    if let a = args["ids"] as? [String] { return a }
+                    if let s = args["ids"] as? String, let d = s.data(using: .utf8),
+                       let a = try? JSONSerialization.jsonObject(with: d) as? [String] { return a }
+                    return []
+                }()
+                guard !ids.isEmpty else { return ("Missing 'ids' (JSON array).", false) }
+                let saved = store.setQueue(ids, by: .ai)
+                return (saved ? "Queue set (\(ids.count))." : "Could not set queue.", saved)
+            case "remove":
+                let id = str("trackId")
+                guard !id.isEmpty else { return ("Missing 'trackId'.", false) }
+                let saved = store.removeFromQueue(id, by: .ai)
+                return (saved ? "Removed \(id) from queue." : "Could not remove.", saved)
+            case "clear":
+                let saved = store.clearQueue(by: .ai)
+                return (saved ? "Queue cleared (falls back to library order)." : "Could not clear.", saved)
+            default:
+                return ("Unknown action '\(action)'. Use get/set/remove/clear.", false)
+            }
+        default:
+            return ("Unknown together tool.", false)
+        }
+    }
+
     /// Set-typed view of currently-running shell PIDs.
     ///
     /// Backed by the singular `runningCommandPid: Int32` slot on
@@ -1146,41 +1243,13 @@ extension AIChatViewModel {
             toolOutput = voiceResult.output
             toolSuccess = voiceResult.success
 
-        case "together_play":
-            // [P2-C] AI 放歌的原生入口：直接调 TogetherPlayer.playTrackForAI，
-            // 成功必须以播放器状态确认为准。message 原样返回给模型——只有
-            // .playing 才可以说"放上了"，失败各说各的原因。
-            let playTrackId = (toolArgs["trackId"] as? String ?? "")
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-            if playTrackId.isEmpty {
-                toolOutput = "Could not play: missing required 'trackId'. Get the track id from `together lib` first, then call together_play again. Do not say it is playing."
-                toolSuccess = false
-            } else {
-                let playPosition: Double = {
-                    if let n = toolArgs["position"] as? NSNumber { return n.doubleValue }
-                    if let s = toolArgs["position"] as? String,
-                       let d = Double(s.trimmingCharacters(in: .whitespaces)) { return d }
-                    return 0
-                }()
-                let playQueue: [String]? = {
-                    if let arr = toolArgs["queue"] as? [String] { return arr }
-                    if let s = toolArgs["queue"] as? String,
-                       let data = s.data(using: .utf8),
-                       let arr = try? JSONSerialization.jsonObject(with: data) as? [String] { return arr }
-                    return nil
-                }()
-                let playQueueSource: String? = {
-                    let s = (toolArgs["queueSource"] as? String ?? "")
-                        .trimmingCharacters(in: .whitespacesAndNewlines)
-                    return s.isEmpty ? nil : s
-                }()
-                let playResult = await TogetherPlayer.shared.playTrackForAI(
-                    trackId: playTrackId, from: max(0, playPosition),
-                    queue: playQueue, queueSource: playQueueSource
-                )
-                toolOutput = playResult.message
-                toolSuccess = playResult.succeeded
-            }
+        case "together_play", "together_pause", "together_resume", "together_next",
+             "together_prev", "together_seek", "together_mode", "together_queue", "together_lib":
+            // [一起听全修 12-20] 一起听原生工具全家：一次调用一个动作，
+            // 不再绕 shell 找 together 命令。结果原样回给模型。
+            let togetherResult = await Self.runTogetherTool(name: tu.name, args: toolArgs)
+            toolOutput = togetherResult.output
+            toolSuccess = togetherResult.success
 
         case "browse_stickers":
             let drawer: String = {

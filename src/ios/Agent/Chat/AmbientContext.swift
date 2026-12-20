@@ -240,11 +240,40 @@ enum AmbientContext {
     @MainActor
     private static func listeningLine() -> String? {
         let player = TogetherPlayer.shared
-        guard let track = player.track, player.isPlaying || player.isVoiceDucked else { return nil }
+        let store = TogetherStore.shared
+        // [一起听全修 12-20] 暂停时他也不能是瞎的：暂停也报当前歌、进度、
+        // 停了多久、队列、当前歌词句。没歌才 nil。
+        let state = store.load()
+        guard let track = player.track ?? state.track else { return nil }
+        let playing = player.isPlaying || player.isVoiceDucked
         var line = "- 在一起听：《\(track.title)》"
         if !track.artist.isEmpty { line += " — \(track.artist)" }
-        if player.duration > 0 {
-            line += "（放到 \(clock(player.currentTime)) / \(clock(player.duration))）"
+        let pos = player.track != nil ? player.currentTime : state.playback.position
+        let dur = player.duration > 0 ? player.duration : track.duration
+        if dur > 0 {
+            line += "（\(playing ? "放到" : "停在") \(clock(pos)) / \(clock(dur))）"
+        }
+        if !playing {
+            let by = state.playback.by == "ai" ? "他" : "她"
+            let since = TogetherStore.now() - state.playback.updatedAt
+            if since >= 0, since < 86400 {
+                line += "，暂停着（\(by)按的，\(since / 60) 分钟前）"
+            } else {
+                line += "，暂停着"
+            }
+        }
+        let queue = state.playback.queue
+        if !queue.isEmpty {
+            let lib = store.library()
+            let names = queue.prefix(5).compactMap { lib.track(id: $0)?.title }
+            if !names.isEmpty {
+                line += "；队列（\(queue.count) 首）：\(names.joined(separator: "、"))"
+            }
+        }
+        if let lyr = store.lyrics(for: track),
+           let lyricLine = TogetherPolicy.lyricLineForDisplay(lyrics: lyr, position: pos),
+           !lyricLine.isEmpty {
+            line += "；当前词：「\(lyricLine)」"
         }
         return line
     }
