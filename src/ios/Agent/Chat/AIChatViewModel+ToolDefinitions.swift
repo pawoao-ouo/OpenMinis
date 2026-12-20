@@ -362,6 +362,16 @@ extension AIChatViewModel {
                 required: ["action"], propertyOrdering: ["tool_title", "action", "trackId", "ids"]
             ),
             AgentToolDefinition(
+                name: "together_delete",
+                description: "Delete a track or a playlist from Together. Deletion is permanent and always asks the user for confirmation first. The result is the truth: only a result that says it is deleted means it is gone.",
+                parameters: [
+                    "tool_title": AgentToolParam(type: .string, description: "Optional: concise summary."),
+                    "kind": AgentToolParam(type: .string, description: "\"track\" | \"playlist\""),
+                    "id": AgentToolParam(type: .string, description: "Track id (together_lib) or playlist id."),
+                ],
+                required: ["kind", "id"], propertyOrdering: ["tool_title", "kind", "id"]
+            ),
+            AgentToolDefinition(
                 name: "together_lib",
                 description: "List the Together (一起听) music library with each track's id, title, artist and whether lyrics are available. Use this to get trackId values for the other together tools.",
                 parameters: [
@@ -1028,7 +1038,7 @@ public final class ToolCatalogRouter: @unchecked Sendable {
         "minis-model-use": ["shell_execute"],
         "minis-theme": ["shell_execute"],
         "open_terminal": ["shell_execute"],
-        "together": ["together_play", "together_pause", "together_resume", "together_next", "together_prev", "together_seek", "together_mode", "together_queue", "together_lib"],
+        "together": ["together_play", "together_pause", "together_resume", "together_next", "together_prev", "together_seek", "together_mode", "together_queue", "together_lib", "together_delete"],
         "device_data_tools": ["weather", "currentLocation", "calendarQuery", "calendarCreate", "remindersQuery", "remindersCreate", "remindersComplete", "healthSummary"],
         "memory_tools": ["memory_write", "memory_get"],
         "skills_catalog": ["file_read", "shell_execute"],

@@ -152071,6 +152071,57 @@
           }
         }
       }
+    },
+    "Delete this playlist?": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "删掉这个歌单？"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Delete this playlist?"
+          }
+        }
+      }
+    },
+    "The AI asked to delete this. It cannot be undone from here.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "AI 请求删掉这个。删了不能从这里恢复。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The AI asked to delete this. It cannot be undone from here."
+          }
+        }
+      }
+    },
+    "The user declined the deletion.": {
+      "extractionState": "manual",
+      "localizations": {
+        "zh-Hans": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "她没同意删。"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The user declined the deletion."
+          }
+        }
+      }
     }
   },
   "version": "1.0"

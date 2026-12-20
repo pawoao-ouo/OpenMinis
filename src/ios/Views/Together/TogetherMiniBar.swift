@@ -832,6 +832,7 @@ struct TogetherDeckView: View {
             clearScrubState()
             loadLyrics()
         }
+        .onChange(of: hub.library) { _ in loadLyrics() }
         .onDisappear { clearScrubState() }
     }
 
@@ -1375,7 +1376,9 @@ struct TogetherDeckView: View {
     }
 
     private func loadLyrics() {
-        lyrics = player.track.flatMap { TogetherStore.shared.lyrics(for: $0) }
+        guard let id = player.track?.id else { lyrics = nil; return }
+        let track = hub.library.track(id: id) ?? player.track
+        lyrics = track.flatMap { TogetherStore.shared.lyrics(for: $0) }
     }
 }
 // MARK: - Lyric drawer (82vh 固定抽屉，不可拖动)

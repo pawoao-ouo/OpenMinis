@@ -86,6 +86,26 @@ extension AIChatViewModel {
             let rep = str("repeat").lowercased()
             if !rep.isEmpty { out.append(TogetherPlayer.shared.setRepeatForAI(rep)) }
             return (out.isEmpty ? "No mode change given." : out.joined(separator: " "), !out.isEmpty)
+        case "together_delete":
+            // [一起听全修 12-20] AI 删歌/删歌单必须她点头：弹一次审批，
+            // 没批准就只回拒绝，不执行。
+            let kind = str("kind").lowercased()
+            let id = str("id")
+            guard !id.isEmpty, kind == "track" || kind == "playlist" else {
+                return ("Missing/invalid 'kind' or 'id'. Use kind=\"track\"|\"playlist\" and a real id.", false)
+            }
+            let label: String = {
+                if kind == "track" { return TogetherStore.shared.library().track(id: id)?.title ?? id }
+                return TogetherStore.shared.load().playlists.first { $0.id == id }?.name ?? id
+            }()
+            let approved = await ToolApprovalGate.requestTogetherDeleteConfirmation(kind: kind, id: id, label: label)
+            guard approved else { return ("The user declined the deletion. Nothing was deleted.", false) }
+            if kind == "track" {
+                TogetherStore.shared.deleteTrackPermanently(id, by: .ai)
+                return ("Deleted the track \"\(label)\" from the library and disk.", true)
+            }
+            TogetherStore.shared.deletePlaylist(id: id, by: .ai)
+            return ("Deleted the playlist \"\(label)\" (soft delete, restorable from Deleted).", true)
         case "together_queue":
             let action = str("action").lowercased()
             let store = TogetherStore.shared
@@ -1244,7 +1264,8 @@ extension AIChatViewModel {
             toolSuccess = voiceResult.success
 
         case "together_play", "together_pause", "together_resume", "together_next",
-             "together_prev", "together_seek", "together_mode", "together_queue", "together_lib":
+             "together_prev", "together_seek", "together_mode", "together_queue",
+             "together_lib", "together_delete":
             // [一起听全修 12-20] 一起听原生工具全家：一次调用一个动作，
             // 不再绕 shell 找 together 命令。结果原样回给模型。
             let togetherResult = await Self.runTogetherTool(name: tu.name, args: toolArgs)
