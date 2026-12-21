@@ -255,10 +255,19 @@ final class TogetherStore {
         let fm = FileManager.default
         guard let rel = track.lyrics, !rel.isEmpty else {
             // 字段空：先试旁挂同名 .lrc 和 lyrics/<id>.lrc（见 resolveLyricsURL）。
+            // [1131 打回 5] 命中的是空文件/零行时，也要再回退旁挂好词，
+            // 不能让一个空 lyrics/<id>.lrc 把旁挂的词永久遮住。
             if let url = resolveLyricsURL(for: track) {
-                return parseLyricsFile(url, trackId: track.id, source: "fallback")
+                if let parsed = parseLyricsFile(url, trackId: track.id, source: "fallback") {
+                    return parsed
+                }
+                if let audio = audioURL(for: track), let sidecar = Self.sidecarLRC(beside: audio),
+                   sidecar.path != url.path,
+                   let parsed = parseLyricsFile(sidecar, trackId: track.id, source: "sidecar-retry") {
+                    return parsed
+                }
             }
-            togetherLogger.info("[Together][Lyrics] field empty and no sidecar/id file track=\(track.id) title=\(track.title)")
+            togetherLogger.info("[Together][Lyrics] field empty and no usable file track=\(track.id) title=\(track.title)")
             return nil
         }
         guard let url = resolveLyricsURL(for: track) else {
@@ -390,7 +399,7 @@ final class TogetherStore {
     /// 调用方必须已持有文件锁（见 acquireFileLock），且在同一串行队列里。
     @discardableResult
     private func saveLibraryLocked(_ library: TogetherLibrary) -> Bool {
-        // 写回 music/index.json（和 together-fetch 同一个文件），别在根目录再造一份。
+        // 写回 music/index.json（App 与 shell 读的是同一份），别在根目录再造一份。
         try? FileManager.default.createDirectory(at: musicDirectory, withIntermediateDirectories: true)
         // 按 id 去重：写前比对失败重算 body 时，追加类 body 会跑两遍，
         // 同一条歌不能在库里出现两次。保留第一次出现的顺序和内容。
@@ -479,17 +488,15 @@ final class TogetherStore {
 
         // [1127 打回 11] 存量复验清退：以前扫进来的 ogg/opus（iOS 播不了）
         // 和实测验不过的老条目，别留在库里当死歌。
+        // [1131 打回 3] 只按扩展名清退：同步读 AVAsset 可能误判 false，
+        // 把好歌连歌单和喜欢一起清掉是最贵的错。可播性只用来「不新入册」，
+        // 存量条目一律不动。
         let beforePrune = lib.tracks.count
         var prunedIds = Set<String>()
         lib.tracks.removeAll { t in
             guard let f = t.file, f.hasPrefix("music/") else { return false }
             let ext = (f as NSString).pathExtension.lowercased()
             if ext == "ogg" || ext == "opus" {
-                prunedIds.insert(t.id)
-                return true
-            }
-            guard let audio = audioURL(for: t) else { return false }
-            if !Self.isPlayableSync(audio) {
                 prunedIds.insert(t.id)
                 return true
             }
@@ -1003,6 +1010,23 @@ extension TogetherStore {
         }
     }
 
+    /// [1131 打回 1] 一方要拿到遥控器时的统一入口：盘上有一笔递给他的，
+    /// 就走接手（把 pending 清掉、by 归他）；没有就只是翻控制权。
+    /// AI 的原生工具和界面的「接过遥控器」都走这一条，不会出现
+    /// 「递给 AI 永远接不了」。
+    @discardableResult
+    func claimOrAccept(to actor: TogetherActor, requestedAt: Int? = nil) -> String {
+        let pending = load().pendingHandoff
+        if let p = pending, p.to == actor.rawValue {
+            if acceptHandoff(requestedAt: requestedAt ?? p.requestedAt) {
+                return "Remote taken."
+            }
+            return "Could not take the remote — the offer changed."
+        }
+        claimControl(by: actor)
+        return "Remote taken."
+    }
+
     /// 取消还没落定的递交。
     func cancelHandoff(by actor: TogetherActor) {
         mutate(by: actor, event: "handoff.cancel") { state in
@@ -1136,41 +1160,7 @@ extension TogetherStore {
     /// 我说话。她那边看到的是留在当前这一秒的一句。
     /// 名额（一天三句 + 一轮一句）全在写盘锁里再判一次：判在锁外面，
     /// 两个同时进来会都通过；没歌可留时一句都不消耗。
-    @discardableResult
-    func speak(_ text: String) -> Bool {
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return false }
-        guard canSpeakToday() else {
-            togetherLogger.info("[Together] 今天三句已满，不开口")
-            return false
-        }
-        let day = TogetherStore.today()
-        // 没歌时不开口：以前这条路也会先把三句名额吃掉一句。
-        guard let trackId = load().track?.id, !trackId.isEmpty else { return false }
-        return mutateOrReject(by: .ai, event: "reply",
-                              detail: TogetherEventDetail(text: trimmed)) { state in
-            if state.me.spokenDay != day {
-                state.me.spokenDay = day
-                state.me.spokenToday = 0
-            }
-            guard state.me.spokenToday < 3 else { return false }
-            // 一轮一句：这轮已经刻过，就不开口。
-            if state.listen.trackId == trackId, state.listen.aiSpoke { return false }
-            state.me.spokenToday += 1
-            state.me.lastSpokeAt = TogetherStore.now()
-            if state.listen.trackId == trackId { state.listen.aiSpoke = true }
-            state.notes.append(TogetherNote(
-                id: "n_\(TogetherStore.now())_\(state.revision + 1)",
-                trackId: trackId,
-                at: state.playback.position,
-                from: TogetherActor.ai.rawValue,
-                text: trimmed,
-                ts: TogetherStore.now()
-            ))
-            return true
-        } != nil
-    }
-}
+    @discardableResult}
 // MARK: - 歌单
 
 extension TogetherStore {

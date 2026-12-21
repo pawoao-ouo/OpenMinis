@@ -43,6 +43,9 @@ final class TogetherStateHub: ObservableObject {
     /// lyrics/<id>.lrc、或歌放进 music 的子目录，只看 index 和 music 根
     /// 的 mtime 永远发现不了，自愈扫描不跑，四处 onChange 就是空挂。
     private var lastLyricsDirMtime: Date?
+    /// [1131 打回 10] 词文件原地改内容不改目录 mtime：另外记一份
+    /// 「文件名 + mtime + 大小」的指纹，改一个字也能发现。
+    private var lastLyricsStamp: String?
     private var lastMusicTreeStamp: String?
 
     private init() {
@@ -89,6 +92,7 @@ final class TogetherStateHub: ObservableObject {
         lastLibraryMtime = nil
         lastMusicDirMtime = nil
         lastLyricsDirMtime = nil
+        lastLyricsStamp = nil
         lastMusicTreeStamp = nil
         refreshLibraryIfNeeded()
     }
@@ -110,19 +114,37 @@ final class TogetherStateHub: ObservableObject {
         let libMtime = Self.mtime(of: store.libraryURL)
         let dirMtime = Self.mtime(of: store.musicDirectory)
         let lyricsMtime = Self.mtime(of: store.lyricsDirectory)
+        let lyricsStamp = Self.lyricsStamp(of: store.lyricsDirectory)
         let treeStamp = Self.treeStamp(of: store.musicDirectory)
         guard libMtime != lastLibraryMtime
             || dirMtime != lastMusicDirMtime
             || lyricsMtime != lastLyricsDirMtime
+            || lyricsStamp != lastLyricsStamp
             || treeStamp != lastMusicTreeStamp else { return }
         lastLibraryMtime = libMtime
         lastMusicDirMtime = dirMtime
         lastLyricsDirMtime = lyricsMtime
+        lastLyricsStamp = lyricsStamp
         lastMusicTreeStamp = treeStamp
         // library() 内部会 reconcile：歌词目录/子目录的变化在这里被消纳，
         // 老歌 lyrics 空着的会在同一趟里补登记。
         let lib = store.library()
         if lib != library { library = lib }
+    }
+
+    /// lyrics 目录里每份词文件的「名字+mtime+大小」：原地改内容靠它发现。
+    private static func lyricsStamp(of dir: URL) -> String {
+        let fm = FileManager.default
+        guard let names = try? fm.contentsOfDirectory(atPath: dir.path) else { return "-" }
+        var parts: [String] = []
+        for name in names.sorted() {
+            let path = dir.appendingPathComponent(name).path
+            let attrs = try? fm.attributesOfItem(atPath: path)
+            let mtime = (attrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+            parts.append("\(name):\(mtime):\(size)")
+        }
+        return "\(parts.count)|\(parts.joined(separator: ","))"
     }
 
     /// music 目录（含子目录）的轻量指纹：只数目录项数和目录 mtime，

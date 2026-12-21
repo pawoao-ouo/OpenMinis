@@ -196,6 +196,21 @@ struct TogetherCoreTests {
         check("AI 加载中暂停真的会进 pause()（pendingPause 路径）",
               playerSrc.contains("player != nil {")
               && playerSrc.contains("pendingPause = true"))
+        // [1131 打回 1/10] 递交能真接上；词文件原地改内容也能刷新
+        let hubSrc = src("TogetherStateHub.swift")
+        let toolsSrc = (try? String(contentsOf: agentDir.deletingLastPathComponent()
+            .appendingPathComponent("Chat/AIChatViewModel+ToolDefinitions.swift"), encoding: .utf8)) ?? ""
+        let execSrc = (try? String(contentsOf: agentDir.deletingLastPathComponent()
+            .appendingPathComponent("Chat/AIChatViewModel+ConcurrentTools.swift"), encoding: .utf8)) ?? ""
+        check("AI 有接手遥控器的原生工具",
+              toolsSrc.contains("name: \"together_claim\"")
+              && execSrc.contains("claimOrAccept(to: .ai)"))
+        check("store 的接手走 claimOrAccept（递给 AI 不会只剩过期）",
+              storeSrc.contains("func claimOrAccept(to actor: TogetherActor")
+              && storeSrc.contains("acceptHandoff(requestedAt: requestedAt ?? p.requestedAt)"))
+        check("词文件原地改内容也能刷新（hub 记 lyricsStamp）",
+              hubSrc.contains("lyricsStamp(of: store.lyricsDirectory)")
+              && hubSrc.contains("func lyricsStamp"))
 
         if failures > 0 {
             print("\n\(failures) FAILURE(S)")

@@ -232,6 +232,24 @@ struct AuditIsolationTests {
         checkEq("改写一起听数据 → ask", kind(ShellCommandPolicy.evaluate("echo x > /var/minis/shared/together/state.json")), .ask)
         checkEq("mv 一起听曲库 → ask", kind(ShellCommandPolicy.evaluate("mv /var/minis/shared/music/a.mp3 /tmp/a.mp3")), .ask)
         checkEq("一起听目录不带写动作 → allow", kind(ShellCommandPolicy.evaluate("ls /var/minis/shared/together/")), .allow)
+        // [1131 打回 2] 旁路：cp 覆盖、find -delete、dd、install、ln -sf、
+        // cd 进目录后删相对路径，全都要先问
+        checkEq("cp 覆盖一起听数据 → ask",
+                kind(ShellCommandPolicy.evaluate("cp /tmp/state.json /var/minis/shared/together/state.json")), .ask)
+        checkEq("find -delete → ask",
+                kind(ShellCommandPolicy.evaluate("find /var/minis/shared/music -name '*.mp3' -delete")), .ask)
+        checkEq("dd 写一起听数据 → ask",
+                kind(ShellCommandPolicy.evaluate("dd if=/tmp/x of=/var/minis/shared/together/state.json")), .ask)
+        checkEq("install 覆盖 → ask",
+                kind(ShellCommandPolicy.evaluate("install -m 644 /tmp/x /var/minis/shared/together/state.json")), .ask)
+        checkEq("ln -sf 覆盖 → ask",
+                kind(ShellCommandPolicy.evaluate("ln -sf /tmp/x /var/minis/shared/together/state.json")), .ask)
+        checkEq("cd 进目录后删相对路径 → ask",
+                kind(ShellCommandPolicy.evaluate("cd /var/minis/shared/together && rm state.json")), .ask)
+        checkEq("只读一起听数据仍放行",
+                kind(ShellCommandPolicy.evaluate("cat /var/minis/shared/together/state.json")), .allow)
+        checkEq("fd -X 被拦", kind(ShellCommandPolicy.evaluate("fd -X cat .env")), .deny)
+        checkEq("fd --exec-batch 被拦", kind(ShellCommandPolicy.evaluate("fd --exec-batch cat .env")), .deny)
         // [1127 打回 6] fd 的执行开关和 find 一样拦
         checkEq("fd --exec 被拦", kind(ShellCommandPolicy.evaluate("fd --exec cat .env")), .deny)
         checkEq("fd -x 被拦", kind(ShellCommandPolicy.evaluate("fd -x cat .env")), .deny)

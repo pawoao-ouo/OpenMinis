@@ -210,10 +210,13 @@ struct TogetherRoomView: View {
             if let cover = track?.cover, !cover.isEmpty,
                let url = TogetherStore.shared.imageURL(cover),
                let image = TogetherImages.cachedImage(for: url) {
+                // [1131 打回 8] 封面必须严格等于舞台框：以前 maxWidth/maxHeight
+                // 约束不住 scaledToFill 的溢出，图会压到顶栏/底栏上。
                 Image(uiImage: image)
                     .resizable()
                     .scaledToFill()
-                    .frame(maxWidth: 260, maxHeight: 260)
+                    .frame(width: 208, height: 208)
+                    .clipped()
                     .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 24, style: .continuous)
@@ -506,22 +509,6 @@ struct TogetherRoomView: View {
 
     // 谁在听、现在谁在按
 
-    private var hairline: some View {
-        Rectangle()
-            .fill(TogetherSpec.ink(0.10))
-            .frame(maxWidth: 46)
-            .frame(height: 0.7)
-    }
-
-    private func personaChip(_ icon: String?, online: Bool) -> some View {
-        HStack(spacing: 7) {
-            PersonaAvatarView(iconRef: icon, size: 22)
-            Circle()
-                .fill(online ? TogetherSpec.charcoal.opacity(0.85) : TogetherSpec.muted.opacity(0.42))
-                .frame(width: 5, height: 5)
-        }
-    }
-
     // 有封面用封面,没有就转黑胶
 
     private var titleBlock: some View {
@@ -557,31 +544,6 @@ struct TogetherRoomView: View {
 
     // 有歌词跟着唱,没歌词就在秒上刻一句(写进 state.loopLines)
 
-    private func loopLinePanel(_ t: TogetherTrack) -> some View {
-        VStack(spacing: 9) {
-            Text(loopLine(t.id) ?? TogetherCopy.noLyrics)
-                .font(ChatFont.font(13.5, weight: .medium, design: .serif).italic())
-                .foregroundStyle(loopLine(t.id) == nil ? TogetherSpec.muted : TogetherSpec.charcoal.opacity(0.9))
-                .multilineTextAlignment(.center)
-                .lineLimit(2)
-            HStack(spacing: 8) {
-                TextField(TogetherCopy.noLyricsHint, text: $loopDraft)
-                    .textFieldStyle(.plain)
-                    .font(ChatFont.font(11.5, design: .serif))
-                    .foregroundStyle(TogetherSpec.sub)
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 8)
-                    .background(TogetherSpec.ink(0.05), in: Capsule())
-                    .submitLabel(.done)
-                    .onSubmit { commitLoopLine(t.id) }
-                roomKey("arrow.up", label: AppLocalized("Save", comment: "一起听 · 存这一句")) {
-                    commitLoopLine(t.id)
-                }
-            }
-            .frame(maxWidth: 300)
-        }
-    }
-
     private func commitLoopLine(_ trackId: String) {
         let text = loopDraft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
@@ -597,14 +559,6 @@ struct TogetherRoomView: View {
 
     // 取句只走 TogetherLyrics 的 displayLine / nextLine（自己扣 offset、
     // 也管无时间轴和空档），和胶囊、浮卡同一套口径。
-    private var currentLyricText: String {
-        lyrics?.displayLine(at: player.currentTime) ?? ""
-    }
-
-    private var nextLyricText: String {
-        lyrics?.nextLine(at: player.currentTime) ?? ""
-    }
-
     // 进度:拖的时候本地显示,松手才写回 state 和播放器
     private var progressBlock: some View {
         VStack(spacing: 4) {
@@ -759,16 +713,6 @@ struct TogetherRoomView: View {
     }
 
     private var now: Int { Int(Date().timeIntervalSince1970) }
-    private var userOnline: Bool { state.devices.user.seenRecently(now: now) }
-    private var aiOnline: Bool { state.devices.ai.seenRecently(now: now) }
-    private var moodWord: String? {
-        guard let mood = state.mood(for: persona), !mood.word.isEmpty else { return nil }
-        return mood.word
-    }
-    private var driverLine: String {
-        guard let by = state.playback.by else { return TogetherCopy.nothingPlaying }
-        return by == TogetherActor.ai.rawValue ? TogetherCopy.driving(aiName) : TogetherCopy.youDriving
-    }
     private var likedCurrent: Bool {
         guard let id = track?.id else { return false }
         return likedIds.contains(id)
@@ -784,74 +728,8 @@ struct TogetherRoomView: View {
     private var remaining: Double { max(shownDuration - shownPosition, 0) }
     // MARK: - 仓:喜欢的歌、歌单
 
-    private var shelf: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            libraryCard
-            likedCard
-            playlistsCard
-        }
-    }
-
     // [T-room-library 11-11] 整页原来没有一处能看全曲库——歌单里的歌是别人挑的,
     // "去曲库看看"点下去也只能落到喜欢那页。补一张和喜欢同款的入口卡。
-    private var libraryCard: some View {
-        roomCard {
-            Button { openLibrary() } label: {
-                HStack(spacing: 12) {
-                    rowGlyph("music.note.list")
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(TogetherCopy.libraryTitle)
-                            .font(ChatFont.font(14.5, weight: .medium, design: .serif))
-                            .foregroundStyle(TogetherSpec.charcoal)
-                        // 这张卡是"点开看",不是"播放全部"——副标题写播放全部是骗人的。
-                        // 只在空的时候给一句说明,不空就留白。
-                        if lib.tracks.isEmpty {
-                            Text(TogetherCopy.noSongsYet)
-                                .font(ChatFont.font(10, design: .monospaced))
-                                .tracking(1.1)
-                                .foregroundStyle(TogetherSpec.muted)
-                        }
-                    }
-                    Spacer(minLength: 8)
-                    Text("\(lib.tracks.count)")
-                        .font(ChatFont.font(11, design: .monospaced))
-                        .foregroundStyle(TogetherSpec.muted)
-                    chevronGlyph
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(TogetherPressStyle())
-        }
-    }
-
-    private var likedCard: some View {
-        roomCard {
-            Button { openLiked() } label: {
-                HStack(spacing: 12) {
-                    rowGlyph("heart.fill")
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text(AppLocalized("Liked songs", comment: "一起听 · 喜欢的歌"))
-                            .font(ChatFont.font(14.5, weight: .medium, design: .serif))
-                            .foregroundStyle(TogetherSpec.charcoal)
-                        if likedIds.isEmpty {
-                            Text(TogetherCopy.likedEmpty)
-                                .font(ChatFont.font(10, design: .monospaced))
-                                .tracking(1.1)
-                                .foregroundStyle(TogetherSpec.muted)
-                        }
-                    }
-                    Spacer(minLength: 8)
-                    Text("\(likedIds.count)")
-                        .font(ChatFont.font(11, design: .monospaced))
-                        .foregroundStyle(TogetherSpec.muted)
-                    chevronGlyph
-                }
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(TogetherPressStyle())
-        }
-    }
-
     /// 弹层里直接复用歌单卡（原样）。
     private var playlistCardContent: some View { playlistsCard }
 
@@ -1008,6 +886,7 @@ struct TogetherRoomView: View {
                 .foregroundStyle(TogetherSpec.sub)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.vertical, 10)
+                .frame(minHeight: 44)
                 .contentShape(Rectangle())
             }
             .buttonStyle(TogetherPressStyle())
@@ -1229,38 +1108,9 @@ struct TogetherRoomView: View {
     }
 
     private func noteRow(_ note: TogetherNote) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            Text(timeText(note.at))
-                .font(ChatFont.font(10, design: .monospaced))
-                .foregroundStyle(TogetherSpec.muted)
-                .frame(width: 40, alignment: .leading)
-            Text(note.text)
-                .font(ChatFont.font(12.5, design: .serif))
-                .foregroundStyle(TogetherSpec.sub)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .multilineTextAlignment(.leading)
-            VStack(alignment: .trailing, spacing: 2) {
-                Text(note.from == TogetherActor.ai.rawValue ? aiName : userName)
-                    .font(ChatFont.font(9.5, design: .monospaced))
-                    .foregroundStyle(TogetherSpec.muted)
-                // [T-room-note-song 11-11] 以前刻字只显示时间,跨了歌就不知道这句
-                // 是从哪首里刻的,点下去还跳到当前曲的同一秒上。
-                if note.trackId != track?.id, let title = lib.track(id: note.trackId)?.title {
-                    Text(title)
-                        .font(ChatFont.font(9.5, design: .serif))
-                        .italic()
-                        .foregroundStyle(TogetherSpec.muted)
-                        .lineLimit(1)
-                }
-            }
-        }
-        .padding(.vertical, 8)
-        .contentShape(Rectangle())
-        // [T-room-note-tap 11-11] 刻下的字原来只能看,点了没动静。点它就该
-        // 回到那一秒——和歌词幕点行是一个意思。
-        .onTapGesture {
-            // [T-room-note-song 11-11] 刻字属于另一首歌时要先切歌再落点,
-            // 否则会跳到当前曲的同一秒,人听到的完全是另一句。
+        // [1131 打回 4] 刻字行以前是裸 onTapGesture，既没有按压反馈、命中区
+        // 也只有 31pt 左右。改成按钮 + 统一按压态 + 44 命中。
+        Button {
             if note.trackId != track?.id, let t = lib.track(id: note.trackId) {
                 let src = "all-songs"
                 _ = player.start(t, from: note.at, by: .user,
@@ -1268,7 +1118,35 @@ struct TogetherRoomView: View {
             } else {
                 commitSeek(note.at)
             }
+        } label: {
+            HStack(alignment: .top, spacing: 10) {
+                Text(timeText(note.at))
+                    .font(ChatFont.font(10, design: .monospaced))
+                    .foregroundStyle(TogetherSpec.muted)
+                    .frame(width: 40, alignment: .leading)
+                Text(note.text)
+                    .font(ChatFont.font(12.5, design: .serif))
+                    .foregroundStyle(TogetherSpec.sub)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .multilineTextAlignment(.leading)
+                VStack(alignment: .trailing, spacing: 2) {
+                    Text(note.from == TogetherActor.ai.rawValue ? aiName : userName)
+                        .font(ChatFont.font(9.5, design: .monospaced))
+                        .foregroundStyle(TogetherSpec.muted)
+                    if note.trackId != track?.id, let title = lib.track(id: note.trackId)?.title {
+                        Text(title)
+                            .font(ChatFont.font(9.5, design: .serif))
+                            .italic()
+                            .foregroundStyle(TogetherSpec.muted)
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .padding(.vertical, 8)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
         }
+        .buttonStyle(TogetherPressStyle())
     }
     // MARK: - 遥控:这台在放,谁都能按
 
@@ -1327,10 +1205,29 @@ struct TogetherRoomView: View {
                 .font(ChatFont.font(11.5, design: .serif))
                 .foregroundStyle(TogetherSpec.muted)
                 .frame(maxWidth: .infinity, alignment: .leading)
+            // [1131 打回 1] 等待态必须有接手键：递给她的她自己按；
+            // 递给 AI 的，她也能直接拿回来（不再只有取消）。
+            Button {
+                TogetherStore.shared.claimOrAccept(to: .user)
+                hub.refreshNow()
+            } label: {
+                Text(state.pendingHandoff?.to == TogetherActor.ai.rawValue
+                     ? TogetherCopy.takeBack
+                     : TogetherCopy.takeRemote)
+                    .font(ChatFont.font(10.5, weight: .medium, design: .monospaced))
+                    .foregroundStyle(TogetherSpec.charcoal)
+                    .padding(.horizontal, 12)
+                    .frame(minHeight: 44)
+                    .background(TogetherSpec.ink(0.06), in: Capsule(style: .continuous))
+                    .contentShape(Capsule(style: .continuous))
+            }
+            .buttonStyle(TogetherPressStyle())
             Button { cancelRemote() } label: {
                 Text(TogetherCopy.cancel)
                     .font(ChatFont.font(10.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(TogetherSpec.sub)
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Rectangle())
             }
             .buttonStyle(TogetherPressStyle())
         }
@@ -1469,15 +1366,6 @@ struct TogetherRoomView: View {
         withAnimation(TogetherCurve.springPhysics) { expanded = nil }
     }
 
-    private func openLiked() {
-        guard !likedIds.isEmpty else {
-            MinisToast.show(TogetherCopy.likedEmpty, systemImage: "heart")
-            return
-        }
-        songsFor = togetherRoomLikedId
-        sheet = .songs
-    }
-
     // [T-room-library 11-11] 曲库是空的就明说,别弹一个空壳让人以为坏了。
     private func openLibrary() {
         guard !lib.tracks.isEmpty else {
@@ -1590,8 +1478,9 @@ struct TogetherRoomQueueSheet: View {
                             .font(ChatFont.font(11, weight: .medium))
                             .foregroundStyle(TogetherSpec.sub)
                             .padding(.horizontal, 12)
-                            .frame(height: 32)
-                            .background(TogetherSpec.ink(0.05), in: Capsule())
+                            .frame(minHeight: 44)
+                            .background(TogetherSpec.ink(0.05), in: Capsule(style: .continuous))
+                            .contentShape(Capsule(style: .continuous))
                     }
                     .buttonStyle(TogetherPressStyle())
                     // 队列可清：清完回落到曲库顺序
@@ -1603,8 +1492,9 @@ struct TogetherRoomQueueSheet: View {
                             .font(ChatFont.font(11, weight: .medium))
                             .foregroundStyle(TogetherSpec.sub)
                             .padding(.horizontal, 12)
-                            .frame(height: 32)
-                            .background(TogetherSpec.ink(0.05), in: Capsule())
+                            .frame(minHeight: 44)
+                            .background(TogetherSpec.ink(0.05), in: Capsule(style: .continuous))
+                            .contentShape(Capsule(style: .continuous))
                     }
                     .buttonStyle(TogetherPressStyle())
                 }
@@ -1716,31 +1606,6 @@ struct TogetherRoomQueueSheet: View {
             .frame(minHeight: 44)
         }
         .buttonStyle(TogetherPressStyle())
-    }
-
-    private func sheetHeader(title: String, count: Int) -> some View {
-        HStack(spacing: 10) {
-            Text(title)
-                .font(ChatFont.font(13, weight: .semibold, design: .serif))
-                .foregroundStyle(TogetherSpec.charcoal)
-            Text("\(count)")
-                .font(ChatFont.font(10, design: .monospaced))
-                .foregroundStyle(TogetherSpec.muted)
-            Spacer(minLength: 8)
-            Button { dismiss() } label: {
-                Image(systemName: "xmark")
-                    .font(ChatFont.font(11, weight: .semibold))
-                    .foregroundStyle(TogetherSpec.sub)
-                    .frame(width: 30, height: 30)
-                    .background(TogetherSpec.ink(0.05), in: Circle())
-                    .contentShape(Circle())
-            }
-            .buttonStyle(TogetherPressStyle())
-            .accessibilityLabel(TogetherCopy.cancel)
-        }
-        .padding(.horizontal, 20)
-        .padding(.top, 18)
-        .padding(.bottom, 12)
     }
 }
 // MARK: - 歌单里放什么
@@ -2003,6 +1868,7 @@ extension TogetherRoomSongsSheet {
             }
             .contentShape(Rectangle())
             .padding(.vertical, 9)
+            .frame(minHeight: 44)
         }
         .buttonStyle(TogetherPressStyle())
         // 删歌只从曲库面给（喜欢是个过滤面，删了会让人以为只是取消喜欢）

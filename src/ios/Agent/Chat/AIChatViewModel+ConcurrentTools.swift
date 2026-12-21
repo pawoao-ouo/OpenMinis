@@ -70,7 +70,8 @@ extension AIChatViewModel {
             return (r, r.hasPrefix("Paused"))
         case "together_resume":
             let r = TogetherPlayer.shared.resumeForAI()
-            return (r, r.hasPrefix("Playing"))
+            // [1131 打回 7] 排队续播也算成功（意图已生效），只是不能报「在放」。
+            return (r, r.hasPrefix("Playing") || r.hasPrefix("Queued"))
         case "together_next":
             let r = TogetherPlayer.shared.nextForAI()
             return (r, r.hasPrefix("Now on"))
@@ -92,6 +93,11 @@ extension AIChatViewModel {
             let rep = str("repeat").lowercased()
             if !rep.isEmpty { out.append(TogetherPlayer.shared.setRepeatForAI(rep)) }
             return (out.isEmpty ? "No mode change given." : out.joined(separator: " "), !out.isEmpty)
+        case "together_claim":
+            // [1131 打回 1] 递给 AI 的那笔能真接上（以前自动接被删、又没有
+            // 接手工具，十秒必过期）。只翻控制权，不动播放。
+            let msg = TogetherStore.shared.claimOrAccept(to: .ai)
+            return (msg, msg.hasPrefix("Remote taken"))
         case "together_note":
             guard let at = num("at") else { return ("Missing 'at' (seconds).", false) }
             let text = str("text")
@@ -1302,7 +1308,7 @@ extension AIChatViewModel {
         case "together_play", "together_pause", "together_resume", "together_next",
              "together_prev", "together_seek", "together_mode", "together_queue",
              "together_lib", "together_delete", "together_note", "together_mood",
-             "together_resonance":
+             "together_resonance", "together_claim":
             // [一起听全修 12-20] 一起听原生工具全家：一次调用一个动作，
             // 不再绕 shell 找 together 命令。结果原样回给模型。
             // [1127 打回 4/5] 刻字/心情/共振都带当前人设，绝不写 nil。

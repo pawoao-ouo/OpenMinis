@@ -674,12 +674,24 @@ enum ShellCommandPolicy {
     private static let togetherDataPaths = #"(/var/minis/(shared/)?(together|music)/|shared/(together|music)/)"#
 
     private static func togetherDataMutationHit(in command: String) -> String? {
+        // [1131 打回 2] 默认形：命令里提到一起听/曲库数据路径，**并且**带写语义，
+        // 就确认。不再逐个动词列白名单——cp 覆盖、dd、install、ln -sf、
+        // find -delete、cd 进目录后删相对路径，都算「提到 + 写」。
         guard firstMatch([togetherDataPaths], in: command) != nil else { return nil }
         let mutating: [String] = [
-            #"\b(rm|rmdir|mv|truncate|tee|shred|unlink)\b"#,
-            #"\bsed\s+-i"#,
+            // 删除 / 移动 / 复制覆盖 / 落盘安装 / 链接覆盖 / 截断
+            #"\b(rm|rmdir|mv|cp|dd|install|ln|truncate|tee|shred|unlink|touch|rsync|patch)\b"#,
+            // find/fd 的执行或删除
+            #"(?:^|\s)(?:-(exec|execdir|ok|okdir|delete|fprint|fprintf|fls|x|X|xargs)\b|--(exec|exec-batch)\b)"#,
+            // 原地编辑
+            #"\b(sed|perl)\s+-[a-zA-Z]*i"#,
+            #"\bperl\s+-pi"#,
+            // 重定向写
             #">\s*[^\s;|&]*"#,
-            #"\bpython3?\s+-c\b.*(write|open\()"#,
+            // 脚本里写
+            #"\b(python3?|node|ruby|php)\b.*(write|open\s*\(|writeFile|=>\s*open)"#,
+            #"\bchmod\b"#,
+            #"\bchown\b"#,
         ]
         for p in mutating where firstMatch([p], in: command) != nil {
             return "删改一起听数据"

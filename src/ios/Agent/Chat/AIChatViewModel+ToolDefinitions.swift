@@ -391,6 +391,14 @@ extension AIChatViewModel {
                 required: ["whisper"], propertyOrdering: ["tool_title", "whisper"]
             ),
             AgentToolDefinition(
+                name: "together_claim",
+                description: "Take the Together remote yourself. Works whether or not the user handed it to you; it only flips who is driving and never restarts or re-seeks playback. Use it when the user offered you the remote (their hand-off would otherwise expire).",
+                parameters: [
+                    "tool_title": AgentToolParam(type: .string, description: "Optional: concise summary."),
+                ],
+                required: [], propertyOrdering: ["tool_title"]
+            ),
+            AgentToolDefinition(
                 name: "together_delete",
                 description: "Delete a track or a playlist from Together. Deletion is permanent and always asks the user for confirmation first. The result is the truth: only a result that says it is deleted means it is gone.",
                 parameters: [
@@ -953,7 +961,7 @@ public final class ToolCatalogRouter: @unchecked Sendable {
                 docRef: "Markdown link with percent-encoded init_command"
             ),
 
-            // Together: 一起听播放器控制（通过 shell_execute 调用 /usr/local/bin/together）
+            // Together: 一起听播放器控制（原生 together_* 工具，不走 shell）
             CatalogItem(
                 id: "together",
                 name: "together",
@@ -1067,7 +1075,7 @@ public final class ToolCatalogRouter: @unchecked Sendable {
         "minis-model-use": ["shell_execute"],
         "minis-theme": ["shell_execute"],
         "open_terminal": ["shell_execute"],
-        "together": ["together_play", "together_pause", "together_resume", "together_next", "together_prev", "together_seek", "together_mode", "together_queue", "together_lib", "together_delete", "together_note", "together_mood", "together_resonance"],
+        "together": ["together_play", "together_pause", "together_resume", "together_next", "together_prev", "together_seek", "together_mode", "together_queue", "together_lib", "together_delete", "together_note", "together_mood", "together_resonance", "together_claim"],
         "device_data_tools": ["weather", "currentLocation", "calendarQuery", "calendarCreate", "remindersQuery", "remindersCreate", "remindersComplete", "healthSummary"],
         "memory_tools": ["memory_write", "memory_get"],
         "skills_catalog": ["file_read", "shell_execute"],

@@ -279,11 +279,14 @@ final class TogetherPlayer: ObservableObject {
         startFollowing()
         // [1127 打回 2] 加载中也必须真暂停：pause() 在 player 已装但还没 ready
         // 时会记 pendingPause，ready 时先判它，不许自己响起来。
+        let hadSomething = isPlaying || player != nil || store.load().track != nil
         if isPlaying || duckDepth > 0 || player != nil {
             pause()
         }
         store.setPlaying(false, by: .ai, heldPause: TogetherPolicy.heldPauseAfterStop())
         if isPlaying { return "Could not pause." }
+        // [1131 打回 7] 没装歌时和 resume 同一口径：说清是「没有东西可暂停」。
+        guard hadSomething else { return "Nothing is playing, so there is nothing to pause." }
         return "Paused."
     }
 
@@ -303,6 +306,10 @@ final class TogetherPlayer: ObservableObject {
         if !isPlaying { play() }
         if isActive, !store.load().playback.playing {
             store.setPlaying(true, by: .ai, heldPause: false)
+        }
+        // [1131 打回 7] 压音期 resume 不谎报「在放」：说清是排队，语音结束续播。
+        if duckDepth > 0, duckedWasPlaying || !isPlaying {
+            return "Queued: voice is playing. It will resume as soon as the voice stops. Do not say it is playing yet."
         }
         return isPlaying || showsPauseControl ? "Playing." : "Could not resume — no track loaded. Use together_play first."
     }

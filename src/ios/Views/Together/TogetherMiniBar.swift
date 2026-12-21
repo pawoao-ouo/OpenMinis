@@ -222,7 +222,7 @@ struct TogetherMiniBar: View {
                         }
                     } else {
                         withAnimation(TogetherCurve.springPhysics) {
-                            dockYOffset = max(-120, min(0, dockYOffset + val.translation.height))
+                            dockYOffset = max(-18, min(0, dockYOffset + val.translation.height))
                             dockDragX = 0
                             dockDragY = 0
                         }
@@ -380,13 +380,16 @@ struct TogetherMiniBar: View {
                 title: capsuleTitle,
                 isDragging: isDraggingCapsule
             )
-            Text(subtitle)
-                .font(ChatFont.font(11.5, weight: .medium))
-                .tracking(0.2)
-                .foregroundStyle(TogetherSpec.charcoal.opacity(0.85))
-                .lineLimit(1)
-                .minimumScaleFactor(0.4)
-                .allowsTightening(true)
+            TogetherCapsuleMarqueeTitle(
+                title: subtitle,
+                isDragging: isDraggingCapsule,
+                fontSize: 11.5,
+                italic: false,
+                weight: .medium,
+                serif: false,
+                lineHeight: 16,
+                textColor: TogetherSpec.charcoal.opacity(0.85)
+            )
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -440,6 +443,14 @@ private struct TogetherMarqueeTextWidthKey: PreferenceKey {
 private struct TogetherCapsuleMarqueeTitle: View {
     let title: String
     let isDragging: Bool
+    // [1131 打回 6] 副行也用它：放不下就横向慢滚，整句一定看得见，
+    // 不再靠缩字号把字缩到看不清、也不是截断。
+    var fontSize: CGFloat = 14.5
+    var italic: Bool = true
+    var weight: Font.Weight = .semibold
+    var serif: Bool = true
+    var lineHeight: CGFloat = 20
+    var textColor: Color? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var textWidth: CGFloat = 0
@@ -489,16 +500,16 @@ private struct TogetherCapsuleMarqueeTitle: View {
                 syncMarquee()
             }
         }
-        .frame(height: 20, alignment: .leading)
+        .frame(height: lineHeight, alignment: .leading)
         .clipped()
     }
 
     private var marqueeLabel: some View {
         Text(title)
-            .font(ChatFont.font(14.5, weight: .semibold, design: .serif))
-            .italic()
+            .font(ChatFont.font(fontSize, weight: weight, design: serif ? .serif : .default))
+            .italic(italic)
             .tracking(0.3)
-            .foregroundStyle(TogetherSpec.charcoal)
+            .foregroundStyle(textColor ?? TogetherSpec.charcoal)
             .lineLimit(1)
             .fixedSize()
             .background(
