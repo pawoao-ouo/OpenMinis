@@ -5,13 +5,14 @@
 //  一起听 · 数据模型。
 //
 //  这份结构和 /var/minis/shared/together/state.json 一一对应，字段名不能改：
-//  面板、App、我（通过 together 命令）三方读的是同一个文件。
+//  面板、App、我（通过原生 together_* 工具）三方读的是同一个文件。
 //
 //  所有 decode 都走默认值：文件缺字段、多字段、类型不对，都不许让整份状态失败。
 //  一份坏数据换来"歌没了"是最贵的错。
 //
 
 import Foundation
+import CoreFoundation
 
 // MARK: - Track
 
@@ -76,9 +77,12 @@ struct TogetherPlayback: Codable, Equatable {
     /// 随机播放时的固定出牌顺序（Nuage 的两数组做法：queue 不动，顺序单独存）。
     /// 持久化：切歌/切列表/开关随机都不重洗，当前这首钉在原地。
     var shuffleOrder: [String] = []
-    /// 她按下的暂停是否还"攥在手里"。存在文件里，冷启动也能推导，
-    /// 语音压音/来电/耳机拔掉的自动恢复都得先过这一关。
+    /// 旧字段：她按下的暂停是否还"攥在手里"。 [一起听全修 12-20] 现在永远
+    /// 写 false、也没人读它拦人——暂停只是状态，不是权限收回。字段留着只为
+    /// 兼容旧 state.json 的反序列化。
     var heldPause: Bool = false
+    /// 最近一次改队列的那一方。
+    var updatedBy: String?
 
     init() {}
 
@@ -96,6 +100,7 @@ struct TogetherPlayback: Codable, Equatable {
         queueSource = try? c.decodeIfPresent(String.self, forKey: .queueSource)
         shuffleOrder = (try? c.decodeIfPresent([String].self, forKey: .shuffleOrder)) ?? []
         heldPause = (try? c.decodeIfPresent(Bool.self, forKey: .heldPause)) ?? false
+        updatedBy = try? c.decodeIfPresent(String.self, forKey: .updatedBy)
     }
 }
 
@@ -109,16 +114,20 @@ struct TogetherNote: Codable, Equatable, Identifiable {
     var from: String = "ai"
     var text: String = ""
     var ts: Int = 0
+    // [一起听全修 12-20] 刻字按人设分：记下是哪个人设留的字。
+    // nil = 老数据（共享），所有人设可见。
+    var persona: String? = nil
 
     init() {}
 
-    init(id: String, trackId: String, at: Double, from: String, text: String, ts: Int) {
+    init(id: String, trackId: String, at: Double, from: String, text: String, ts: Int, persona: String? = nil) {
         self.id = id
         self.trackId = trackId
         self.at = at
         self.from = from
         self.text = text
         self.ts = ts
+        self.persona = persona
     }
 
     init(from decoder: Decoder) throws {
@@ -129,6 +138,7 @@ struct TogetherNote: Codable, Equatable, Identifiable {
         from = (try? c.decodeIfPresent(String.self, forKey: .from)) ?? "ai"
         text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? ""
         ts = (try? c.decodeIfPresent(Int.self, forKey: .ts)) ?? 0
+        persona = try? c.decodeIfPresent(String.self, forKey: .persona)
     }
 }
 
@@ -187,12 +197,22 @@ struct TogetherPlaylist: Codable, Equatable, Identifiable {
 struct TogetherMood: Codable, Equatable {
     var word: String = ""
     var intensity: Int = 3
+    // [一起听全修 12-20] 在场心情按人设分：nil = 老数据（共享）。
+    var persona: String? = nil
 
     init() {}
 
-    init(word: String, intensity: Int = 3) {
+    init(word: String, intensity: Int = 3, persona: String? = nil) {
         self.word = word
         self.intensity = intensity
+        self.persona = persona
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        word = (try? c.decodeIfPresent(String.self, forKey: .word)) ?? ""
+        intensity = (try? c.decodeIfPresent(Int.self, forKey: .intensity)) ?? 3
+        persona = try? c.decodeIfPresent(String.self, forKey: .persona)
     }
 }
 
@@ -399,7 +419,15 @@ struct TogetherState: Codable, Equatable {
     var updatedAt: Int = 0
     var track: TogetherTrack?
     var playback = TogetherPlayback()
+    /// 喜欢的歌（旧字段，仍是「default」人设的喜欢；新数据写 likedByPersona）。
     var liked: [String] = []
+    /// [一起听全修 12-20] 喜欢按人设分：personaId → [trackId]。
+    var likedByPersona: [String: [String]] = [:]
+    /// [一起听全修 12-20] 按人设的在场心情（在场状态本身是设备级的）。
+    var moodByPersona: [String: TogetherMood] = [:]
+    /// [一起听全修 12-20] 刻字（loopLines）按人设分：personaId → trackId → 那句话。
+    var loopLinesByPersona: [String: [String: String]] = [:]
+
     var playlists: [TogetherPlaylist] = []
     var notes: [TogetherNote] = []
     /// 没歌词的歌，我写一句放这儿循环。键是 trackId。
@@ -412,6 +440,9 @@ struct TogetherState: Codable, Equatable {
     var images: [String: String] = [:]
     /// 心动共振（双人小秘密）
     var resonance: TogetherResonance?
+    /// [一起听全修 12-20] 按人设分的心动共振：personaId → 共振。旧字段
+    /// resonance 留着给没分人设的老数据（default）。
+    var resonanceByPersona: [String: TogetherResonance] = [:]
     /// 这一轮"听这首歌"的刻录额度：每次听，你和我各只能刻一句。
     var listen = TogetherListen()
     /// 正在递交中的遥控器。nil = 没有交接在进行。
@@ -439,6 +470,10 @@ struct TogetherState: Codable, Equatable {
         listen = (try? c.decodeIfPresent(TogetherListen.self, forKey: .listen)) ?? TogetherListen()
         pendingHandoff = try? c.decodeIfPresent(TogetherPendingHandoff.self, forKey: .pendingHandoff)
         showMiniBar = (try? c.decodeIfPresent(Bool.self, forKey: .showMiniBar)) ?? true
+        resonanceByPersona = (try? c.decodeIfPresent([String: TogetherResonance].self, forKey: .resonanceByPersona)) ?? [:]
+        likedByPersona = (try? c.decodeIfPresent([String: [String]].self, forKey: .likedByPersona)) ?? [:]
+        moodByPersona = (try? c.decodeIfPresent([String: TogetherMood].self, forKey: .moodByPersona)) ?? [:]
+        loopLinesByPersona = (try? c.decodeIfPresent([String: [String: String]].self, forKey: .loopLinesByPersona)) ?? [:]
     }
 
     /// 当前这首歌上、已经播过的那几条留言。
@@ -503,140 +538,6 @@ struct TogetherLibrary: Codable, Equatable {
     }
 }
 
-// MARK: - 歌词
-
-/// 一句歌词。at 是这首歌里的第几秒。
-struct TogetherLyricLine: Codable, Equatable {
-    var at: Double = 0
-    var text: String = ""
-
-    init() {}
-
-    init(at: Double, text: String) {
-        self.at = at
-        self.text = text
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        at = (try? c.decodeIfPresent(Double.self, forKey: .at)) ?? 0
-        text = (try? c.decodeIfPresent(String.self, forKey: .text)) ?? ""
-    }
-}
-
-/// 一份带时间轴的歌词。
-///
-/// 没有时间轴（抓来的是纯文本）时 `timed` 为 false——这时只显示，不滚。
-/// 按字数估时间会错得离谱，比不滚更难看，所以不做。
-struct TogetherLyrics: Codable, Equatable {
-    var trackId: String = ""
-    var timed: Bool = false
-    var source: String = ""
-    var offset: Double = 0
-    var lines: [TogetherLyricLine] = []
-
-    init() {}
-
-    init(trackId: String, timed: Bool, source: String, lines: [TogetherLyricLine], offset: Double = 0) {
-        self.trackId = trackId
-        self.timed = timed
-        self.source = source
-        self.lines = lines
-        self.offset = offset
-    }
-
-    init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        trackId = (try? c.decodeIfPresent(String.self, forKey: .trackId)) ?? ""
-        timed = (try? c.decodeIfPresent(Bool.self, forKey: .timed)) ?? false
-        source = (try? c.decodeIfPresent(String.self, forKey: .source)) ?? ""
-        offset = (try? c.decodeIfPresent(Double.self, forKey: .offset)) ?? 0
-        lines = (try? c.decodeIfPresent([TogetherLyricLine].self, forKey: .lines)) ?? []
-    }
-
-    /// 播到第 `position` 秒时该显示的那一句。
-    /// 校准偏移算进去；还没到第一句就返回 nil（显示歌名，不显示假词）。
-    func line(at position: Double) -> TogetherLyricLine? {
-        guard timed, !lines.isEmpty else { return nil }
-        let t = position - offset
-        var hit: TogetherLyricLine?
-        for line in lines {
-            if line.at <= t { hit = line } else { break }
-        }
-        return hit
-    }
-
-    func nextLine(after index: Int) -> TogetherLyricLine? {
-        guard index >= 0, index + 1 < lines.count else { return nil }
-        return lines[index + 1]
-    }
-
-    func index(at position: Double) -> Int {
-        guard timed, !lines.isEmpty else { return -1 }
-        let t = position - offset
-        var idx = -1
-        for (i, line) in lines.enumerated() {
-            if line.at <= t { idx = i } else { break }
-        }
-        return idx
-    }
-}
-
-// MARK: - LRC 解析
-
-extension TogetherLyrics {
-
-    /// 解析标准 LRC。带时间轴的行才要，`[ti:]` `[ar:]` 这类元数据行跳过。
-    /// 一行里有多条时间戳（`[00:12.00][01:20.00]同一句`）也都展开。
-    static func parseLRC(_ text: String, trackId: String = "") -> TogetherLyrics {
-        var lines: [TogetherLyricLine] = []
-        var offset: Double = 0
-
-        func seconds(from stamp: String) -> Double? {
-            // mm:ss.xx 或 mm:ss
-            let parts = stamp.split(separator: ":")
-            guard parts.count >= 2,
-                  let minutes = Double(parts[0]) else { return nil }
-            let secPart = parts[1].split(separator: ".")
-            guard let seconds = Double(secPart[0]) else { return nil }
-            var frac = 0.0
-            if secPart.count > 1, let raw = Double("0." + String(secPart[1])) { frac = raw }
-            return minutes * 60 + seconds + frac
-        }
-
-        for raw in text.components(separatedBy: .newlines) {
-            let line = raw.trimmingCharacters(in: .whitespaces)
-            guard !line.isEmpty else { continue }
-
-            if line.hasPrefix("[offset:") {
-                let value = line.dropFirst(8).dropLast()
-                if let v = Double(value) { offset = -v / 1000.0 }
-                continue
-            }
-            guard line.hasPrefix("[") else { continue }
-
-            var timestamps: [Double] = []
-            var remainder = Substring(line)
-            while remainder.hasPrefix("["), let close = remainder.firstIndex(of: "]") {
-                let stamp = remainder[remainder.index(after: remainder.startIndex)..<close]
-                if stamp.contains(":") && !stamp.contains("ti") && !stamp.contains("ar")
-                    && !stamp.contains("al") && !stamp.contains("by") {
-                    if let t = seconds(from: String(stamp)) { timestamps.append(t) }
-                }
-                remainder = remainder[remainder.index(after: close)...]
-            }
-            let content = remainder.trimmingCharacters(in: .whitespaces)
-            guard !timestamps.isEmpty else { continue }
-            for t in timestamps {
-                lines.append(TogetherLyricLine(at: t, text: content))
-            }
-        }
-
-        lines.sort { $0.at < $1.at }
-        return TogetherLyrics(trackId: trackId, timed: !lines.isEmpty,
-                              source: "lrc", lines: lines, offset: offset)
-    }
-}
 
 
 /// 小惊喜：双人和角色的心动共振。
@@ -646,3 +547,42 @@ struct TogetherResonance: Codable, Equatable {
     var whisper: String = ""
     var ts: Int = 0
 }
+
+extension TogetherState {
+    /// 人设维度的默认分区（旧数据/未设人设时归它）。
+    static let defaultPersona = "default"
+
+    /// 这个人设喜欢的 id 列表：优先读分人设的表，旧数据只归 default。
+    func likedTrackIds(for persona: String) -> [String] {
+        if let list = likedByPersona[persona] { return list }
+        return persona == TogetherState.defaultPersona ? liked : []
+    }
+
+    /// 这个人设看到的共振。
+    func resonance(for persona: String) -> TogetherResonance? {
+        if let r = resonanceByPersona[persona] { return r }
+        return persona == TogetherState.defaultPersona ? resonance : nil
+    }
+
+    /// 这个人设的心情/在场状态（在场是设备级的，心情按人设分）。
+    func mood(for persona: String) -> TogetherMood? {
+        if let m = moodByPersona[persona] { return m }
+        return persona == TogetherState.defaultPersona ? me.presence.mood : nil
+    }
+
+    /// 这首歌在这个人设下刻的字。
+    func loopLine(trackId: String, for persona: String) -> String? {
+        if let v = loopLinesByPersona[persona]?[trackId], !v.isEmpty { return v }
+        if persona == TogetherState.defaultPersona { return loopLines[trackId] }
+        return nil
+    }
+
+    /// 这个人设能看到的刻字/便签（别的人设留的不看）。
+    /// [1127 打回 4] 旧的 persona==nil 不再「所有人可见」，按 default 人设算——
+    /// 否则别人设的话会顶着当前人设名显示。
+    func notes(for persona: String) -> [TogetherNote] {
+        notes.filter { ($0.persona ?? TogetherState.defaultPersona) == persona }
+    }
+}
+
+

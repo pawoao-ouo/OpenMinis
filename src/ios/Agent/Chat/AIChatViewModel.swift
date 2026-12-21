@@ -1959,7 +1959,9 @@ final class AIChatViewModel: ObservableObject, SpeechControlling {
         return section
     }
 
-    private var baseSystemPrompt: String {
+    // Compaction lives in another extension file and must build the exact same
+    // system prompt the chat turn sends — expose the primitive, not the sections.
+    var baseSystemPrompt: String {
         // [T-soul-md] Layer 1: SOUL.md personality and identity
         // [T-sub-agents-v1] A sub agent session has no claim on the app's own
         // identity: its first layer is the delegation preamble instead.

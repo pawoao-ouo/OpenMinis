@@ -1411,6 +1411,10 @@ extension CollectionViewMessageListV3 {
             // 流式重配时 key 不变，藏了反而每节新字都闪一下。
             let incomingKey = Self.contentKey(for: item, messages: messages, messageIndex: messageIndex)
             let incomingIdentity = Self.identityKey(for: item)
+            // [真实高度指纹 12-19] 内容版本 = 文字长度 + 贴纸 + 工具状态等。
+            // PLAF 的缓存/种子短路只认指纹一致的格子；状态一变直接重测。
+            cell.contentFingerprint = Self.contentFingerprint(
+                for: item, messages: messages, messageIndex: messageIndex)
             if let old = cell.contentIdentity, old != incomingIdentity {
                 cell.hideContentForIncomingChange()
             }
@@ -1708,7 +1712,10 @@ extension CollectionViewMessageListV3 {
                     cell.contentKey = key
                 }
                 if let memo {
-                    cell.seedMeasuredHeight(memo, width: cvW)
+                    // [种子只当估高 12-19] 以前这里喂给 cell 的 seed 短路，
+                    // 高度会被当成实测直接返回。现在只写进 layout 的
+                    // precalc（首帧占位），最终高度必须由 cell 自测。
+                    layout.setPrecalcHeight(memo, at: indexPath.item)
                 }
                 // [T-ios-user-msg-truncate-seed-starve] DO NOT seed from precalc.
                 //
@@ -2135,7 +2142,8 @@ extension CollectionViewMessageListV3 {
                 case .assistantFooter: kind = .footer
                 default: kind = .other
                 }
-                rows.append(.init(index: i, messageId: item.messageId, kind: kind))
+                let isUser = msgs.first(where: { $0.id == item.messageId })?.role == .user
+                rows.append(.init(index: i, messageId: item.messageId, kind: kind, isUser: isUser))
             }
             let targets = Array(ChatBehaviorCore.remeasureTargets(
                 rows: rows,
@@ -3565,12 +3573,20 @@ extension CollectionViewMessageListV3 {
                     case .assistantFooter: kind = .footer
                     default: kind = .other
                     }
-                    tailRows.append(.init(index: i, messageId: item.messageId, kind: kind))
+                    let isUser = messages.first(where: { $0.id == item.messageId })?.role == .user
+                    tailRows.append(.init(index: i, messageId: item.messageId, kind: kind, isUser: isUser))
                 }
                 layout.tailRemeasureIndices = ChatBehaviorCore.remeasureTargets(
                     rows: tailRows,
                     activeMessageId: activeAssistantId,
                     liveMessageIds: tailLiveIds)
+                // [真实高度指纹 12-19] 每次快照刷新每行的内容指纹：
+                // cell 的缓存短路和这里读同一份，内容一变就必须重测。
+                for (i, item) in newItems.enumerated() {
+                    layout.setContentFingerprint(
+                        Self.contentFingerprint(for: item, messages: messages, messageIndex: messageIndex),
+                        at: i)
+                }
 
                 // [T-ios-first-block-footer-gap] Collapse the footer the moment
                 // a turn's FIRST block appears.
@@ -4829,6 +4845,48 @@ extension CollectionViewMessageListV3 {
         ///
         /// 返回的 `vertical` 是加在「已含文本视图 8pt insets 的测量值」上的；
         /// CT 分支的 textH 不含 insets，额外再补 8。
+
+        /// [真实高度指纹 12-19] 决定这一格「内容是否变了」的指纹。
+        /// 在 contentKey（文字长度 / 展开态 / 摘要文字）之外补上工具状态
+        /// （running → success 也会改写胶囊内容）和贴纸存在性；任一变化都
+        /// 不许走缓存短路，必须重新测量。
+        static func contentFingerprint(for item: MessageListItem,
+                                       messages: [ChatMessage],
+                                       messageIndex: [UUID: Int]) -> String {
+            let base = contentKey(for: item, messages: messages, messageIndex: messageIndex)
+            switch item {
+            case .assistantBlock(let mid, let bid):
+                var status = "n"
+                if let mi = messageIndex[mid], mi < messages.count,
+                   let b = messages[mi].blocks.first(where: { $0.id == bid }) {
+                    switch b.toolStatus {
+                    case .streaming: status = "s"
+                    case .running: status = "r"
+                    case .success: status = "ok"
+                    case .failed: status = "err"
+                    case .cancelled: status = "c"
+                    case nil: status = "n"
+                    }
+                }
+                return base + "|" + status
+            case .assistantTurnSummary(let mid, _):
+                let text = (messageIndex[mid].flatMap { $0 < messages.count ? messages[$0] : nil })?.turnSummary ?? ""
+                return base + "|" + String(text.count)
+            case .assistantFooter(let mid):
+                let m = messageIndex[mid].flatMap { $0 < messages.count ? messages[$0] : nil }
+                let flags = "\(m?.error != nil ? 1 : 0)\(m?.streamInterruptCount ?? 0)\(m?.isQueued == true ? 1 : 0)"
+                return base + "|" + flags
+            case .wholeMessage(let mid):
+                let m = messageIndex[mid].flatMap { $0 < messages.count ? messages[$0] : nil }
+                // 贴纸就在正文里（短码/表情），正文长度已经覆盖它；
+                // 这里再补附件张数和排队态——两者都会改气泡高度。
+                let extra = "\(m?.attachments.count ?? 0)|\(m?.inputAttachments.count ?? 0)|\(m?.isQueued == true ? 1 : 0)"
+                return base + "|" + extra
+            default:
+                return base
+            }
+        }
+
         static func assistantTextMetrics(containerWidth: CGFloat,
                                          content: String = "") -> (width: CGFloat, vertical: CGFloat, segmentExtra: CGFloat) {
             let display = AppearanceChatDisplay.parse(
@@ -4941,12 +4999,13 @@ extension CollectionViewMessageListV3 {
                         // 气泡上下各 8（共 16）或平铺上下各 4（共 8）；
                         // 多段正文再补每段的 padding 与段间 spacing。
                         // 以前一律 +12，气泡形态同样矮 12pt。
-                        return ChatRowMetricsCore.textBlockSeedHeight(
+                        // [一份高度账 12-19] 种子/估算/收尾都走同一个入口。
+                        return ChatRowMetricsCore.rowHeight(.textBlock(
                             textHeight: textH,
                             textInsets: ChatRowMetrics.textViewVerticalInsets,
                             bubbleVertical: textMetrics.vertical,
                             segmentExtra: textMetrics.segmentExtra,
-                            avatarFloor: ChatRowMetrics.assistantAvatarRowMinHeight)
+                            avatarFloor: ChatRowMetrics.assistantAvatarRowMinHeight))
                     }
                     return Self.estimateTextBlockHeight(block.content, width: width)
                 case .thinking:
@@ -4984,7 +5043,7 @@ extension CollectionViewMessageListV3 {
                 // proved the split: with 40 here, every real tool capsule corrected
                 // 40→36 (-4) mid-decel; the +4 growths that motivated 40 were actually
                 // collapsed THINKING blocks (handled above with headerH = 40).
-                case .readImageTool: return 36
+                case .readImageTool: return ChatRowMetricsCore.rowHeight(.toolCapsule(height: 36))
                 // [batch7][T-subagent-control-capsule] A real delegation card
                 // measures ~58pt (a two-line card with 12pt vertical padding
                 // per side); a control call is an ordinary 36pt capsule.
@@ -4994,7 +5053,8 @@ extension CollectionViewMessageListV3 {
                 case .info:
                     let lineCount = max(1, block.content.components(separatedBy: "\n").count)
                     return CGFloat(20 + lineCount * 16)
-                default: return 36  // Tool capsules (execute, browser, etc.): no wrapper pad
+                // Tool capsules (execute, browser, etc.): no wrapper pad
+                default: return ChatRowMetricsCore.rowHeight(.toolCapsule(height: 36))
                 }
             case .assistantToolGroup(_, let groupKey):
                 // [chat-ui] Header (~44) + visible capsules (36pt + 6 spacing).
@@ -5004,21 +5064,21 @@ extension CollectionViewMessageListV3 {
                 let visible = expanded ? memberCount : min(2, memberCount)
                 return 44 + CGFloat(visible) * 42
             case .assistantTurnSummary:
-                // [种子高度对齐实测] 从行常量推（图标 21 比 14pt 文字高），
-                // 不再写死 44。
+                // [一份高度账 12-19] ChatRowMetrics.turnSummaryHeight 本身就
+                // 走 Core 的同一算式（图标 21 + 上下 8 + 底 10），这里只引用它。
                 return ChatRowMetrics.turnSummaryHeight
             case .assistantFooter(let msgId):
                 // 通用估算不再写死 24：能看到的错误/用量就按真实值给，
                 // 看不见的继续/黄标由 Coordinator.footerEstimateHeight 覆盖。
                 guard let msg = messages.first(where: { $0.id == msgId }) else { return 0 }
-                return ChatBehaviorCore.footerHeightEstimate(
+                return ChatRowMetricsCore.rowHeight(.footer(
                     hasError: msg.error != nil,
                     hasResume: false,
                     hasRetryMarker: false,
-                    hasUsage: msg.streamInterruptCount > 0)
+                    hasUsage: msg.streamInterruptCount > 0))
             case .timeDivider:
                 // 胶囊本身 22pt + 上下各 6pt 内边距。
-                return 34
+                return ChatRowMetricsCore.rowHeight(.fixed(34))
             }
         }
 
@@ -6805,7 +6865,6 @@ extension CollectionViewMessageListV3 {
                 cv.layoutIfNeeded()
                 layout.suppressContentOffsetAdjustment = false
                 layout.deferSelfSizing = false
-                layout.clearDeferredHeights()
             }
             // 内容层已经按最终状态排版（不做 SwiftUI 动画），这里量到的就是
             // 最终高度；用这个值做格子动画，动画结束不会再有第二次跳动。
@@ -6843,8 +6902,7 @@ extension CollectionViewMessageListV3 {
             guard let layout = viewController?.messageListLayout,
                   let cv = viewController?.collectionView else { return }
 
-            let deferredCount = layout.deferredHeightCount
-            AppLogger(category: "Settle").debug("[Settle] BEGIN mode=\(scrollMode == .autoScrolling ? "auto" : "browse") nearBottom=\(nearBottom) offset=\(String(format: "%.1f", cv.contentOffset.y)) contentSize=\(String(format: "%.1f", cv.contentSize.height)) deferredHeights=\(deferredCount) hasPendingSnapshot=\(hasPendingSnapshot)")
+            AppLogger(category: "Settle").debug("[Settle] BEGIN mode=\(scrollMode == .autoScrolling ? "auto" : "browse") nearBottom=\(nearBottom) offset=\(String(format: "%.1f", cv.contentOffset.y)) contentSize=\(String(format: "%.1f", cv.contentSize.height)) hasPendingSnapshot=\(hasPendingSnapshot)")
 
             // Re-enable self-sizing so future layout passes use real heights.
             layout.deferSelfSizing = false
@@ -6878,9 +6936,9 @@ extension CollectionViewMessageListV3 {
                 Self.forEachMarkdownTextView(in: cell) { $0.consumeDeferredCorrectionIfNeeded() }
             }
 
+            // [真实高度当权威 12-19] 没有 deferredHeights 可 flush 了：
+            // 高度在测量那一刻就写进 cache，这里只把整表重排一次。
             isFlushing = true
-            layout.applyDeferredHeights()
-
             layout.suppressContentOffsetAdjustment = true
             layout.invalidateLayout()
             layout.suppressContentOffsetAdjustment = false

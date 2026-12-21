@@ -227,7 +227,43 @@ struct AuditIsolationTests {
         checkEq("rm .env 仍放行", kind(ShellCommandPolicy.evaluate("rm .env")), .allow)
         checkEq("chmod .env 仍放行", kind(ShellCommandPolicy.evaluate("chmod 600 .env")), .allow)
         checkEq("chmod id_rsa 仍放行", kind(ShellCommandPolicy.evaluate("chmod 600 ~/.ssh/id_rsa")), .allow)
+        // [一起听 1127 打回] 一起听数据目录的删改：先问，她点头才跑
+        checkEq("rm 一起听数据 → ask", kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/together/state.json")), .ask)
+        checkEq("改写一起听数据 → ask", kind(ShellCommandPolicy.evaluate("echo x > /var/minis/shared/together/state.json")), .ask)
+        checkEq("mv 一起听曲库 → ask", kind(ShellCommandPolicy.evaluate("mv /var/minis/shared/music/a.mp3 /tmp/a.mp3")), .ask)
+        checkEq("一起听目录不带写动作 → allow", kind(ShellCommandPolicy.evaluate("ls /var/minis/shared/together/")), .allow)
+        // [1131 打回 2] 旁路：cp 覆盖、find -delete、dd、install、ln -sf、
+        // cd 进目录后删相对路径，全都要先问
+        checkEq("cp 覆盖一起听数据 → ask",
+                kind(ShellCommandPolicy.evaluate("cp /tmp/state.json /var/minis/shared/together/state.json")), .ask)
+        checkEq("find -delete → ask",
+                kind(ShellCommandPolicy.evaluate("find /var/minis/shared/music -name '*.mp3' -delete")), .ask)
+        checkEq("dd 写一起听数据 → ask",
+                kind(ShellCommandPolicy.evaluate("dd if=/tmp/x of=/var/minis/shared/together/state.json")), .ask)
+        checkEq("install 覆盖 → ask",
+                kind(ShellCommandPolicy.evaluate("install -m 644 /tmp/x /var/minis/shared/together/state.json")), .ask)
+        checkEq("ln -sf 覆盖 → ask",
+                kind(ShellCommandPolicy.evaluate("ln -sf /tmp/x /var/minis/shared/together/state.json")), .ask)
+        checkEq("cd 进目录后删相对路径 → ask",
+                kind(ShellCommandPolicy.evaluate("cd /var/minis/shared/together && rm state.json")), .ask)
+        checkEq("只读一起听数据仍放行",
+                kind(ShellCommandPolicy.evaluate("cat /var/minis/shared/together/state.json")), .allow)
+        checkEq("fd -X 被拦", kind(ShellCommandPolicy.evaluate("fd -X cat .env")), .deny)
+        checkEq("fd --exec-batch 被拦", kind(ShellCommandPolicy.evaluate("fd --exec-batch cat .env")), .deny)
+        // [1127 打回 6] fd 的执行开关和 find 一样拦
+        checkEq("fd --exec 被拦", kind(ShellCommandPolicy.evaluate("fd --exec cat .env")), .deny)
+        checkEq("fd -x 被拦", kind(ShellCommandPolicy.evaluate("fd -x cat .env")), .deny)
+        checkEq("fd 纯列举放行", kind(ShellCommandPolicy.evaluate("fd .json /var/minis/shared/together")), .allow)
+
         checkEq("普通命令仍放行", kind(ShellCommandPolicy.evaluate("echo done")), .allow)
+        // [一起听全修 12-20] 列目录被拦的误报：通配符列名单不是读密钥
+        checkEq("ls 通配列目录仍放行", kind(ShellCommandPolicy.evaluate("ls /var/minis/shared/together/*")), .allow)
+        checkEq("ls -la 列目录仍放行", kind(ShellCommandPolicy.evaluate("ls -la /var/minis/offloads/tools/*")), .allow)
+        checkEq("find 列文件名仍放行", kind(ShellCommandPolicy.evaluate("find /var/minis/shared/together -name '*.lrc'")), .allow)
+        checkEq("find 通配仍放行", kind(ShellCommandPolicy.evaluate("find /proc -name '*.conf' 2>/dev/null")), .allow)
+        checkEq("find -exec 还是拦", kind(ShellCommandPolicy.evaluate("find /tmp -name .env -exec cat {} \\;")), .deny)
+        checkEq("find -delete 不算列目录（落到危险检查）", kind(ShellCommandPolicy.evaluate("find /var/minis/workspace -delete")), .allow)
+
         checkEq("ls 仍放行", kind(ShellCommandPolicy.evaluate("ls -la")), .allow)
         checkEq("解释器无密钥名仍放行", kind(ShellCommandPolicy.evaluate(#"python3 -c "import os; print(os.environ)""#)), .allow)
         // [P2] 样板文件不是密钥

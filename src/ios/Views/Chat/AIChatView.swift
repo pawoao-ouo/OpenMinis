@@ -426,11 +426,10 @@ struct AIChatView: View {
     /// 一起听胶囊占的高度：只一处定义，见 TogetherMiniBar.stackHeight（48 胶囊 + 2 间距）。
     private var showTogetherBar: Bool {
         // [T-together-capsule-only 11-10] 常驻小胶囊开关由 TogetherState.showMiniBar 控制。
-        // 开关原来挂在「一起听」面板顶栏,面板整块删了,现在搬进加号小抽屉。
-        // 开启时只在播放时显示（暂停不显示）；关闭时永远不显示。
-        // 以前是"有歌就留着"，现在改成交互需求。
+        // [一起听全修 12-20] 暂停常驻不消失（借 Spotify mini player）：只要
+        // 有歌（播放器装着或 state 里记着）就挂着，播放键常驻。关闭时永远不显示。
         guard togetherHub.state.showMiniBar else { return false }
-        return togetherPlayer.isPlaying
+        return togetherPlayer.isPlaying || togetherPlayer.isActive || togetherHub.state.track != nil
     }
 
     private var togetherBarInset: CGFloat {
@@ -5002,7 +5001,6 @@ struct AIChatView: View {
             onSetMiniBar: { enabled in
                 // [T-together-capsule-only 11-10] 常驻小胶囊开关从「一起听」面板搬
                 // 到加号抽屉。写入路径和原来那颗键一模一样,状态仍然只存一处。
-                TogetherHaptics.select()
                 TogetherStore.shared.mutate(by: .user, event: "setMiniBar") { state in
                     state.showMiniBar = enabled
                 }

@@ -66,25 +66,25 @@ enum SoulEditingManual {
 
     ## TOGETHER (一起听) — a shared music player
 
-    One state file, `/var/minis/shared/together/state.json`; both the agent and the app panel
-    write it, so a change shows up on the other side within a couple of seconds.
-    All through the `together` command:
+    One state file, `/var/minis/shared/together/state.json`; the app panel and you both write it.
+    You drive it ONLY through the native tools (no shell needed):
 
-    · Read state: `together now` (a sentence about what is playing — not a field dump),
-      `together status`, `together events --limit 30`, `together history`.
-    · Play: `together play <trackId> [--at 秒]` / `pause` / `resume` / `seek <秒>` /
-      `handoff [user|ai]` (passes the remote). `together lib` lists the library;
-      `together lib add <id> <path> <title>` and `together lib rm <id>` manage it.
-    · Leave a line at a second: `together note <秒> <话>` — it surfaces only when playback
-      reaches that second, not before. `together loopline <trackId> <话>` sets the looping
-      line for a song with no lyrics. `together mood <词> [--intensity 1-5]` is a state tag
-      shown in the panel. `together reply <话>` speaks now (3 a day, hard cap — the command
-      refuses the 4th). `together radio <trackId> --why <理由>` chooses a song unprompted;
-      the reason is stored so it is still known next turn why it played.
-    · Playlists: `together playlist new <名> | add <id> <trackId> | rename <id> <名> | rm <id>`.
-    · Fetching songs/lyrics is `together-fetch`: `search`, `import <file>`, `lyrics <id>`.
-      Lyrics come with timestamps; if a song has none, write a loopline instead of inventing
-      lyrics. Never make up song titles that do not exist in `together lib`.
+    · `together_lib` — list the library (id / title / artist / has lyrics). Get trackIds here; never invent ids.
+    · `together_play` (trackId, optional position/queue) — play a track. Only report "playing" if
+      the tool result says so.
+    · `together_pause` / `together_resume` — stop / continue. A paused state is not a lock:
+      an explicit resume is as valid as the user pressing play.
+    · `together_next` / `together_prev` / `together_seek` — skip / skip back / seek to seconds.
+    · `together_mode` — shuffle on/off; repeat off|one|all.
+    · `together_queue` — get / set (JSON array of ids) / remove / clear.
+    · The app shows the same state on its own; do not `cat state.json` to check what played —
+      the tool results tell you. If you must read the file, read it, don't edit it.
+
+    Fetching songs/lyrics: ask the user to import audio files in the app (song picker).
+    Lyrics placed beside the audio file as `<name>.lrc` are picked up automatically.
+
+    Leaving a line for a second (notes/looplines), playlists, moods and resonance are app-side
+    features with their own buttons — do not route them through the shell.
 
     Scheduled tasks (`minis-scheduled`) are documented in the main system prompt already —
     do not duplicate them here.

@@ -55,6 +55,9 @@ struct TogetherMiniBar: View {
     private let capsuleWidth: CGFloat = 242
     private let capsuleHeight: CGFloat = 48
 
+    /// 当前一起听的人设口径（刻字 / 共振 / 喜欢 / 心情按人设分）。
+    private var persona: String { sessionPersonaId ?? envPersonaId ?? TogetherState.defaultPersona }
+
     var body: some View {
         GeometryReader { geo in
             let totalW = geo.size.width
@@ -72,7 +75,7 @@ struct TogetherMiniBar: View {
             let curOffsetY: CGFloat = isDocked ? (dockYOffset + dockDragY) : 0
 
             let currentWidth: CGFloat = isDocked ? 58 : capsuleWidth
-            let currentHeight: CGFloat = isDocked ? 40 : capsuleHeight
+            let currentHeight: CGFloat = isDocked ? 44 : capsuleHeight
 
             ZStack {
                 ghostPreview(totalWidth: totalW)
@@ -101,6 +104,7 @@ struct TogetherMiniBar: View {
         }
         .onAppear { loadLyrics() }
         .onChange(of: player.track?.id) { _ in loadLyrics() }
+        .onChange(of: hub.library) { _ in loadLyrics() }
     }
 
     private func morphingCapsule(width: CGFloat, height: CGFloat, isDocked: Bool) -> some View {
@@ -152,7 +156,6 @@ struct TogetherMiniBar: View {
         )
         .contentShape(Rectangle())
         .onTapGesture {
-            TogetherHaptics.select()
             if isDocked {
                 withAnimation(TogetherCurve.springPhysics) {
                     dockSide = nil
@@ -211,7 +214,6 @@ struct TogetherMiniBar: View {
                 if let side = dockSide {
                     let totalX = val.translation.width
                     if (side == .left && totalX > 35) || (side == .right && totalX < -35) {
-                        TogetherHaptics.select()
                         withAnimation(TogetherCurve.springPhysics) {
                             dockSide = nil
                             dockDragX = 0
@@ -220,7 +222,7 @@ struct TogetherMiniBar: View {
                         }
                     } else {
                         withAnimation(TogetherCurve.springPhysics) {
-                            dockYOffset = max(-450, min(0, dockYOffset + val.translation.height))
+                            dockYOffset = max(-18, min(0, dockYOffset + val.translation.height))
                             dockDragX = 0
                             dockDragY = 0
                         }
@@ -239,13 +241,11 @@ struct TogetherMiniBar: View {
                     let crossedLeftEdgeZone = releaseCenterX < 70 || predictedCenterX < 70
                     let crossedRightEdgeZone = releaseCenterX > totalWidth - 70 || predictedCenterX > totalWidth - 70
                     if w < -45 || v < -80 || crossedLeftEdgeZone {
-                        TogetherHaptics.select()
                         withAnimation(TogetherCurve.springPhysics) {
                             dockSide = .left
                             pillDragX = 0
                         }
                     } else if w > 45 || v > 80 || crossedRightEdgeZone {
-                        TogetherHaptics.select()
                         withAnimation(TogetherCurve.springPhysics) {
                             dockSide = .right
                             pillDragX = 0
@@ -350,7 +350,6 @@ struct TogetherMiniBar: View {
             TogetherEQLed(barCount: 3, active: player.isPlaying)
 
             Button {
-                TogetherHaptics.tap()
                 player.userToggle()
             } label: {
                 ZStack {
@@ -358,14 +357,15 @@ struct TogetherMiniBar: View {
                         .fill(TogetherSpec.glass(1))
                         .overlay(Circle().strokeBorder(TogetherSpec.ink(0.08), lineWidth: 1))
                         .shadow(color: .black.opacity(0.06), radius: 3, x: 0, y: 2)
+                        .frame(width: 30, height: 30)
                     Image(systemName: player.showsPauseControl ? "pause.fill" : "play.fill")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(ChatFont.font(12, weight: .semibold))
                         .foregroundStyle(TogetherSpec.charcoal)
                 }
-                .frame(width: 30, height: 30)
-                .contentShape(Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TogetherPressStyle())
             .accessibilityLabel(player.showsPauseControl ? TogetherCopy.a11yPause : TogetherCopy.a11yPlay)
         }
         .padding(.horizontal, 10)
@@ -377,41 +377,39 @@ struct TogetherMiniBar: View {
     private var marqueeBlock: some View {
         VStack(alignment: .leading, spacing: 1.5) {
             TogetherCapsuleMarqueeTitle(
-                title: player.track?.title ?? TogetherCopy.title,
+                title: capsuleTitle,
                 isDragging: isDraggingCapsule
             )
-            Text(subtitle)
-                .font(ChatFont.font(11.5, weight: .medium))
-                .tracking(0.2)
-                .foregroundStyle(TogetherSpec.charcoal.opacity(0.85))
-                .lineLimit(1)
+            TogetherCapsuleMarqueeTitle(
+                title: subtitle,
+                isDragging: isDraggingCapsule,
+                fontSize: 11.5,
+                italic: false,
+                weight: .medium,
+                serif: false,
+                lineHeight: 16,
+                textColor: TogetherSpec.charcoal.opacity(0.85)
+            )
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .mask(
-            LinearGradient(
-                stops: [
-                    .init(color: .black, location: 0),
-                    .init(color: .black, location: 0.90),
-                    .init(color: .clear, location: 1)
-                ],
-                startPoint: .leading,
-                endPoint: .trailing
-            )
-        )
+    }
+
+    /// 冷启动还没装回播放器时，曲名先从 state 里取（暂停也要看得见）。
+    private var capsuleTitle: String {
+        let t = player.track?.title ?? hub.state.track?.title ?? ""
+        return t.isEmpty ? TogetherCopy.title : t
     }
 
     private var subtitle: String {
-        if let lyr = lyrics, lyr.timed,
-           let line = lyr.line(at: player.currentTime)?.text,
-           !line.trimmingCharacters(in: .whitespaces).isEmpty {
+        if let lyr = lyrics, let line = lyr.displayLine(at: player.currentTime) {
             return line
         }
-        if let id = player.track?.id, let loop = hub.state.loopLines[id],
+        if let id = player.track?.id, let loop = hub.state.loopLine(trackId: id, for: persona),
            !loop.trimmingCharacters(in: .whitespaces).isEmpty {
             return loop
         }
-        let artist = player.track?.artist ?? ""
-        return artist.isEmpty ? TogetherCopy.title : artist
+        // 没词就退回歌名（四处口径统一），不拿歌手顶替。
+        return capsuleTitle
     }
 
     private var progressRatio: CGFloat {
@@ -420,7 +418,10 @@ struct TogetherMiniBar: View {
     }
 
     private func loadLyrics() {
-        lyrics = player.track.flatMap { TogetherStore.shared.lyrics(for: $0) }
+        guard let id = player.track?.id else { lyrics = nil; return }
+        // 歌先进库、词后到：以曲库里最新登记的那份为准，不用播放器的旧快照。
+        let track = hub.library.track(id: id) ?? player.track
+        lyrics = track.flatMap { TogetherStore.shared.lyrics(for: $0) }
     }
 }
 
@@ -442,6 +443,14 @@ private struct TogetherMarqueeTextWidthKey: PreferenceKey {
 private struct TogetherCapsuleMarqueeTitle: View {
     let title: String
     let isDragging: Bool
+    // [1131 打回 6] 副行也用它：放不下就横向慢滚，整句一定看得见，
+    // 不再靠缩字号把字缩到看不清、也不是截断。
+    var fontSize: CGFloat = 14.5
+    var italic: Bool = true
+    var weight: Font.Weight = .semibold
+    var serif: Bool = true
+    var lineHeight: CGFloat = 20
+    var textColor: Color? = nil
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var textWidth: CGFloat = 0
@@ -491,16 +500,16 @@ private struct TogetherCapsuleMarqueeTitle: View {
                 syncMarquee()
             }
         }
-        .frame(height: 20, alignment: .leading)
+        .frame(height: lineHeight, alignment: .leading)
         .clipped()
     }
 
     private var marqueeLabel: some View {
         Text(title)
-            .font(ChatFont.font(14.5, weight: .semibold, design: .serif))
-            .italic()
+            .font(ChatFont.font(fontSize, weight: weight, design: serif ? .serif : .default))
+            .italic(italic)
             .tracking(0.3)
-            .foregroundStyle(TogetherSpec.charcoal)
+            .foregroundStyle(textColor ?? TogetherSpec.charcoal)
             .lineLimit(1)
             .fixedSize()
             .background(
@@ -795,19 +804,11 @@ struct TogetherDeckView: View {
     @State private var whisperOpacity: Double = 1.0
     @State private var avatarScale: CGFloat = 1.0
 
-    private let whispers: [String] = [
-        "在听呢，手一直给你牵着。",
-        "刚才这句词我也很喜欢。",
-        "靠在我怀里慢慢听，别想别的。",
-        "这首的前奏很舒服吧？",
-        "心跳同频中 · 别光戳我，看歌词。",
-        "温度刚好，窝着别乱动。",
-        "今天想听多久，我都陪你挂机。",
-        "不许摘耳机。我在呢。"
-    ]
+    private let whispers: [String] = TogetherCopy.whisper
 
     private var state: TogetherState { hub.state }
     private var aiName: String { ChatAddressing.assistant(sessionPersonaId: sessionPersonaId) }
+    private var persona: String { sessionPersonaId ?? TogetherState.defaultPersona }
 
     var body: some View {
         VStack(spacing: 10) {
@@ -818,7 +819,7 @@ struct TogetherDeckView: View {
             resonanceDock
         }
         .padding(EdgeInsets(top: 16, leading: 18, bottom: 14, trailing: 18))
-        .frame(width: 360)
+        .frame(maxWidth: .infinity)
         .background {
             ZStack {
                 TogetherBackdrop()
@@ -842,6 +843,7 @@ struct TogetherDeckView: View {
             clearScrubState()
             loadLyrics()
         }
+        .onChange(of: hub.library) { _ in loadLyrics() }
         .onDisappear { clearScrubState() }
     }
 
@@ -897,7 +899,7 @@ struct TogetherDeckView: View {
                 .frame(width: 3.5, height: 3.5)
                 .opacity(dotPulse ? 1 : 0.3)
                 .scaleEffect(dotPulse ? 1.3 : 0.8)
-            Text("TOGETHER")
+            Text(TogetherCopy.togetherBadge)
                 .font(ChatFont.font(8.5, design: .monospaced))
                 .tracking(0.6)
                 .foregroundStyle(TogetherSpec.charcoal)
@@ -915,7 +917,6 @@ struct TogetherDeckView: View {
     /// 和线条键同规格的一颗,给需要字形表达的入口用(展开整页)
     private func deckGlyphButton(symbol: String, label: String, action: @escaping () -> Void) -> some View {
         Button {
-            TogetherHaptics.select()
             action()
         } label: {
             ZStack {
@@ -924,20 +925,21 @@ struct TogetherDeckView: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(TogetherSpec.ink(0.06), lineWidth: 1)
                 Image(systemName: symbol)
-                    .font(.system(size: 12, weight: .medium))
+                    .font(ChatFont.font(12, weight: .medium))
                     .foregroundStyle(TogetherSpec.sub)
             }
             .frame(width: 28, height: 28)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TogetherPressStyle())
+        .frame(width: 44, height: 44)
+        .contentShape(Rectangle())
         .accessibilityLabel(label)
     }
 
     /// .icon-btn 28×28 / r8 / 1px 描边 / 13pt 线稿
     private func deckIconButton(lines: Int, label: String, action: @escaping () -> Void) -> some View {
         Button {
-            TogetherHaptics.select()
             action()
         } label: {
             ZStack {
@@ -956,7 +958,9 @@ struct TogetherDeckView: View {
             .frame(width: 28, height: 28)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TogetherPressStyle())
+        .frame(width: 44, height: 44)
+        .contentShape(Rectangle())
         .accessibilityLabel(label)
     }
 
@@ -964,7 +968,6 @@ struct TogetherDeckView: View {
 
     private var lyricBox: some View {
         Button {
-            TogetherHaptics.select()
             onOpenCurtain()
         } label: {
             VStack(alignment: .leading, spacing: 0) {
@@ -976,10 +979,12 @@ struct TogetherDeckView: View {
                         .lineSpacing(4)
                         .foregroundStyle(TogetherSpec.charcoal)
                         .multilineTextAlignment(.leading)
+                        .minimumScaleFactor(0.62)
+                        .lineLimit(3)
                         .fixedSize(horizontal: false, vertical: true)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     Image(systemName: "chevron.up")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(ChatFont.font(11, weight: .semibold))
                         .foregroundStyle(TogetherSpec.sub)
                         .opacity(0.3)
                         .padding(.top, 4)
@@ -1019,33 +1024,29 @@ struct TogetherDeckView: View {
             )
             .shadow(color: .black.opacity(0.02), radius: 4, x: 0, y: 2)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TogetherPressStyle())
         .accessibilityLabel(currentLyricText)
         .accessibilityHint(TogetherCopy.a11yOpenLyrics)
     }
 
     private var currentLyricText: String {
-        if let lyr = lyrics, lyr.timed,
-           let line = lyr.line(at: player.currentTime)?.text,
-           !line.trimmingCharacters(in: .whitespaces).isEmpty {
+        if let lyr = lyrics, let line = lyr.displayLine(at: player.currentTime) {
             return "“\(line)”"
         }
-        if let id = player.track?.id, let loop = state.loopLines[id],
-           !loop.trimmingCharacters(in: .whitespaces).isEmpty {
+        if let id = player.track?.id, let loop = state.loopLine(trackId: id, for: persona),
+           !loop.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "“\(loop)”"
         }
+        if let title = player.track?.title, !title.isEmpty { return title }
         return TogetherCopy.noLyrics
     }
 
     private var subLyricText: String? {
         if let lyr = lyrics, lyr.timed {
-            let idx = lyr.index(at: player.currentTime)
-            if idx >= 0, let next = lyr.nextLine(after: idx) {
-                return next.text
-            }
-            return nil
+            return lyr.nextLine(at: player.currentTime)
         }
-        if let id = player.track?.id, state.loopLines[id] != nil {
+        if lyrics == nil, let id = player.track?.id,
+           state.loopLine(trackId: id, for: persona) != nil {
             return TogetherCopy.noLyricsHint
         }
         return nil
@@ -1074,7 +1075,7 @@ struct TogetherDeckView: View {
                         .scaleEffect(thumbVisible ? 1 : 0.01)
                         .animation(.easeInOut(duration: 0.15), value: thumbVisible)
                 }
-                .frame(height: 16)
+                .frame(height: 44)
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 0)
@@ -1154,7 +1155,8 @@ struct TogetherDeckView: View {
                 .accessibilityLabel(TogetherCopy.progressLabel)
                 .accessibilityValue("\(togetherMMSS(displayTime)) / \(togetherMMSS(player.duration))")
             }
-            .frame(height: 16)
+            .frame(height: 44)
+            .contentShape(Rectangle())
 
             HStack {
                 Text(togetherMMSS(displayTime))
@@ -1198,7 +1200,6 @@ struct TogetherDeckView: View {
         player.seek(to: target)
         TogetherStore.shared.seek(to: target, by: .user)
         hub.refreshNow()
-        TogetherHaptics.tap()
         thumbVisible = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { thumbVisible = false }
     }
@@ -1208,23 +1209,21 @@ struct TogetherDeckView: View {
     private var controlsRow: some View {
         HStack(spacing: 24) {
             Button {
-                TogetherHaptics.select()
                 clearScrubState()
                 player.previousTrack()
                 hub.refreshNow()
             } label: {
                 Image(systemName: "backward.fill")
-                    .font(.system(size: 16))
+                    .font(ChatFont.font(16))
                     .foregroundStyle(TogetherSpec.charcoal)
                     .opacity(0.65)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TogetherPressStyle())
             .accessibilityLabel(TogetherCopy.a11yPrevious)
 
             Button {
-                TogetherHaptics.tap()
                 player.userToggle()
                 hub.refreshNow()
             } label: {
@@ -1234,7 +1233,7 @@ struct TogetherDeckView: View {
                         .frame(width: 44, height: 44)
                         .shadow(color: .black.opacity(0.16), radius: 9, x: 0, y: 6)
                     Image(systemName: player.showsPauseControl ? "pause.fill" : "play.fill")
-                        .font(.system(size: 17))
+                        .font(ChatFont.font(17))
                         // 底色是 charcoal(= textMain),深色主题下它是近白,
                         // 所以字取卡片面 —— 两套主题都跟变量走,不再压纯白。
                         .foregroundStyle(TogetherSpec.cardSurface)
@@ -1242,23 +1241,22 @@ struct TogetherDeckView: View {
                 .frame(width: 44, height: 44)
                 .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TogetherPressStyle())
             .accessibilityLabel(player.showsPauseControl ? TogetherCopy.a11yPause : TogetherCopy.a11yPlay)
 
             Button {
-                TogetherHaptics.select()
                 clearScrubState()
                 player.nextTrack()
                 hub.refreshNow()
             } label: {
                 Image(systemName: "forward.fill")
-                    .font(.system(size: 16))
+                    .font(ChatFont.font(16))
                     .foregroundStyle(TogetherSpec.charcoal)
                     .opacity(0.65)
-                    .frame(width: 32, height: 32)
+                    .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TogetherPressStyle())
             .accessibilityLabel(TogetherCopy.a11yNext)
         }
         .frame(maxWidth: .infinity)
@@ -1268,19 +1266,19 @@ struct TogetherDeckView: View {
 
     private var resonanceDock: some View {
         Button {
-            TogetherHaptics.tap()
+            // 真的写一条共振：按人设落盘，对方也看得见这一次心动；
+            // 不是本地假动画。
+            let next = (whisperIndex + 1) % whispers.count
+            whisperIndex = next
+            TogetherStore.shared.triggerResonance(from: .user, whisper: whispers[next], personaId: persona)
             withAnimation(.easeOut(duration: 0.15)) {
                 whisperOpacity = 0.2
                 avatarScale = 1.15
             }
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-                whisperIndex = (whisperIndex + 1) % whispers.count
-                withAnimation(.easeIn(duration: 0.2)) {
-                    whisperOpacity = 1.0
-                    avatarScale = 1.0
-                }
+            withAnimation(.easeIn(duration: 0.25).delay(0.12)) {
+                whisperOpacity = 1.0
+                avatarScale = 1.0
             }
-            hub.refreshNow()
         } label: {
             HStack(spacing: 0) {
                 HStack(spacing: 8) {
@@ -1296,7 +1294,7 @@ struct TogetherDeckView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .clipped()
 
-                Text("RESONANCE")
+                Text(TogetherCopy.resonanceBadge)
                     .font(ChatFont.font(8, design: .monospaced))
                     .tracking(0.8)
                     .foregroundStyle(TogetherSpec.muted)
@@ -1310,6 +1308,8 @@ struct TogetherDeckView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(TogetherSpec.glass(0.7))
@@ -1319,7 +1319,7 @@ struct TogetherDeckView: View {
                     .strokeBorder(TogetherSpec.ink(0.06), lineWidth: 1)
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TogetherPressStyle())
         .accessibilityLabel(dockLine)
     }
 
@@ -1352,7 +1352,8 @@ struct TogetherDeckView: View {
         guard let trackId = player.track?.id else { return nil }
         let cur = player.currentTime
         // 查找当前曲目里在当前秒数（允许往前找最近10秒内）的最新留言
-        return state.notes
+        // [1127 打回 4] 只看当前人设的刻字，别的人设留的不许顶着当前人设名显示。
+        return state.notes(for: persona)
             .filter { $0.trackId == trackId && $0.at <= cur && (cur - $0.at) <= 10 }
             .sorted { $0.at > $1.at }
             .first
@@ -1366,7 +1367,7 @@ struct TogetherDeckView: View {
             return "\(author) [\(mmss)]：\(note.text)"
         }
         // 2. 其次展示双人/人设心动共振私语
-        if let whisper = state.resonance?.whisper,
+        if let whisper = state.resonance(for: persona)?.whisper,
            !whisper.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return "\(aiName)：\(whisper)"
         }
@@ -1379,7 +1380,8 @@ struct TogetherDeckView: View {
     }
 
     private var driverLineText: String? {
-        let mood = state.me.presence.mood?.word.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        // [1127 打回 4] 心情按人设读：别的人设的心情词不显示在当前人设头上。
+        let mood = state.mood(for: persona)?.word.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let by = state.playback.by
         let driverText: String? = by == TogetherActor.ai.rawValue ? TogetherCopy.driving(aiName)
             : by == TogetherActor.user.rawValue ? TogetherCopy.youDriving : nil
@@ -1389,10 +1391,137 @@ struct TogetherDeckView: View {
     }
 
     private func loadLyrics() {
-        lyrics = player.track.flatMap { TogetherStore.shared.lyrics(for: $0) }
+        guard let id = player.track?.id else { lyrics = nil; return }
+        let track = hub.library.track(id: id) ?? player.track
+        lyrics = track.flatMap { TogetherStore.shared.lyrics(for: $0) }
     }
 }
 // MARK: - Lyric drawer (82vh 固定抽屉，不可拖动)
+
+/// [一起听全修 12-20] 四处共用的歌词列表（抽屉 / 整页 / 整页内嵌）。
+/// 规则同一份：有时间轴按 Apple Music 分级（当前 100% / 邻行 60% / 远行 30%）、
+/// 自动滚跟随；手动滚了就停跟随，右下角出现轻小「回到当前句」胶囊（浅色，不用黑）。
+/// 没时间轴：整份静态显示、不滚、没有当前句。点行不跳转、长按不刻字（她删过）。
+struct TogetherLyricsList: View {
+    let lyrics: TogetherLyrics?
+    let position: Double
+    /// 打开时先定位到当前句（抽屉 / 整页要）
+    var autoLocateOnAppear: Bool = true
+    var emptyText: String = TogetherCopy.noLyrics
+    var loopLine: String? = nil
+
+    @State private var followPaused = false
+
+    private enum LineLevel { case current, neighbor, distant }
+
+    private var timedLines: [TogetherLyricLine]? {
+        guard let lyr = lyrics, lyr.timed, !lyr.displayableLines.isEmpty else { return nil }
+        return lyr.lines
+    }
+
+    private var staticLines: [TogetherLyricLine] {
+        guard let lyr = lyrics, !lyr.timed else { return [] }
+        return lyr.displayableLines
+    }
+
+    private var currentIndex: Int {
+        guard let lyr = lyrics, lyr.timed else { return -1 }
+        return lyr.index(at: position)
+    }
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if let lines = timedLines {
+                            ForEach(lines.indices, id: \.self) { idx in
+                                lineView(text: lines[idx].text,
+                                         level: grade(idx, current: currentIndex))
+                                    .id(idx)
+                            }
+                        } else if !staticLines.isEmpty {
+                            ForEach(staticLines.indices, id: \.self) { idx in
+                                lineView(text: staticLines[idx].text, level: .current)
+                            }
+                        } else {
+                            lineView(text: emptyText, level: .current)
+                            if let loop = loopLine, !loop.isEmpty {
+                                lineView(text: "“\(loop)”", level: .neighbor)
+                            }
+                        }
+                    }
+                    .padding(.top, 24)
+                    .padding(.bottom, 88)
+                }
+                // 删掉上下渐隐遮罩：半截字是她明令禁止的。
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 6).onChanged { _ in
+                        if timedLines != nil, !followPaused { followPaused = true }
+                    }
+                )
+                .onChange(of: currentIndex) { idx in
+                    guard !followPaused, idx >= 0 else { return }
+                    withAnimation(.easeInOut(duration: 0.35)) { proxy.scrollTo(idx, anchor: .center) }
+                }
+                .onChange(of: lyrics?.trackId) { _ in
+                    followPaused = false
+                    if autoLocateOnAppear, currentIndex >= 0 {
+                        DispatchQueue.main.async { proxy.scrollTo(currentIndex, anchor: .center) }
+                    }
+                }
+                .onAppear {
+                    if autoLocateOnAppear, currentIndex >= 0 {
+                        DispatchQueue.main.async { proxy.scrollTo(currentIndex, anchor: .center) }
+                    }
+                }
+
+                if followPaused, timedLines != nil, currentIndex >= 0 {
+                    Button {
+                        followPaused = false
+                        withAnimation(.easeInOut(duration: 0.35)) {
+                            proxy.scrollTo(currentIndex, anchor: .center)
+                        }
+                    } label: {
+                        Text(TogetherCopy.followNow)
+                            .font(ChatFont.font(11, weight: .medium))
+                            .foregroundStyle(TogetherSpec.charcoal)
+                            .padding(.horizontal, 14)
+                            .padding(.vertical, 10)
+                            .background(Capsule().fill(TogetherSpec.glass(0.92)))
+                            .overlay(Capsule().strokeBorder(TogetherSpec.ink(0.08), lineWidth: 0.8))
+                            .shadow(color: .black.opacity(0.06), radius: 8, x: 0, y: 3)
+                            .frame(minHeight: 44)
+                    }
+                    .buttonStyle(TogetherPressStyle())
+                    .padding(.bottom, 8)
+                    .accessibilityLabel(TogetherCopy.followNow)
+                }
+            }
+        }
+    }
+
+    private func grade(_ idx: Int, current: Int) -> LineLevel {
+        guard current >= 0 else { return .distant }
+        if idx == current { return .current }
+        if abs(idx - current) == 1 { return .neighbor }
+        return .distant
+    }
+
+    /// 当前行只变颜色/字重，不跳字号（防重排抖动）。
+    private func lineView(text: String, level: LineLevel) -> some View {
+        Text(text)
+            .font(ChatFont.font(20, weight: level == .current ? .medium : .regular, design: .serif))
+            .italic(level == .current)
+            .tracking(0.4)
+            .lineSpacing(6)
+            .foregroundStyle(level == .current ? TogetherSpec.charcoal : TogetherSpec.muted)
+            .opacity(level == .current ? 1 : (level == .neighbor ? 0.6 : 0.3))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.vertical, 10)
+            .animation(.easeInOut(duration: 0.35), value: String(describing: level))
+    }
+}
 
 struct TogetherLyricDrawer: View {
     @Binding var isPresented: Bool
@@ -1404,16 +1533,8 @@ struct TogetherLyricDrawer: View {
     @ObservedObject private var studio = AppearanceStudio.shared
 
     @State private var lyrics: TogetherLyrics?
-    @State private var followPaused = false
 
-    private var timedLines: [TogetherLyricLine]? {
-        guard let lyr = lyrics, lyr.timed, !lyr.lines.isEmpty else { return nil }
-        return lyr.lines
-    }
-
-    private var currentIndex: Int {
-        lyrics?.index(at: player.currentTime) ?? -1
-    }
+    private var persona: String { sessionPersonaId ?? TogetherState.defaultPersona }
 
     private var curtainArtist: String {
         let artist = player.track?.artist ?? ""
@@ -1427,7 +1548,10 @@ struct TogetherLyricDrawer: View {
                 .fill(TogetherSpec.ink(0.06))
                 .frame(height: 1)
                 .padding(.bottom, 0)
-            scrollArea
+            TogetherLyricsList(lyrics: lyrics,
+                               position: player.currentTime,
+                               emptyText: emptyLyricFallback,
+                               loopLine: loopLine)
         }
         .padding(EdgeInsets(top: 24, leading: 24, bottom: 40, trailing: 24))
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -1454,6 +1578,7 @@ struct TogetherLyricDrawer: View {
         .shadow(color: .black.opacity(0.12), radius: 30, x: 0, y: -20)
         .onAppear { loadLyrics() }
         .onChange(of: player.track?.id) { _ in loadLyrics() }
+        .onChange(of: hub.library) { _ in loadLyrics() }
     }
 
     private var header: some View {
@@ -1473,98 +1598,41 @@ struct TogetherLyricDrawer: View {
             }
             Spacer(minLength: 12)
             Button {
-                TogetherHaptics.select()
                 isPresented = false
             } label: {
                 ZStack {
                     Circle()
                         .fill(TogetherSpec.ink(0.04))
                         .overlay(Circle().strokeBorder(TogetherSpec.ink(0.08), lineWidth: 1))
+                        .frame(width: 32, height: 32)
                     Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .medium))
+                        .font(ChatFont.font(12, weight: .medium))
                         .foregroundStyle(TogetherSpec.sub)
                 }
-                .frame(width: 32, height: 32)
-                .contentShape(Circle())
+                .frame(width: 44, height: 44)
+                .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TogetherPressStyle())
             .accessibilityLabel(TogetherCopy.a11yCloseLyrics)
         }
-        .padding(.bottom, 20)
+        .padding(.bottom, 16)
     }
 
-    private var scrollArea: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 0) {
-                    if let lines = timedLines {
-                        ForEach(lines.indices, id: \.self) { idx in
-                            lyricLine(text: lines[idx].text, active: idx == currentIndex, time: lines[idx].at)
-                                .id(idx)
-                        }
-                    } else {
-                        lyricLine(text: TogetherCopy.noLyrics, active: true, time: nil)
-                        if let loop = loopLine {
-                            lyricLine(text: "“\(loop)”", active: false, time: nil)
-                        }
-                    }
-                }
-                .padding(.top, 40)
-                .padding(.bottom, 120)
-            }
-            .scrollDisabled(false)
-            .mask(
-                LinearGradient(
-                    stops: [
-                        .init(color: .clear, location: 0),
-                        .init(color: .black, location: 0.15),
-                        .init(color: .black, location: 0.85),
-                        .init(color: .clear, location: 1)
-                    ],
-                    startPoint: .top,
-                    endPoint: .bottom
-                )
-            )
-            .onChange(of: currentIndex) { idx in
-                guard !followPaused, idx >= 0 else { return }
-                withAnimation(.easeInOut(duration: 0.35)) {
-                    proxy.scrollTo(idx, anchor: .center)
-                }
-            }
-        }
-    }
-
-    private func lyricLine(text: String, active: Bool, time: Double?) -> some View {
-        Button {
-            guard let t = time else { return }
-            TogetherHaptics.select()
-            player.seek(to: t)
-            TogetherStore.shared.seek(to: t, by: .user)
-            hub.refreshNow()
-        } label: {
-            Text(text)
-                .font(ChatFont.font(active ? 25 : 19, weight: active ? .medium : .regular, design: .serif))
-                .italic(active)
-                .tracking(0.4)
-                .lineSpacing(6)
-                .foregroundStyle(active ? TogetherSpec.charcoal : TogetherSpec.muted)
-                .opacity(active ? 1 : 0.55)
-                .scaleEffect(active ? 1.02 : 1, anchor: .leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 10)
-                .animation(.easeInOut(duration: 0.35), value: active)
-        }
-        .buttonStyle(.plain)
+    private var emptyLyricFallback: String {
+        let t = player.track?.title ?? ""
+        return t.trimmingCharacters(in: .whitespaces).isEmpty ? TogetherCopy.title : t
     }
 
     private var loopLine: String? {
         guard let id = player.track?.id else { return nil }
-        let loop = hub.state.loopLines[id]
+        let loop = hub.state.loopLine(trackId: id, for: persona)
         return loop?.trimmingCharacters(in: .whitespaces).isEmpty == false ? loop : nil
     }
 
     private func loadLyrics() {
-        lyrics = player.track.flatMap { TogetherStore.shared.lyrics(for: $0) }
+        guard let id = player.track?.id else { lyrics = nil; return }
+        let track = hub.library.track(id: id) ?? player.track
+        lyrics = track.flatMap { TogetherStore.shared.lyrics(for: $0) }
     }
 }
 

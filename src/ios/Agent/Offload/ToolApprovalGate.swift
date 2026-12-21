@@ -28,6 +28,27 @@ enum ToolGateOutcome {
 @MainActor
 enum ToolApprovalGate {
     /// 检查一条 shell 命令是否需要先问用户。返回 .proceed 才能继续执行。
+    /// [一起听全修 12-20] AI 删歌/删歌单前的确认：必须她点允许才执行。
+    /// 不进会话放行（删东西不可撤销，每次都问）。
+    static func requestTogetherDeleteConfirmation(kind: String, id: String, label: String) async -> Bool {
+        let title = kind == "track"
+            ? AppLocalized("Delete this song?", comment: "一起听 · 删歌确认")
+            : AppLocalized("Delete this playlist?", comment: "一起听 · 删歌单确认")
+        let decision = await ToolSuspensionService.shared.suspendApproval(
+            title: title,
+            description: AppLocalized("The AI asked to delete this. It cannot be undone from here.",
+                                      comment: "一起听 · AI 删东西确认说明"),
+            rows: [ApprovalRow(key: "一起听", value: label)],
+            grantKey: nil,
+            allowSessionGrant: false,
+            denyMessage: AppLocalized("The user declined the deletion.", comment: "一起听 · 用户拒绝删"),
+            sessionId: nil,
+            timeoutSeconds: 60
+        )
+        if case .approved = decision { return true }
+        return false
+    }
+
     static func checkShellCommand(_ command: String, sessionId: String?) async -> ToolGateOutcome {
         let trimmed = command.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .proceed }

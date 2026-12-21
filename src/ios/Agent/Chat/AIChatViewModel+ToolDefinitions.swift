@@ -283,24 +283,142 @@ extension AIChatViewModel {
             propertyOrdering: ["tool_title", "text", "voice", "group"]
         ))
 
-        // [P2-C] together_play: AI 放歌的原生入口。直接调
-        // TogetherPlayer.playTrackForAI（不走 shell 写状态那条路），成功必须以
-        // 播放器状态确认为准——只收到 "playing" 才可以说"放上了"，失败一律按
-        // tool result 里写的原因回她。trackId 从 `together lib` 拿（见
-        // Catalog 里的 together 条目），不许自己编。
-        tools.append(AgentToolDefinition(
-            name: "together_play",
-            description: "Play a track from the Together (一起听) music library by trackId, through the native player. Get the trackId first with `together lib` (shell_execute) — do not guess it. The result is the truth about what happened: ONLY when the result says the track is playing may you tell the user it is playing. On any other result, report the failure reason from the result and do NOT say it is playing. A held pause (the user pressed pause) is never overridden — tell the user to press play when the user wants music.",
-            parameters: [
-                "tool_title": AgentToolParam(type: .string, description: "Optional: a concise 5-10 word summary of what you're playing, shown to the user (e.g. 'Play Night Cocoa'). Omit it and a summary is generated from the track title. Use the same language as the user."),
-                "trackId": AgentToolParam(type: .string, description: "The track id from `together lib` (e.g. the id listed for the song). Required — do not guess an id."),
-                "position": AgentToolParam(type: .integer, description: "Optional: start position in seconds (default 0, from the beginning)."),
-                "queue": AgentToolParam(type: .string, description: "Optional: JSON array of track ids to queue after this track (e.g. [\"id1\", \"id2\"]). Omit to keep the current queue."),
-                "queueSource": AgentToolParam(type: .string, description: "Optional: where the queue came from (e.g. \"playlist:xxx\"), for display only."),
-            ],
-            required: ["trackId"],
-            propertyOrdering: ["tool_title", "trackId", "position", "queue", "queueSource"]
-        ))
+        // [一起听全修 12-20] 一起听原生工具全家：play / pause / resume /
+        // next / prev / seek / mode / queue / lib。AI 与她按 UI 同权，
+        // 暂停只是状态，两秒防抢窗以外照常执行；结果以播放器实况为准。
+        // 不再教模型去 shell 里找 together 命令（那条命令早就是断链）。
+        let togetherTools: [AgentToolDefinition] = [
+            AgentToolDefinition(
+                name: "together_play",
+                description: "Play a track from the Together (一起听) music library through the native player. Get trackId from together_lib (never guess). Result is truth: only a result that says it is playing means it is playing; otherwise report the failure reason and do not claim it plays. The user pausing is just a state — an explicit play works even after they paused (only a 2-second anti-grab window after their own tap blocks it).",
+                parameters: [
+                    "tool_title": AgentToolParam(type: .string, description: "Optional: concise 5-10 word summary shown to the user."),
+                    "trackId": AgentToolParam(type: .string, description: "Track id from together_lib. Required — do not guess."),
+                    "position": AgentToolParam(type: .integer, description: "Optional: start position in seconds (default 0)."),
+                    "queue": AgentToolParam(type: .string, description: "Optional: JSON array of track ids to set as the queue (e.g. [\"id1\",\"id2\"])."),
+                    "queueSource": AgentToolParam(type: .string, description: "Optional: where the queue came from (display only)."),
+                ],
+                required: ["trackId"],
+                propertyOrdering: ["tool_title", "trackId", "position", "queue", "queueSource"]
+            ),
+            AgentToolDefinition(
+                name: "together_pause",
+                description: "Pause the Together (一起听) player right now. Works even while a track is still loading. Same effect as the user tapping pause.",
+                parameters: [
+                    "tool_title": AgentToolParam(type: .string, description: "Optional: concise summary."),
+                ],
+                required: [],
+                propertyOrdering: ["tool_title"]
+            ),
+            AgentToolDefinition(
+                name: "together_resume",
+                description: "Resume the Together (一起听) player from where it stopped (or restart the remembered track if the app just launched). Explicit resume is as valid as the user pressing play — a paused state does not block it.",
+                parameters: [
+                    "tool_title": AgentToolParam(type: .string, description: "Optional: concise summary."),
+                ],
+                required: [],
+                propertyOrdering: ["tool_title"]
+            ),
+            AgentToolDefinition(
+                name: "together_next",
+                description: "Skip to the next track in the Together queue (same rules as the UI's next button: stays paused if it was paused; stops at queue end unless repeat-all).",
+                parameters: ["tool_title": AgentToolParam(type: .string, description: "Optional: concise summary.")],
+                required: [], propertyOrdering: ["tool_title"]
+            ),
+            AgentToolDefinition(
+                name: "together_prev",
+                description: "Go to the previous track in the Together queue (replays the current track from the start if it played 3+ seconds).",
+                parameters: ["tool_title": AgentToolParam(type: .string, description: "Optional: concise summary.")],
+                required: [], propertyOrdering: ["tool_title"]
+            ),
+            AgentToolDefinition(
+                name: "together_seek",
+                description: "Seek the Together player to a position in seconds.",
+                parameters: [
+                    "tool_title": AgentToolParam(type: .string, description: "Optional: concise summary."),
+                    "position": AgentToolParam(type: .integer, description: "Target position in seconds."),
+                ],
+                required: ["position"], propertyOrdering: ["tool_title", "position"]
+            ),
+            AgentToolDefinition(
+                name: "together_mode",
+                description: "Set Together playback modes: shuffle on/off, repeat off/one/all.",
+                parameters: [
+                    "tool_title": AgentToolParam(type: .string, description: "Optional: concise summary."),
+                    "shuffle": AgentToolParam(type: .boolean, description: "Optional: shuffle on/off."),
+                    "repeat": AgentToolParam(type: .string, description: "Optional: \"off\" | \"one\" | \"all\"."),
+                ],
+                required: [], propertyOrdering: ["tool_title", "shuffle", "repeat"]
+            ),
+            AgentToolDefinition(
+                name: "together_queue",
+                description: "Read or change the Together play queue. action=\"get\" lists ids and current track; action=\"set\" replaces the queue with the given JSON array; action=\"remove\" removes one id; action=\"clear\" empties the queue (falls back to library order).",
+                parameters: [
+                    "tool_title": AgentToolParam(type: .string, description: "Optional: concise summary."),
+                    "action": AgentToolParam(type: .string, description: "\"get\" | \"set\" | \"remove\" | \"clear\""),
+                    "trackId": AgentToolParam(type: .string, description: "For remove: the id to drop."),
+                    "ids": AgentToolParam(type: .string, description: "For set: JSON array of track ids."),
+                ],
+                required: ["action"], propertyOrdering: ["tool_title", "action", "trackId", "ids"]
+            ),
+            AgentToolDefinition(
+                name: "together_note",
+                description: "Leave a line at a second on the current Together track. Counts against the per-listen quota (one line per persona per listen) — the result says whether it was saved.",
+                parameters: [
+                    "tool_title": AgentToolParam(type: .string, description: "Optional: concise summary."),
+                    "at": AgentToolParam(type: .integer, description: "Position in seconds of the current track."),
+                    "text": AgentToolParam(type: .string, description: "The line to leave."),
+                ],
+                required: ["at", "text"], propertyOrdering: ["tool_title", "at", "text"]
+            ),
+            AgentToolDefinition(
+                name: "together_mood",
+                description: "Set the mood word shown in the Together panel, for the current persona only.",
+                parameters: [
+                    "tool_title": AgentToolParam(type: .string, description: "Optional: concise summary."),
+                    "word": AgentToolParam(type: .string, description: "One short mood word."),
+                    "intensity": AgentToolParam(type: .integer, description: "1-5, default 3."),
+                ],
+                required: ["word"], propertyOrdering: ["tool_title", "word", "intensity"]
+            ),
+            AgentToolDefinition(
+                name: "together_resonance",
+                description: "Send a resonance whisper to the shared Together panel, for the current persona only.",
+                parameters: [
+                    "tool_title": AgentToolParam(type: .string, description: "Optional: concise summary."),
+                    "whisper": AgentToolParam(type: .string, description: "One short line."),
+                ],
+                required: ["whisper"], propertyOrdering: ["tool_title", "whisper"]
+            ),
+            AgentToolDefinition(
+                name: "together_claim",
+                description: "Take the Together remote yourself. Works whether or not the user handed it to you; it only flips who is driving and never restarts or re-seeks playback. Use it when the user offered you the remote (their hand-off would otherwise expire).",
+                parameters: [
+                    "tool_title": AgentToolParam(type: .string, description: "Optional: concise summary."),
+                ],
+                required: [], propertyOrdering: ["tool_title"]
+            ),
+            AgentToolDefinition(
+                name: "together_delete",
+                description: "Delete a track or a playlist from Together. Deletion is permanent and always asks the user for confirmation first. The result is the truth: only a result that says it is deleted means it is gone.",
+                parameters: [
+                    "tool_title": AgentToolParam(type: .string, description: "Optional: concise summary."),
+                    "kind": AgentToolParam(type: .string, description: "\"track\" | \"playlist\""),
+                    "id": AgentToolParam(type: .string, description: "Track id (together_lib) or playlist id."),
+                ],
+                required: ["kind", "id"], propertyOrdering: ["tool_title", "kind", "id"]
+            ),
+            AgentToolDefinition(
+                name: "together_lib",
+                description: "List the Together (一起听) music library with each track's id, title, artist and whether lyrics are available. Use this to get trackId values for the other together tools.",
+                parameters: [
+                    "tool_title": AgentToolParam(type: .string, description: "Optional: concise summary."),
+                    "query": AgentToolParam(type: .string, description: "Optional: filter by title or artist substring."),
+                ],
+                required: [], propertyOrdering: ["tool_title", "query"]
+            ),
+        ]
+        tools.append(contentsOf: togetherTools)
 
         // [mcp-agg] MCP 聚合点管理工具：小管家（MCP 小助手人设）给她接入/管理 MCP 用。
         // add_mcp/remove_mcp 两段式（先探、请她确认再落盘）；skill 白名单门控在人设层。
@@ -843,14 +961,14 @@ public final class ToolCatalogRouter: @unchecked Sendable {
                 docRef: "Markdown link with percent-encoded init_command"
             ),
 
-            // Together: 一起听播放器控制（通过 shell_execute 调用 /usr/local/bin/together）
+            // Together: 一起听播放器控制（原生 together_* 工具，不走 shell）
             CatalogItem(
                 id: "together",
                 name: "together",
                 category: .together,
-                synopsis: "一起听播放器：播放指定歌曲 / 暂停 / 继续 / 拖进度（通过 together 命令，放的是一起听曲库里的本地音乐，曲库在 /var/minis/shared/together/music）。换下一首/上一首先 together lib 拿曲库顺序，再 play 目标那首的 trackId。发出去的命令 App 会立刻跟着响。",
-                quickSyntax: "together lib | now | play <trackId> [--at 秒] | pause | resume | seek <秒>",
-                docRef: "together --help"
+                synopsis: "一起听播放器（原生工具）：一起听曲库里的本地音乐，放的是 /var/minis/shared/together/music。用 together_lib 查曲库拿 trackId，together_play 放歌，together_pause / together_resume / together_next / together_prev / together_seek / together_mode / together_queue 控制。每个动作一次工具调用，立刻生效。",
+                quickSyntax: "together_lib | together_play trackId | together_pause | together_resume | together_next | together_prev | together_seek 秒 | together_mode | together_queue",
+                docRef: "together_* native tools (see schema)"
             ),
 
             // [T-catalog-compact] Apple 原生工具不再走 CatalogItem，见
@@ -957,7 +1075,7 @@ public final class ToolCatalogRouter: @unchecked Sendable {
         "minis-model-use": ["shell_execute"],
         "minis-theme": ["shell_execute"],
         "open_terminal": ["shell_execute"],
-        "together": ["shell_execute", "together_play"],
+        "together": ["together_play", "together_pause", "together_resume", "together_next", "together_prev", "together_seek", "together_mode", "together_queue", "together_lib", "together_delete", "together_note", "together_mood", "together_resonance", "together_claim"],
         "device_data_tools": ["weather", "currentLocation", "calendarQuery", "calendarCreate", "remindersQuery", "remindersCreate", "remindersComplete", "healthSummary"],
         "memory_tools": ["memory_write", "memory_get"],
         "skills_catalog": ["file_read", "shell_execute"],

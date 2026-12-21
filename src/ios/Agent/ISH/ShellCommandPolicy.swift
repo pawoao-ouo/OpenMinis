@@ -300,8 +300,10 @@ enum ShellCommandPolicy {
     /// 「只看存在、不读内容」的命令：`ls .env`、`test -f .env`、`stat .env`。
     /// 这类不泄露值，降成放行。注意 `ls` 后面接的要是自己的参数——
     /// `ls .env | xargs cat` 会在切段后的后段被管道判定接住。
-    private static let metadataCommandPrefixes = ["ls ", "test ", "[ ", "stat ", "du ", "df ", "file "]
-    private static let metadataCommandPattern = #"^\[?\s*(ls|test|stat|du|df|file)\b"#
+    /// `find` 只列名（-name/-iname/-path/-type）也算列名字；带 -exec/-execdir/-ok/-delete/-fprint 就不算，
+    /// 那是执行或写盘。列出 `shared/together/*` 这类目录名单不是读密钥。
+    private static let metadataCommandPrefixes = ["ls ", "test ", "[ ", "stat ", "du ", "df ", "file ", "find ", "fd "]
+    private static let metadataCommandPattern = #"^\[?\s*(ls|test|stat|du|df|file|find|fd)\b"#
 
     static func secretReference(in segment: String, aliases: Set<String>) -> String? {
         // 先还原反斜杠转义：`cat \.env` 读的就是 `.env`。
@@ -428,6 +430,11 @@ enum ShellCommandPolicy {
         if trimmed.contains("|") { return false }
         // 带输入重定向读内容 → 不是纯看
         if !redirectSources(trimmed).isEmpty { return false }
+        // find/fd 列名可以，但 -exec / -ok / -delete / -fprintf 那些是执行或写盘，
+        // 不能当"只看存在"。
+        if firstMatch([#"(?:^|\s)(?:-(exec|execdir|ok|okdir|delete|fprint|fprintf|fls|x|xargs|X)\b|--(exec|exec-batch)\b)"#], in: trimmed) != nil {
+            return false
+        }
         return true
     }
 
@@ -661,7 +668,39 @@ enum ShellCommandPolicy {
         (#"\bmv\b.*\s/(\s|$)"#, "移动整个根目录"),
     ]
 
+    /// [1127 打回 5] 一起听的数据文件（state.json / 曲库 / 歌词）正门都有确认：
+    /// AI 删歌/删歌单走 together_delete 弹审批；shell 直接 rm/mv/改写就是绕过。
+    /// 碰到这些路径的删改一律降成「先问」，她点头才跑。
+    private static let togetherDataPaths = #"(/var/minis/(shared/)?(together|music)/|shared/(together|music)/)"#
+
+    private static func togetherDataMutationHit(in command: String) -> String? {
+        // [1131 打回 2] 默认形：命令里提到一起听/曲库数据路径，**并且**带写语义，
+        // 就确认。不再逐个动词列白名单——cp 覆盖、dd、install、ln -sf、
+        // find -delete、cd 进目录后删相对路径，都算「提到 + 写」。
+        guard firstMatch([togetherDataPaths], in: command) != nil else { return nil }
+        let mutating: [String] = [
+            // 删除 / 移动 / 复制覆盖 / 落盘安装 / 链接覆盖 / 截断
+            #"\b(rm|rmdir|mv|cp|dd|install|ln|truncate|tee|shred|unlink|touch|rsync|patch)\b"#,
+            // find/fd 的执行或删除
+            #"(?:^|\s)(?:-(exec|execdir|ok|okdir|delete|fprint|fprintf|fls|x|X|xargs)\b|--(exec|exec-batch)\b)"#,
+            // 原地编辑
+            #"\b(sed|perl)\s+-[a-zA-Z]*i"#,
+            #"\bperl\s+-pi"#,
+            // 重定向写
+            #">\s*[^\s;|&]*"#,
+            // 脚本里写
+            #"\b(python3?|node|ruby|php)\b.*(write|open\s*\(|writeFile|=>\s*open)"#,
+            #"\bchmod\b"#,
+            #"\bchown\b"#,
+        ]
+        for p in mutating where firstMatch([p], in: command) != nil {
+            return "删改一起听数据"
+        }
+        return nil
+    }
+
     private static func dangerHit(in command: String) -> String? {
+        if let hit = togetherDataMutationHit(in: command) { return hit }
         for (pattern, label) in dangerPatterns {
             guard firstMatch([pattern], in: command) != nil else { continue }
             // 递归删除落在自己的临时地盘里不算危险：工作区、offloads、/tmp。

@@ -36,6 +36,8 @@
 		E5TG0001 /* TogetherState.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5TG0011 /* TogetherState.swift */; };
 		E5TG000B /* TogetherStateHub.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5TG001B /* TogetherStateHub.swift */; };
 		E5TG0002 /* TogetherStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5TG0012 /* TogetherStore.swift */; };
+		E5TG000D /* TogetherPolicy.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5TG001D /* TogetherPolicy.swift */; };
+		E5TG000E /* TogetherLyricsCore.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5TG001E /* TogetherLyricsCore.swift */; };
 		E5CBK0002 /* UserProfileView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5CBK0012 /* UserProfileView.swift */; };
 		E5CBK0001 /* AIChatViewModel+CodeBlockEditing.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5CBK0011 /* AIChatViewModel+CodeBlockEditing.swift */; };
 		E5CBK0003 /* WidgetProfileBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = E5CBK0013 /* WidgetProfileBridge.swift */; };
@@ -780,6 +782,8 @@
 		E5TG0011 /* TogetherState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TogetherState.swift"; path = "Agent/Together/TogetherState.swift"; sourceTree = SOURCE_ROOT; };
 		E5TG001B /* TogetherStateHub.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TogetherStateHub.swift"; path = "Agent/Together/TogetherStateHub.swift"; sourceTree = SOURCE_ROOT; };
 		E5TG0012 /* TogetherStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TogetherStore.swift"; path = "Agent/Together/TogetherStore.swift"; sourceTree = SOURCE_ROOT; };
+		E5TG001D /* TogetherPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TogetherPolicy.swift"; path = "Agent/Together/TogetherPolicy.swift"; sourceTree = SOURCE_ROOT; };
+		E5TG001E /* TogetherLyricsCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "TogetherLyricsCore.swift"; path = "Agent/Together/TogetherLyricsCore.swift"; sourceTree = SOURCE_ROOT; };
 		E5CBK0012 /* UserProfileView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "UserProfileView.swift"; path = "Views/Chat/UserProfileView.swift"; sourceTree = SOURCE_ROOT; };
 		E5CBK0011 /* AIChatViewModel+CodeBlockEditing.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "AIChatViewModel+CodeBlockEditing.swift"; path = "Agent/Chat/AIChatViewModel+CodeBlockEditing.swift"; sourceTree = SOURCE_ROOT; };
 		E5CBK0013 /* WidgetProfileBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; name = "WidgetProfileBridge.swift"; path = "Agent/Session/WidgetProfileBridge.swift"; sourceTree = SOURCE_ROOT; };
@@ -1509,6 +1513,7 @@
 				Standalone/SkillDescriptionStaleTests.swift,
 				Standalone/SoulIconSourceTests.swift,
 				Standalone/UsageAttributionClobberTests.swift,
+				Standalone/TogetherCoreTests.swift,
 				ThinkingLevelTests.swift,
 			);
 			target = BB1000070F700000000000AA /* MinisTests */;
@@ -2642,6 +2647,8 @@
 				E5TG0011 /* TogetherState.swift */,
 				E5TG001B /* TogetherStateHub.swift */,
 				E5TG0012 /* TogetherStore.swift */,
+				E5TG001D /* TogetherPolicy.swift */,
+				E5TG001E /* TogetherLyricsCore.swift */,
 				E5CBK0012 /* UserProfileView.swift */,
 				E5CBK0011 /* AIChatViewModel+CodeBlockEditing.swift */,
 				E5CBK0013 /* WidgetProfileBridge.swift */,
@@ -3183,6 +3190,8 @@
 				E5TG0001 /* TogetherState.swift in Sources */,
 				E5TG000B /* TogetherStateHub.swift in Sources */,
 				E5TG0002 /* TogetherStore.swift in Sources */,
+				E5TG000D /* TogetherPolicy.swift in Sources */,
+				E5TG000E /* TogetherLyricsCore.swift in Sources */,
 				E5CBK0002 /* UserProfileView.swift in Sources */,
 				E5CBK0001 /* AIChatViewModel+CodeBlockEditing.swift in Sources */,
 				E5CBK0003 /* WidgetProfileBridge.swift in Sources */,

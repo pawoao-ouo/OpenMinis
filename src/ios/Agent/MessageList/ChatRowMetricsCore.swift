@@ -196,6 +196,84 @@ enum ChatRowMetricsCore {
         max(16, messageSpacing + 8)
     }
 
+    // MARK: - 行高唯一入口
+
+    /// 一行的内容规格。种子、估算、收尾重测都从这里拿高度，
+    /// 不许再在三个地方各写一份公式（旧账：种子矮 2pt、footer 估 4）。
+    enum RowHeightSpec {
+        /// 正文块：TextKit 实测高 + 文本视图 insets + 气泡/平铺上下留白 + 贴纸/多段额外。
+        case textBlock(textHeight: CGFloat, textInsets: CGFloat,
+                       bubbleVertical: CGFloat, segmentExtra: CGFloat,
+                       avatarFloor: CGFloat)
+        /// 贴纸块：按图本身的像素宽高比预占位（渲染层同一份比例）。
+        case sticker(height: CGFloat, gap: CGFloat)
+        /// 工具胶囊：固定 36（视图无额外 padding），模型可覆盖。
+        case toolCapsule(height: CGFloat)
+        /// 回合摘要行：图标/文字高 + 上下留白 + 底缝。
+        case turnSummary(iconSide: CGFloat, textLineHeight: CGFloat,
+                         verticalPadding: CGFloat, bottomGap: CGFloat)
+        /// footer：错误/继续 48，黄标/用量 24，空 0。
+        case footer(hasError: Bool, hasResume: Bool, hasRetryMarker: Bool, hasUsage: Bool)
+        /// 已知固定高度（时间分隔、系统信息等）。
+        case fixed(CGFloat)
+        /// 零高（头像行等）。
+        case empty
+    }
+
+    static func rowHeight(_ spec: RowHeightSpec) -> CGFloat {
+        switch spec {
+        case let .textBlock(textHeight, textInsets, bubbleVertical, segmentExtra, avatarFloor):
+            return textBlockSeedHeight(textHeight: textHeight,
+                                       textInsets: textInsets,
+                                       bubbleVertical: bubbleVertical,
+                                       segmentExtra: segmentExtra,
+                                       avatarFloor: avatarFloor)
+        case let .sticker(height, gap):
+            return max(0, height) + max(0, gap)
+        case let .toolCapsule(height):
+            return max(0, height)
+        case let .turnSummary(iconSide, textLineHeight, verticalPadding, bottomGap):
+            return turnSummaryHeight(iconSide: iconSide,
+                                     textLineHeight: textLineHeight,
+                                     verticalPadding: verticalPadding,
+                                     bottomGap: bottomGap)
+        case let .footer(hasError, hasResume, hasRetryMarker, hasUsage):
+            return ChatBehaviorCore.footerHeightEstimate(hasError: hasError, hasResume: hasResume,
+                                                         hasRetryMarker: hasRetryMarker, hasUsage: hasUsage)
+        case let .fixed(h):
+            return max(0, h)
+        case .empty:
+            return 0
+        }
+    }
+
+    /// 逐行堆叠——全表唯一的 y 累加实现。prepare() 与不变量断言共用同一份。
+    /// 任何一行高度变了，下一行的 top 就从这一行的 bottom 重新起算，
+    /// 因此 frame 之间不可能交叠；测试拿它证明这一点。
+    static func stackedFrames(heights: [CGFloat],
+                              spacingAfter: [CGFloat],
+                              width: CGFloat) -> [CGRect] {
+        var frames: [CGRect] = []
+        frames.reserveCapacity(heights.count)
+        var y: CGFloat = 0
+        for (i, raw) in heights.enumerated() {
+            let h = max(0, raw)
+            frames.append(CGRect(x: 0, y: y, width: width, height: h))
+            y += h
+            if i < spacingAfter.count { y += max(0, spacingAfter[i]) }
+        }
+        return frames
+    }
+
+    /// 所有行 frame 两两不交（按 top 排序后相邻检查即可）。
+    static func framesAreDisjoint(_ frames: [CGRect]) -> Bool {
+        guard frames.count > 1 else { return true }
+        for i in 1..<frames.count where frames[i].minY < frames[i - 1].maxY - 0.01 {
+            return false
+        }
+        return true
+    }
+
     // MARK: - 表情包（贴纸）
 
     /// 贴纸长边固定尺寸。渲染和估算读同一个数。
@@ -309,14 +387,11 @@ enum ChatRowMetricsCore {
 
     /// 高度修正要不要触发一次合并重排（prepare()）。
     ///
-    /// - 普通格子：>0.5pt 就重排。
-    /// - 流式格子：>2pt（逐 token 的微抖不值得整表重排）。
-    /// - 尾巴豁免（末块 / 汇总行 / footer，最后一条）：不吃 2pt 门。
-    ///   它们是「贴着输入栏的那一条」，差 1–2pt 就是她截图里那道缝没了。
-    static func needsReflow(delta: CGFloat, isStreaming: Bool, isTailExempt: Bool) -> Bool {
-        if isTailExempt { return abs(delta) > 0.5 }
-        if isStreaming { return abs(delta) > 2 }
-        return abs(delta) > 0.5
+    /// [真实高度当权威 12-19] 任何被收下的高度变化（>0.5pt）都要重排，
+    /// 不再按「流式 / 尾巴」分门：旧的 needsReflow(delta:isStreaming:isTailExempt:)
+    /// 双门已删，切到这一条。
+    static func needsReflow(delta: CGFloat) -> Bool {
+        abs(delta) > 0.5
     }
 
     // MARK: - 固定高度行的地板
@@ -466,6 +541,9 @@ enum ChatBehaviorCore {
         let index: Int
         let messageId: UUID
         let kind: TailRowKind
+        /// 这一行属于她发的那条消息。收尾重测从最后一条 user 气泡
+        /// （含它自己）一直测到列表末尾。
+        var isUser: Bool = false
     }
 
     /// 最后一条 assistant 消息（排队中的 user 气泡不算）。
@@ -491,57 +569,42 @@ enum ChatBehaviorCore {
         return true
     }
 
-    /// 收尾重测目标：正在生成的那条（末块/工具组/全部汇总行/footer）
-    /// + 还在跑工具的旧消息（末块/工具组/全部汇总行/footer）。
+    /// 收尾重测目标 = 整个尾巴。
+    ///
+    /// 以前只挑最后一条 assistant 的末块/工具组/汇总/footer，她那一条
+    /// user 气泡、连发里的非末块、图块永远不在名单里，冻住的矮高度没人
+    /// 解冻，尾巴就叠在一起。现在按成熟产品的做法「测可见尾段」：
+    /// 从最后一条 user 气泡（含）到列表末尾全部重测；再并上还在跑工具的
+    /// 旧回合——排队时它的行可能排在她气泡之前，但内容还在长。
     static func remeasureTargets(rows: [TailRow],
                                  activeMessageId: UUID?,
                                  liveMessageIds: Set<UUID>) -> Set<Int> {
         var out: Set<Int> = []
+        if let lastUser = rows.lastIndex(where: { $0.isUser }) {
+            for row in rows[lastUser...] { out.insert(row.index) }
+        }
         var ids = liveMessageIds
         if let activeMessageId { ids.insert(activeMessageId) }
         for id in ids {
-            let mine = rows.filter { $0.messageId == id }
-            guard !mine.isEmpty else { continue }
-            if let lastBlock = mine.last(where: { $0.kind == .block }) {
-                out.insert(lastBlock.index)
-            }
-            if let lastGroup = mine.last(where: { $0.kind == .toolGroup }) {
-                out.insert(lastGroup.index)
-            }
-            // turnSummary 是整条消息共用的一句：它一落地，这条消息里每一行
-            // 汇总行都要重测，不只最后一行。还在跑工具的旧回合也一样，
-            // 否则收尾只带最后一行，前面的汇总行留着旧高度。
-            for row in mine where row.kind == .summary { out.insert(row.index) }
-            if let lastFooter = mine.last(where: { $0.kind == .footer }) {
-                out.insert(lastFooter.index)
-            }
+            for row in rows where row.messageId == id { out.insert(row.index) }
         }
         return out
     }
 
-    /// 一格延迟高度的代次：记录时拍一张当前值，收尾重测把当前值推进；
-    /// 两者不等 = 这条推迟的收缩作废，不许在滚动停下时写回来。
-    struct DeferredEpoch {
-        private(set) var recorded: UInt64 = 0
-        private(set) var current: UInt64 = 0
-
-        mutating func record() { recorded = current }
-        mutating func invalidate() { current &+= 1 }
-        var isLive: Bool { recorded == current }
-    }
-
-    /// 延迟高度要不要应用：代次过期就丢弃。
-    static func deferredHeightToApply(pending: CGFloat, isLive: Bool) -> CGFloat? {
-        isLive ? pending : nil
-    }
-
-    /// 自测量高度是否该被接收（决定 UIKit 会不会问 invalidationContext）。
-    /// 有缓存的普通格子维持 2pt 门；尾巴（末块/汇总行/footer）0.5pt 就收。
-    static func shouldAcceptSelfSizeDelta(_ delta: CGFloat,
-                                          hasCachedHeight: Bool,
-                                          isTailExempt: Bool) -> Bool {
-        if !hasCachedHeight { return delta > 0.5 }
-        return delta > (isTailExempt ? 0.5 : 2)
+    /// 真实高度是唯一权威，这条决定 UIKit 会不会问 invalidationContext。
+    ///
+    /// - 比她现在的 frame 高：无条件收（旧的 2pt 门 / 尾巴 0.5pt 门已删）。
+    ///   格子说内容要这么高，就必须重排，否则下一行会压上来。
+    /// - 内容指纹变了（文字长度/贴纸/工具状态）：收缩也收，旧高度已经
+    ///   不属于这份内容。
+    /// - 内容没变又只是收缩：忽略（滚动中防抖的最小部分，缓存继续当估高）。
+    static func shouldAcceptSelfSize(frameHeight: CGFloat,
+                                     preferredHeight: CGFloat,
+                                     contentChanged: Bool) -> Bool {
+        let delta = preferredHeight - frameHeight
+        if delta > 0.5 { return true }
+        if contentChanged { return delta < -0.5 }
+        return false
     }
 
     /// 迟到的摘要任务能不能写：回合代次必须还是发起时那一代。
