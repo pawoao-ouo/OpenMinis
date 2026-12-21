@@ -420,7 +420,7 @@ final class TogetherPlayer: ObservableObject {
                 stateTrackId: st.track?.id,
                 statePlaying: st.playback.playing,
                 isPlaying: isPlaying,
-                rate: player?.rate ?? 0) {
+                rate: Double(player?.rate ?? 0)) {
                 return .playing(title: trackTitle)
             }
             // 压音期间不算进确认期限：歌没坏，只是被语音压着在等着。
@@ -437,7 +437,7 @@ final class TogetherPlayer: ObservableObject {
             stateTrackId: finalState.track?.id,
             statePlaying: finalState.playback.playing,
             isPlaying: isPlaying,
-            rate: player?.rate ?? 0) {
+            rate: Double(player?.rate ?? 0)) {
             return .playing(title: trackTitle)
         }
         if TogetherPolicy.isSuperseded(trackId: trackId,
