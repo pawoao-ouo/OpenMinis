@@ -385,7 +385,7 @@ struct TogetherMiniBar: View {
                 .tracking(0.2)
                 .foregroundStyle(TogetherSpec.charcoal.opacity(0.85))
                 .lineLimit(1)
-                .minimumScaleFactor(0.5)
+                .minimumScaleFactor(0.4)
                 .allowsTightening(true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -1370,7 +1370,8 @@ struct TogetherDeckView: View {
     }
 
     private var driverLineText: String? {
-        let mood = state.me.presence.mood?.word.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        // [1127 打回 4] 心情按人设读：别的人设的心情词不显示在当前人设头上。
+        let mood = state.mood(for: persona)?.word.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let by = state.playback.by
         let driverText: String? = by == TogetherActor.ai.rawValue ? TogetherCopy.driving(aiName)
             : by == TogetherActor.user.rawValue ? TogetherCopy.youDriving : nil

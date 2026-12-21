@@ -909,6 +909,7 @@ struct TogetherRoomView: View {
                             .foregroundStyle(TogetherSpec.muted)
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(minHeight: 44)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(TogetherPressStyle())
@@ -1158,6 +1159,7 @@ struct TogetherRoomView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(.vertical, 9)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(TogetherPressStyle())
