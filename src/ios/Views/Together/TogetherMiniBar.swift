@@ -405,8 +405,7 @@ struct TogetherMiniBar: View {
            !loop.trimmingCharacters(in: .whitespaces).isEmpty {
             return loop
         }
-        let artist = player.track?.artist ?? hub.state.track?.artist ?? ""
-        if !artist.isEmpty { return artist }
+        // 没词就退回歌名（四处口径统一），不拿歌手顶替。
         return capsuleTitle
     }
 
