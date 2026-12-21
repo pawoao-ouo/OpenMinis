@@ -227,6 +227,16 @@ struct AuditIsolationTests {
         checkEq("rm .env 仍放行", kind(ShellCommandPolicy.evaluate("rm .env")), .allow)
         checkEq("chmod .env 仍放行", kind(ShellCommandPolicy.evaluate("chmod 600 .env")), .allow)
         checkEq("chmod id_rsa 仍放行", kind(ShellCommandPolicy.evaluate("chmod 600 ~/.ssh/id_rsa")), .allow)
+        // [一起听 1127 打回] 一起听数据目录的删改：先问，她点头才跑
+        checkEq("rm 一起听数据 → ask", kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/together/state.json")), .ask)
+        checkEq("改写一起听数据 → ask", kind(ShellCommandPolicy.evaluate("echo x > /var/minis/shared/together/state.json")), .ask)
+        checkEq("mv 一起听曲库 → ask", kind(ShellCommandPolicy.evaluate("mv /var/minis/shared/music/a.mp3 /tmp/a.mp3")), .ask)
+        checkEq("一起听目录不带写动作 → allow", kind(ShellCommandPolicy.evaluate("ls /var/minis/shared/together/")), .allow)
+        // [1127 打回 6] fd 的执行开关和 find 一样拦
+        checkEq("fd --exec 被拦", kind(ShellCommandPolicy.evaluate("fd --exec cat .env")), .deny)
+        checkEq("fd -x 被拦", kind(ShellCommandPolicy.evaluate("fd -x cat .env")), .deny)
+        checkEq("fd 纯列举放行", kind(ShellCommandPolicy.evaluate("fd .json /var/minis/shared/together")), .allow)
+
         checkEq("普通命令仍放行", kind(ShellCommandPolicy.evaluate("echo done")), .allow)
         // [一起听全修 12-20] 列目录被拦的误报：通配符列名单不是读密钥
         checkEq("ls 通配列目录仍放行", kind(ShellCommandPolicy.evaluate("ls /var/minis/shared/together/*")), .allow)

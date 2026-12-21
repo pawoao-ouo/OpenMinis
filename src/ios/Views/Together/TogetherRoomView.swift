@@ -170,7 +170,7 @@ struct TogetherRoomView: View {
                         .frame(width: 44, height: 44)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(TogetherPressStyle())
                 .accessibilityLabel(TogetherCopy.cancel)
             }
             .padding(.horizontal, 20)
@@ -204,6 +204,29 @@ struct TogetherRoomView: View {
         .animation(.easeInOut(duration: 0.25), value: showLyrics)
     }
 
+    /// 有封面用封面，没有就转黑胶。
+    private var art: some View {
+        Group {
+            if let cover = track?.cover, !cover.isEmpty,
+               let url = TogetherStore.shared.imageURL(cover),
+               let image = TogetherImages.cachedImage(for: url) {
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(maxWidth: 260, maxHeight: 260)
+                    .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 24, style: .continuous)
+                            .strokeBorder(TogetherSpec.ink(0.08), lineWidth: 0.8)
+                    )
+            } else {
+                TogetherVinylDisc(size: 208, spinning: player.isPlaying)
+            }
+        }
+        .frame(height: 208)
+        .accessibilityHidden(true)
+    }
+
     /// 封面（点一下切歌词）
     private var artStage: some View {
         VStack(spacing: 14) {
@@ -227,7 +250,7 @@ struct TogetherRoomView: View {
             TogetherLyricsList(lyrics: lyrics,
                                position: player.currentTime,
                                autoLocateOnAppear: true,
-                               emptyText: TogetherCopy.noLyrics,
+                               emptyText: displayTitle,
                                loopLine: state.loopLine(trackId: track?.id ?? "", for: persona))
                 .padding(.horizontal, 24)
             Button {
@@ -370,7 +393,8 @@ struct TogetherRoomView: View {
                             .font(ChatFont.font(10, weight: .semibold))
                             .foregroundStyle(TogetherSpec.muted)
                             .frame(width: 26, height: 26)
-                            .contentShape(Circle())
+                            .frame(width: 44, height: 44)
+                            .contentShape(Rectangle())
                     }
                     .buttonStyle(TogetherPressStyle())
                     .accessibilityLabel(TogetherCopy.cancel)
@@ -382,7 +406,7 @@ struct TogetherRoomView: View {
                         .font(ChatFont.font(11, weight: .medium, design: .monospaced))
                         .foregroundStyle(TogetherSpec.sub)
                         .padding(.horizontal, 12)
-                        .padding(.vertical, 7)
+                        .frame(height: 44)
                         .background(TogetherSpec.ink(0.05), in: Capsule(style: .continuous))
                         .contentShape(Capsule(style: .continuous))
                 }
@@ -478,75 +502,9 @@ struct TogetherRoomView: View {
 
     // MARK: - 此刻
 
-    private var hero: some View {
-        VStack(spacing: 16) {
-            presenceRow
-            // [T-room-cssvars 11-11] 图不再被纸色渐隐盖住之后,"此刻"这一整块
-            // 也得有个落脚的地方——不然歌名、歌词、进度全直接压在照片上,
-            // 亮图暗图各瞎一半。收进一张卡:和小胶囊那张 deck 是同一套语言
-            // (卡片面走全局 card 角色),照片在卡片四周整个露出来。
-            nowPlayingCard
-        }
-        .padding(.top, 4)
-    }
 
-    private var nowPlayingCard: some View {
-        VStack(spacing: 16) {
-            art
-            titleBlock
-            lyricPeek
-            progressBlock
-            transportRow
-            modeRow
-        }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 18)
-        .frame(maxWidth: .infinity)
-        .background(
-            TogetherSpec.cardSurface,
-            in: RoundedRectangle(cornerRadius: 26, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(TogetherSpec.ink(0.08), lineWidth: 0.7)
-        )
-    }
 
     // 谁在听、现在谁在按
-    private var presenceRow: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 12) {
-                personaChip(TogetherIdentity.userIcon, online: userOnline)
-                hairline
-                personaChip(TogetherIdentity.aiIcon(sessionPersonaId: sessionPersonaId), online: aiOnline)
-            }
-            HStack(spacing: 7) {
-                Text(driverLine)
-                if let word = moodWord {
-                    Circle().fill(TogetherSpec.ink(0.22)).frame(width: 2, height: 2)
-                    Text(word)
-                }
-            }
-            .font(ChatFont.font(10, design: .monospaced))
-            .tracking(1.3)
-            .foregroundStyle(TogetherSpec.muted)
-            .lineLimit(1)
-        }
-        // [T-room-wallpaper 11-11] 定了壁纸之后,上半区就是那张照片的舞台,
-        // 字直接压在照片上会糊。给她一张瓷面卡托着——和小胶囊同一套语言
-        // (glass + 发丝描边 + 连续圆角),不是新造的风格。
-        .padding(.vertical, 18)
-        .padding(.horizontal, 16)
-        .background(
-            TogetherSpec.cardSurface,
-            in: RoundedRectangle(cornerRadius: 26, style: .continuous)
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 26, style: .continuous)
-                .strokeBorder(TogetherSpec.ink(0.08), lineWidth: 0.7)
-        )
-        .padding(.horizontal, 12)
-    }
 
     private var hairline: some View {
         Rectangle()
@@ -565,27 +523,6 @@ struct TogetherRoomView: View {
     }
 
     // 有封面用封面,没有就转黑胶
-    private var art: some View {
-        Group {
-            if let cover = track?.cover, !cover.isEmpty,
-               let url = TogetherStore.shared.imageURL(cover),
-               let image = TogetherImages.cachedImage(for: url) {
-                Image(uiImage: image)
-                    .resizable()
-                    .scaledToFill()
-                    .frame(width: 208, height: 208)
-                    .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 22, style: .continuous)
-                            .strokeBorder(TogetherSpec.ink(0.08), lineWidth: 0.8)
-                    )
-            } else {
-                TogetherVinylDisc(size: 208, spinning: player.isPlaying)
-            }
-        }
-        .frame(height: 208)
-        .accessibilityHidden(true)
-    }
 
     private var titleBlock: some View {
         VStack(spacing: 6) {
@@ -619,50 +556,6 @@ struct TogetherRoomView: View {
     }
 
     // 有歌词跟着唱,没歌词就在秒上刻一句(写进 state.loopLines)
-    private var lyricPeek: some View {
-        VStack(spacing: 6) {
-            if let t = track {
-                if let lines = lyrics?.lines, !lines.isEmpty {
-                    Button {
-                        withAnimation(TogetherCurve.springPhysics) { sheet = .lyrics }
-                    } label: {
-                        VStack(spacing: 4) {
-                            Text(currentLyricText)
-                                .font(ChatFont.font(15.5, weight: .medium, design: .serif).italic())
-                                .foregroundStyle(TogetherSpec.charcoal.opacity(0.92))
-                            if !nextLyricText.isEmpty {
-                                Text(nextLyricText)
-                                    .font(ChatFont.font(11.5, design: .serif))
-                                    .foregroundStyle(TogetherSpec.muted)
-                            }
-                        }
-                        .multilineTextAlignment(.center)
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(TogetherPressStyle())
-                    .accessibilityLabel(TogetherCopy.a11yOpenLyrics)
-                } else {
-                    loopLinePanel(t)
-                }
-            } else {
-                // [T-room-library 11-11] 这儿原来只是把"去曲库看看"当纯文字画出来,
-                // 点它没反应——看着像个入口,其实是一句死话。
-                Button {
-                    openLibrary()
-                } label: {
-                    Text(TogetherCopy.browseSongs)
-                        .font(ChatFont.font(12, design: .serif))
-                        .foregroundStyle(TogetherSpec.sub)
-                        .underline(true, color: TogetherSpec.ink(0.18))
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(TogetherPressStyle())
-            }
-        }
-        .frame(minHeight: 38)
-    }
 
     private func loopLinePanel(_ t: TogetherTrack) -> some View {
         VStack(spacing: 9) {
@@ -702,16 +595,14 @@ struct TogetherRoomView: View {
         return text.isEmpty ? nil : text
     }
 
-    // 取句只走 TogetherLyrics.line(at:),它自己扣 offset 也管 timed;
-    // 这里再手写一遍比较的话,校准过歌词就会和小胶囊显示的不是同一句
+    // 取句只走 TogetherLyrics 的 displayLine / nextLine（自己扣 offset、
+    // 也管无时间轴和空档），和胶囊、浮卡同一套口径。
     private var currentLyricText: String {
-        lyrics?.line(at: player.currentTime)?.text ?? ""
+        lyrics?.displayLine(at: player.currentTime) ?? ""
     }
 
     private var nextLyricText: String {
-        guard let lyr = lyrics, lyr.timed, !lyr.lines.isEmpty else { return "" }
-        let t = player.currentTime - lyr.offset
-        return lyr.lines.first(where: { $0.at > t + 0.2 })?.text ?? ""
+        lyrics?.nextLine(at: player.currentTime) ?? ""
     }
 
     // 进度:拖的时候本地显示,松手才写回 state 和播放器
@@ -1031,6 +922,8 @@ struct TogetherRoomView: View {
                         .font(ChatFont.font(10, weight: .semibold))
                         .foregroundStyle(TogetherSpec.muted)
                         .frame(width: 26, height: 26)
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
                 }
                 .buttonStyle(TogetherPressStyle())
             }
@@ -1069,6 +962,7 @@ struct TogetherRoomView: View {
                 .font(ChatFont.font(11, weight: .semibold))
                 .foregroundStyle(TogetherSpec.muted)
                 .frame(width: 26, height: 26)
+                .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
         }
     }
@@ -1148,6 +1042,7 @@ struct TogetherRoomView: View {
                 }
             }
             .padding(.vertical, 8)
+            .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
         .buttonStyle(TogetherPressStyle())
@@ -1375,11 +1270,12 @@ struct TogetherRoomView: View {
     }
     // MARK: - 遥控:这台在放,谁都能按
 
-    private enum RemoteStage { case idle, lost, offered }
+    // [1127 打回 7] 只有两种状态：没在递 / 正在等对方接手。递给谁都一样。
+    private enum RemoteStage { case idle, waiting }
 
     private var stage: RemoteStage {
         guard let pending = state.pendingHandoff, !pending.to.isEmpty else { return .idle }
-        return pending.to == TogetherActor.ai.rawValue ? .lost : .offered
+        return .waiting
     }
 
     private var remote: some View {
@@ -1388,8 +1284,7 @@ struct TogetherRoomView: View {
                 sectionTitle(TogetherCopy.handoff)
                 switch stage {
                 case .idle:    idleRemote
-                case .lost:    waitingRemote
-                case .offered: offeredRemote
+                case .waiting: waitingRemote
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -1402,7 +1297,7 @@ struct TogetherRoomView: View {
     }
 
     private var idleRemote: some View {
-        Button { aiHoldsRemote ? seizeRemote() : askRemote() } label: {
+        Button { aiHoldsRemote ? takeBackControl() : askRemote() } label: {
             HStack(spacing: 10) {
                 Image(systemName: aiHoldsRemote ? "hand.raised.fill" : "hand.raised")
                     .font(ChatFont.font(12, weight: .medium))
@@ -1424,7 +1319,9 @@ struct TogetherRoomView: View {
     }
     private var waitingRemote: some View {
         HStack(spacing: 10) {
-            Text(TogetherCopy.waitingForHandoff(aiName))
+            Text(state.pendingHandoff?.to == TogetherActor.ai.rawValue
+                 ? TogetherCopy.waitingForHandoff(aiName)
+                 : TogetherCopy.waitingForUserToTakeRemote())
                 .font(ChatFont.font(11.5, design: .serif))
                 .foregroundStyle(TogetherSpec.muted)
                 .frame(maxWidth: .infinity, alignment: .leading)
@@ -1440,28 +1337,6 @@ struct TogetherRoomView: View {
         .background(TogetherSpec.ink(0.04), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
     }
 
-    private var offeredRemote: some View {
-        Button { takeRemote() } label: {
-            HStack(spacing: 10) {
-                Image(systemName: "hand.raised.fill")
-                    .font(ChatFont.font(12, weight: .medium))
-                Text(TogetherCopy.remoteOffered(aiName))
-                    .font(ChatFont.font(12, weight: .medium, design: .monospaced))
-                    .tracking(1.1)
-                    .lineLimit(2)
-                Spacer(minLength: 8)
-                Image(systemName: "checkmark")
-                    .font(ChatFont.font(10, weight: .bold))
-            }
-            .foregroundStyle(TogetherSpec.charcoal.opacity(0.85))
-            .padding(.horizontal, 14)
-            .padding(.vertical, 12)
-            .frame(maxWidth: .infinity)
-            .background(TogetherSpec.ink(0.08), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(TogetherPressStyle())
-    }
 
     // MARK: - 共用零件(跟小胶囊同一套:玻璃面、发丝线、等宽注脚)
 
@@ -1656,11 +1531,11 @@ struct TogetherRoomView: View {
         }
     }
 
-    private func seizeRemote() {
-        guard let t = state.track else { askRemote(); return }
-        let src = state.playback.queueSource
-        _ = player.start(t, from: state.playback.position, by: .user,
-                        queue: resolvedQueue(of: src), queueSource: src)
+    /// [1127 打回 7] 「接回来」只翻控制权，不重播：暂停中不突然出声，
+    /// 播放中不跳回落盘进度。
+    private func takeBackControl() {
+        TogetherStore.shared.claimControl(by: .user)
+        hub.refreshNow()
     }
 
     private func askRemote() {
@@ -1677,11 +1552,6 @@ struct TogetherRoomView: View {
         hub.refreshNow()
     }
 
-    private func takeRemote() {
-        TogetherStore.shared.acceptHandoff()
-        hub.refreshNow()
-        MinisToast.show(TogetherCopy.youDriving, systemImage: "hand.point.right")
-    }
 }
 
 // MARK: - 队列:这一刻往后要放的
@@ -1757,7 +1627,7 @@ struct TogetherRoomQueueSheet: View {
             } else {
                 // 可删（左滑）/ 可排（长按拖动）/ 可清（上面那颗 Clear）
                 List {
-                    ForEach(Array(queuedIds.enumerated()), id: \.element) { index, id in
+                    ForEach(Array(queuedIds.enumerated()), id: \.offset) { index, id in
                         row(id: id, index: index)
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
@@ -1841,6 +1711,7 @@ struct TogetherRoomQueueSheet: View {
             }
             .contentShape(Rectangle())
             .padding(.vertical, 10)
+            .frame(minHeight: 44)
         }
         .buttonStyle(TogetherPressStyle())
     }
@@ -2176,6 +2047,8 @@ extension TogetherRoomView {
             .font(ChatFont.font(12, weight: .medium))
             .foregroundStyle(TogetherSpec.sub)
             .frame(width: 32, height: 32)
+            .frame(width: 44, height: 44)
+            .contentShape(Rectangle())
             .background(TogetherSpec.ink(0.04), in: RoundedRectangle(cornerRadius: 11, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 11, style: .continuous)
@@ -2185,7 +2058,7 @@ extension TogetherRoomView {
 }
 // MARK: - 歌词幕(房间自己的一层)
 
-/// 整页歌词。点一行就跳过去,长按一行把它刻在这首歌上。
+/// 整页歌词。Apple Music 式分级滚动；点行不跳转、长按不刻字（她删过）。
 struct TogetherRoomLyrics: View {
     let track: TogetherTrack?
     let lyrics: TogetherLyrics?
@@ -2206,7 +2079,7 @@ struct TogetherRoomLyrics: View {
                 TogetherLyricsList(lyrics: lyrics,
                                    position: position,
                                    autoLocateOnAppear: true,
-                                   emptyText: TogetherCopy.noLyrics,
+                                   emptyText: track?.title ?? TogetherCopy.title,
                                    loopLine: hub.state.loopLine(trackId: track?.id ?? "", for: persona))
                     .padding(.horizontal, 22)
             }

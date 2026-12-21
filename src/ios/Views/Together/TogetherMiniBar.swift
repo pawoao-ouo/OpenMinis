@@ -75,7 +75,7 @@ struct TogetherMiniBar: View {
             let curOffsetY: CGFloat = isDocked ? (dockYOffset + dockDragY) : 0
 
             let currentWidth: CGFloat = isDocked ? 58 : capsuleWidth
-            let currentHeight: CGFloat = isDocked ? 40 : capsuleHeight
+            let currentHeight: CGFloat = isDocked ? 44 : capsuleHeight
 
             ZStack {
                 ghostPreview(totalWidth: totalW)
@@ -222,7 +222,7 @@ struct TogetherMiniBar: View {
                         }
                     } else {
                         withAnimation(TogetherCurve.springPhysics) {
-                            dockYOffset = max(-450, min(0, dockYOffset + val.translation.height))
+                            dockYOffset = max(-120, min(0, dockYOffset + val.translation.height))
                             dockDragX = 0
                             dockDragY = 0
                         }
@@ -365,7 +365,7 @@ struct TogetherMiniBar: View {
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TogetherPressStyle())
             .accessibilityLabel(player.showsPauseControl ? TogetherCopy.a11yPause : TogetherCopy.a11yPlay)
         }
         .padding(.horizontal, 10)
@@ -385,7 +385,8 @@ struct TogetherMiniBar: View {
                 .tracking(0.2)
                 .foregroundStyle(TogetherSpec.charcoal.opacity(0.85))
                 .lineLimit(1)
-                .minimumScaleFactor(0.62)
+                .minimumScaleFactor(0.5)
+                .allowsTightening(true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
     }
@@ -920,7 +921,7 @@ struct TogetherDeckView: View {
             .frame(width: 28, height: 28)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TogetherPressStyle())
         .frame(width: 44, height: 44)
         .contentShape(Rectangle())
         .accessibilityLabel(label)
@@ -947,7 +948,7 @@ struct TogetherDeckView: View {
             .frame(width: 28, height: 28)
             .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TogetherPressStyle())
         .frame(width: 44, height: 44)
         .contentShape(Rectangle())
         .accessibilityLabel(label)
@@ -1013,7 +1014,7 @@ struct TogetherDeckView: View {
             )
             .shadow(color: .black.opacity(0.02), radius: 4, x: 0, y: 2)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TogetherPressStyle())
         .accessibilityLabel(currentLyricText)
         .accessibilityHint(TogetherCopy.a11yOpenLyrics)
     }
@@ -1209,7 +1210,7 @@ struct TogetherDeckView: View {
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TogetherPressStyle())
             .accessibilityLabel(TogetherCopy.a11yPrevious)
 
             Button {
@@ -1230,7 +1231,7 @@ struct TogetherDeckView: View {
                 .frame(width: 44, height: 44)
                 .contentShape(Circle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TogetherPressStyle())
             .accessibilityLabel(player.showsPauseControl ? TogetherCopy.a11yPause : TogetherCopy.a11yPlay)
 
             Button {
@@ -1245,7 +1246,7 @@ struct TogetherDeckView: View {
                     .frame(width: 44, height: 44)
                     .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TogetherPressStyle())
             .accessibilityLabel(TogetherCopy.a11yNext)
         }
         .frame(maxWidth: .infinity)
@@ -1297,6 +1298,8 @@ struct TogetherDeckView: View {
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
             .background(
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(TogetherSpec.glass(0.7))
@@ -1306,7 +1309,7 @@ struct TogetherDeckView: View {
                     .strokeBorder(TogetherSpec.ink(0.06), lineWidth: 1)
             )
         }
-        .buttonStyle(.plain)
+        .buttonStyle(TogetherPressStyle())
         .accessibilityLabel(dockLine)
     }
 
@@ -1339,7 +1342,8 @@ struct TogetherDeckView: View {
         guard let trackId = player.track?.id else { return nil }
         let cur = player.currentTime
         // 查找当前曲目里在当前秒数（允许往前找最近10秒内）的最新留言
-        return state.notes
+        // [1127 打回 4] 只看当前人设的刻字，别的人设留的不许顶着当前人设名显示。
+        return state.notes(for: persona)
             .filter { $0.trackId == trackId && $0.at <= cur && (cur - $0.at) <= 10 }
             .sorted { $0.at > $1.at }
             .first
@@ -1476,6 +1480,7 @@ struct TogetherLyricsList: View {
                             .background(Capsule().fill(TogetherSpec.glass(0.92)))
                             .overlay(Capsule().strokeBorder(TogetherSpec.ink(0.08), lineWidth: 0.8))
                             .shadow(color: .black.opacity(0.06), radius: 8, x: 0, y: 3)
+                            .frame(minHeight: 44)
                     }
                     .buttonStyle(TogetherPressStyle())
                     .padding(.bottom, 8)
@@ -1534,7 +1539,7 @@ struct TogetherLyricDrawer: View {
                 .padding(.bottom, 0)
             TogetherLyricsList(lyrics: lyrics,
                                position: player.currentTime,
-                               emptyText: TogetherCopy.noLyrics,
+                               emptyText: emptyLyricFallback,
                                loopLine: loopLine)
         }
         .padding(EdgeInsets(top: 24, leading: 24, bottom: 40, trailing: 24))
@@ -1596,10 +1601,15 @@ struct TogetherLyricDrawer: View {
                 .frame(width: 44, height: 44)
                 .contentShape(Rectangle())
             }
-            .buttonStyle(.plain)
+            .buttonStyle(TogetherPressStyle())
             .accessibilityLabel(TogetherCopy.a11yCloseLyrics)
         }
         .padding(.bottom, 16)
+    }
+
+    private var emptyLyricFallback: String {
+        let t = player.track?.title ?? ""
+        return t.trimmingCharacters(in: .whitespaces).isEmpty ? TogetherCopy.title : t
     }
 
     private var loopLine: String? {

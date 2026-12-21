@@ -578,8 +578,10 @@ extension TogetherState {
     }
 
     /// 这个人设能看到的刻字/便签（别的人设留的不看）。
+    /// [1127 打回 4] 旧的 persona==nil 不再「所有人可见」，按 default 人设算——
+    /// 否则别人设的话会顶着当前人设名显示。
     func notes(for persona: String) -> [TogetherNote] {
-        notes.filter { $0.persona == nil || $0.persona == persona }
+        notes.filter { ($0.persona ?? TogetherState.defaultPersona) == persona }
     }
 }
 

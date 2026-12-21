@@ -45,6 +45,54 @@ enum TogetherPolicy {
                                quietSeconds: quietSeconds) ? nil : "quiet-window"
     }
 
+    /// 跟随回放里一条事件该怎么处理。`controller` 是遥控器显示归属——
+    /// [1127 打回 7] 它只影响界面，不改变这个判定；参数留着是为了让
+    /// 测试能证明「遥控器在她手里，AI 照执行」。
+    enum RemoteEventDecision: Equatable {
+        case execute
+        case skip
+        case suppress(String)
+    }
+
+    static func decideRemoteEvent(eventBy: String,
+                                  controller: String?,
+                                  intentAt: Int,
+                                  eventTs: Int,
+                                  userBusyUntil: Int) -> RemoteEventDecision {
+        _ = controller
+        guard eventBy == "ai" else { return .skip }
+        if eventTs < intentAt { return .suppress("stale") }
+        if eventTs < userBusyUntil { return .suppress("quiet-window") }
+        return .execute
+    }
+
+    // MARK: 播放确认（confirmPlaying 的判定，纯函数）
+
+    /// 这一次「已放上」确认成立吗？
+    /// [1127 打回 13] 以前这里断言不到：确认逻辑写死在异步循环里。
+    /// 现在确认与「被抢」都走这两个纯函数，CI 能直接测到竞态形状：
+    /// 同一首歌被重载（当前 item 换过）但盘面写着在放、本机也在响，
+    /// 也算确认成功，不再误报 superseded。
+    static func isPlayConfirmed(trackId: String,
+                                currentTrackId: String?,
+                                stateTrackId: String?,
+                                statePlaying: Bool,
+                                isPlaying: Bool,
+                                rate: Double) -> Bool {
+        currentTrackId == trackId
+            && stateTrackId == trackId
+            && statePlaying
+            && (isPlaying || rate > 0)
+    }
+
+    /// 盘面已经被别的歌占了：这才是 superseded。
+    static func isSuperseded(trackId: String,
+                             stateTrackId: String?,
+                             statePlaying: Bool) -> Bool {
+        guard let st = stateTrackId else { return false }
+        return st != trackId && statePlaying
+    }
+
     // MARK: 不生成锁
 
     /// 落盘的 heldPause 现在永远是 false：播完到头、队尾、来电打断、

@@ -432,7 +432,7 @@ enum ShellCommandPolicy {
         if !redirectSources(trimmed).isEmpty { return false }
         // find/fd 列名可以，但 -exec / -ok / -delete / -fprintf 那些是执行或写盘，
         // 不能当"只看存在"。
-        if firstMatch([#"(?:^|\s)-(exec|execdir|ok|okdir|delete|fprint|fprintf|fls)\b"#], in: trimmed) != nil {
+        if firstMatch([#"(?:^|\s)(?:-(exec|execdir|ok|okdir|delete|fprint|fprintf|fls|x|xargs|X)\b|--(exec|exec-batch)\b)"#], in: trimmed) != nil {
             return false
         }
         return true
@@ -668,7 +668,27 @@ enum ShellCommandPolicy {
         (#"\bmv\b.*\s/(\s|$)"#, "移动整个根目录"),
     ]
 
+    /// [1127 打回 5] 一起听的数据文件（state.json / 曲库 / 歌词）正门都有确认：
+    /// AI 删歌/删歌单走 together_delete 弹审批；shell 直接 rm/mv/改写就是绕过。
+    /// 碰到这些路径的删改一律降成「先问」，她点头才跑。
+    private static let togetherDataPaths = #"(/var/minis/(shared/)?(together|music)/|shared/(together|music)/)"#
+
+    private static func togetherDataMutationHit(in command: String) -> String? {
+        guard firstMatch([togetherDataPaths], in: command) != nil else { return nil }
+        let mutating: [String] = [
+            #"\b(rm|rmdir|mv|truncate|tee|shred|unlink)\b"#,
+            #"\bsed\s+-i"#,
+            #">\s*[^\s;|&]*"#,
+            #"\bpython3?\s+-c\b.*(write|open\()"#,
+        ]
+        for p in mutating where firstMatch([p], in: command) != nil {
+            return "删改一起听数据"
+        }
+        return nil
+    }
+
     private static func dangerHit(in command: String) -> String? {
+        if let hit = togetherDataMutationHit(in: command) { return hit }
         for (pattern, label) in dangerPatterns {
             guard firstMatch([pattern], in: command) != nil else { continue }
             // 递归删除落在自己的临时地盘里不算危险：工作区、offloads、/tmp。

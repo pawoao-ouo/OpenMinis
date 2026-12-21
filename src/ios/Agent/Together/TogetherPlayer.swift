@@ -23,7 +23,6 @@ enum TogetherAIPlayResult {
     case playing(title: String)
     case trackNotFound(trackId: String)
     case fileMissing(title: String)
-    case heldPause(title: String)
     case quietWindow(title: String)
     case itemFailed(title: String)
     case timeout(title: String)
@@ -43,8 +42,6 @@ enum TogetherAIPlayResult {
             return "Could not play: no track with id \"\(trackId)\" in the library. Do not say it is playing."
         case .fileMissing(let title):
             return "Could not play \"\(title)\": the audio file is missing. Do not say it is playing."
-        case .heldPause(let title):
-            return "Did not play \"\(title)\": the user pressed pause and is holding it. Do not override a held pause — tell the user to press play when the user wants music."
         case .quietWindow(let title):
             return "Did not play \"\(title)\": the user just acted (within 2s). Wait and retry later; do not say it is playing."
         case .itemFailed(let title):
@@ -118,6 +115,9 @@ final class TogetherPlayer: ObservableObject {
     /// [一起听全修 12-20] 旧 userHeldPause 锁已删：暂停只是状态，不是权限收回。
     /// 现在只剩 lastUserIntentAt 的两秒防抢窗。
     private var pendingPause = false
+
+    /// 给工具层读的防抢窗基准（AI 的 mode/queue 也走同一道窗）。
+    var lastUserIntentSeconds: Int { lastUserIntentAt }
     /// 随机播放的固定顺序。队列不变就不重洗；落盘一份（shuffleOrder），
     /// App 重开还是同一副牌，当前这首钉在原地。
     private var shufflePlan: [String] = []
@@ -277,9 +277,14 @@ final class TogetherPlayer: ObservableObject {
             return "Not paused: the user just acted (within 2s). Wait and retry; do not say it is paused."
         }
         startFollowing()
-        if isPlaying || duckDepth > 0 { pause() }
-        store.setPlaying(false, by: .ai, heldPause: false)
-        return isPlaying ? "Could not pause." : "Paused."
+        // [1127 打回 2] 加载中也必须真暂停：pause() 在 player 已装但还没 ready
+        // 时会记 pendingPause，ready 时先判它，不许自己响起来。
+        if isPlaying || duckDepth > 0 || player != nil {
+            pause()
+        }
+        store.setPlaying(false, by: .ai, heldPause: TogetherPolicy.heldPauseAfterStop())
+        if isPlaying { return "Could not pause." }
+        return "Paused."
     }
 
     @discardableResult
@@ -386,10 +391,11 @@ final class TogetherPlayer: ObservableObject {
             // 但歌其实放上了（12-02 / 12-19 / 12-20 三次误报）。现在只认
             // 事实：当前这首还是不是它、有没有在响、state 是不是写着在放。
             let currentId = track?.id
+            let st = store.load()
             if currentId != trackId {
-                // 换了别的歌：看 state 是不是也被别的歌占了；只是还没装回来就再等。
-                let st = store.load()
-                if let stTrack = st.track, stTrack.id != trackId, st.playback.playing {
+                if TogetherPolicy.isSuperseded(trackId: trackId,
+                                               stateTrackId: st.track?.id,
+                                               statePlaying: st.playback.playing) {
                     return .superseded(title: trackTitle)
                 }
             } else if let item = player?.currentItem {
@@ -408,9 +414,13 @@ final class TogetherPlayer: ObservableObject {
             }
             // 再核对一次盘面：歌已经放上了（state 写着在放且本机就是这首），
             // 不等 item 状态也能认成功——别让一次重载把成功误报成失败。
-            let fresh = store.load()
-            if fresh.track?.id == trackId, fresh.playback.playing,
-               track?.id == trackId, isPlaying || (player?.rate ?? 0) > 0 {
+            if TogetherPolicy.isPlayConfirmed(
+                trackId: trackId,
+                currentTrackId: track?.id,
+                stateTrackId: st.track?.id,
+                statePlaying: st.playback.playing,
+                isPlaying: isPlaying,
+                rate: player?.rate ?? 0) {
                 return .playing(title: trackTitle)
             }
             // 压音期间不算进确认期限：歌没坏，只是被语音压着在等着。
@@ -421,11 +431,18 @@ final class TogetherPlayer: ObservableObject {
         }
         // 最后再读一次盘面：歌真的在放就认成功，不再误报被抢。
         let finalState = store.load()
-        if finalState.track?.id == trackId, finalState.playback.playing,
-           track?.id == trackId, isPlaying || (player?.rate ?? 0) > 0 {
+        if TogetherPolicy.isPlayConfirmed(
+            trackId: trackId,
+            currentTrackId: track?.id,
+            stateTrackId: finalState.track?.id,
+            statePlaying: finalState.playback.playing,
+            isPlaying: isPlaying,
+            rate: player?.rate ?? 0) {
             return .playing(title: trackTitle)
         }
-        if finalState.track?.id != trackId, finalState.playback.playing {
+        if TogetherPolicy.isSuperseded(trackId: trackId,
+                                       stateTrackId: finalState.track?.id,
+                                       statePlaying: finalState.playback.playing) {
             return .superseded(title: trackTitle)
         }
         return .timeout(title: trackTitle)
@@ -792,7 +809,11 @@ final class TogetherPlayer: ObservableObject {
     func restoreIfNeeded() {
         guard !isActive else { return }
         let state = store.load()
-        guard let t = state.track, let url = store.audioURL(for: t),
+        // [1127 打回 11] 恢复时查曲库：库里没有这首（文件被删/被清退）就不装，
+        // 别把幽灵歌装回播放器。
+        guard let t = state.track,
+              store.library().track(id: t.id) != nil,
+              let url = store.audioURL(for: t),
               FileManager.default.fileExists(atPath: url.path) else { return }
         // [一起听全修 12-20] 冷启动不推导锁：只认 state 里的 playing，
         // 旧文件里残留的 heldPause 不再压人。
@@ -852,11 +873,8 @@ final class TogetherPlayer: ObservableObject {
             guard let still = current.pendingHandoff,
                   still.requestedAt == requestedAt,
                   TogetherStore.now() - requestedAt >= Self.handoffTimeoutSeconds else { return }
-            if to == "ai" {
-                _ = self.store.acceptHandoff(requestedAt: requestedAt)
-            } else {
-                _ = self.store.expireHandoff(requestedAt: requestedAt)
-            }
+            // [1127 打回 7] 双向同规矩：超时都作废，不替任何一方接手。
+            if !to.isEmpty { _ = self.store.expireHandoff(requestedAt: requestedAt) }
         }
     }
 
@@ -868,11 +886,6 @@ final class TogetherPlayer: ObservableObject {
 
     /// Hub 推来的新状态：先落定递交，再逐条回放事件，最后收敛"当前这首"。
     private func followState(_ state: TogetherState) {
-        // 遥控器在谁手里，就听谁的：先取快照里的 by；下面落定成功时
-        // 再按新控制权改——回放不拿旧控制权判新命令。声明必须在落定块
-        // 之前，落定成功那句赋值（controller = pending.to）才找得到它。
-        var controller = state.playback.by
-
         // 递交落定：递给他的等 10 秒，他有时间从 shell 那边接手，
         // 超时 App 替他落定。递给她的绝不自动接手——她没按"接过遥控器"，
         // 遥控器就还在原来那个人手里；她不理，超时这笔递交作废。
@@ -882,14 +895,9 @@ final class TogetherPlayer: ObservableObject {
         if let pending = state.pendingHandoff, !pending.to.isEmpty {
             scheduleHandoffWatchdog(pending)
             if TogetherStore.now() - pending.requestedAt >= Self.handoffTimeoutSeconds {
-                if pending.to == "ai" {
-                    if store.acceptHandoff(requestedAt: pending.requestedAt) {
-                        // 这一轮的回放就按新控制权判：快照里的 by 还是旧的。
-                        controller = pending.to
-                    }
-                } else {
-                    _ = store.expireHandoff(requestedAt: pending.requestedAt)
-                }
+                // [1127 打回 7] 双向同规矩：超时一律作废；控制权只在对方
+                // 显式接手（acceptHandoff / claimControl）时才翻。
+                _ = store.expireHandoff(requestedAt: pending.requestedAt)
             }
         } else {
             cancelHandoffWatchdog()
@@ -921,11 +929,9 @@ final class TogetherPlayer: ObservableObject {
                 // 递过来的人当场拿到控制权，那一条之后的命令按新控制权判。
                 // 但递交已经在 pending 里走流程时，旧的 handoff 事件不许再翻一次盘。
                 if ev.type == "handoff" {
+                    // 递交事件只挪游标：控制权在对方显式接手时才翻，
+                    // 归属也不再拦执行（[1127 打回 7]）。
                     seenEventId = ev.id
-                    if state.pendingHandoff == nil,
-                       let next = ev.detail?.text, !next.isEmpty {
-                        controller = next
-                    }
                     continue
                 }
                 // 上报过的压住记录：只挪游标，不执行、不再上报。
@@ -936,23 +942,23 @@ final class TogetherPlayer: ObservableObject {
                 // [一起听全修 12-20] 遥控器归属只管显示，不拦执行：只认
                 // 「这条是不是 AI 的命令」，不再看 controller 在谁手里。
                 // 她自己的命令（by == user）不归这里管，游标照挪。
-                guard TogetherPolicy.shouldExecute(eventBy: ev.by) else {
+                switch TogetherPolicy.decideRemoteEvent(
+                    eventBy: ev.by,
+                    controller: state.playback.by,
+                    intentAt: lastUserIntentAt,
+                    eventTs: ev.ts,
+                    userBusyUntil: userBusyUntil) {
+                case .skip:
                     seenEventId = ev.id
                     continue
-                }
-
-                // 两秒防抢窗 + 旧命令（比她最后一次手动还旧）才压住；
-                // 压住的先记游标、再上报：上报写盘会触发新一轮回放，
-                // 游标没先挪，那条命令会在下一轮里被重复上报。
-                if ev.ts < lastUserIntentAt {
+                case .suppress(let reason):
+                    // 压住的先记游标、再上报：上报写盘会触发新一轮回放，
+                    // 游标没先挪，那条命令会在下一轮里被重复上报。
                     seenEventId = ev.id
-                    store.reportSuppressed(original: ev, reason: "stale")
+                    store.reportSuppressed(original: ev, reason: reason)
                     continue
-                }
-                if ev.ts < userBusyUntil {
-                    seenEventId = ev.id
-                    store.reportSuppressed(original: ev, reason: "quiet-window")
-                    continue
+                case .execute:
+                    break
                 }
 
                 seenEventId = ev.id
@@ -963,7 +969,8 @@ final class TogetherPlayer: ObservableObject {
         // 收敛"当前这首"：shell 直接写了 state.track、没走事件流时，
         // 面板不能还停在另一首歌上。只在她没攥着暂停、最近两秒没亲手动过时跟过去，
         // 刚点的歌、刚拖的进度绝不被顶回去。
-        if let shared = state.track, shared.id != track?.id {
+        if let shared = state.track, shared.id != track?.id,
+           store.library().track(id: shared.id) != nil {
             let recentUser = TogetherStore.now() - lastUserIntentAt <= TogetherPlayer.aiQuietSeconds
             if !recentUser {
                 load(shared, from: state.playback.position,
@@ -1176,11 +1183,16 @@ final class TogetherPlayer: ObservableObject {
                       let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
                 switch type {
                 case .began:
-                    self.interruptedWhilePlaying = self.isPlaying
-                    // [一起听全修 12-20] 打断只写停，不生成锁（heldPause 永远 false）。
-                    if self.isPlaying {
+                    // [1127 打回 3] 压音期间 isPlaying 已经是 false，但歌确实
+                    // 准备续播：按 duckedWasPlaying 认这次打断，真停、真还名额、
+                    // 真落盘，别等通话结束又自己响起来。
+                    let wasAudible = self.isPlaying || (self.duckDepth > 0 && self.duckedWasPlaying)
+                    self.interruptedWhilePlaying = wasAudible
+                    if wasAudible {
+                        self.duckedWasPlaying = false
                         self.pause()
-                        self.store.setPlaying(false, by: self.preservedActor(), heldPause: TogetherPolicy.heldPauseAfterStop())
+                        self.store.setPlaying(false, by: self.preservedActor(),
+                                              heldPause: TogetherPolicy.heldPauseAfterStop())
                     }
                 case .ended:
                     let options = (note.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt)
@@ -1207,9 +1219,14 @@ final class TogetherPlayer: ObservableObject {
                 guard let raw = note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
                       let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
                 // 耳机拔掉：停下并落盘。插回去不自动恢复，等她自己按。
-                if reason == .oldDeviceUnavailable, self.isPlaying {
+                // [1127 打回 3] 压音期间也认（duckedWasPlaying），并且清掉
+                // 续播意图，不然语音一结束歌又出来。
+                if reason == .oldDeviceUnavailable,
+                   self.isPlaying || (self.duckDepth > 0 && self.duckedWasPlaying) {
+                    self.duckedWasPlaying = false
                     self.pause()
-                    self.store.setPlaying(false, by: self.preservedActor())
+                    self.store.setPlaying(false, by: self.preservedActor(),
+                                          heldPause: TogetherPolicy.heldPauseAfterStop())
                 }
             }
         })

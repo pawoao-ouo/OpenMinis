@@ -26,7 +26,8 @@ extension AIChatViewModel {
 
     /// [一起听全修 12-20] 一起听原生工具的执行体：一次调用一个动作，
     /// 结果文本原样回给模型（只有成功的那句才可以说做到了）。
-    static func runTogetherTool(name: String, args: [String: Any]) async -> (output: String, success: Bool) {
+    static func runTogetherTool(name: String, args: [String: Any],
+                                personaId: String) async -> (output: String, success: Bool) {
         func str(_ k: String) -> String {
             (args[k] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -81,14 +82,44 @@ extension AIChatViewModel {
             let r = TogetherPlayer.shared.seekForAI(to: p)
             return (r, r.hasPrefix("Seeked"))
         case "together_mode":
+            guard TogetherPolicy.shouldExecuteAICommand(
+                secondsSinceUserIntent: TogetherStore.now() - TogetherPlayer.shared.lastUserIntentSeconds,
+                quietSeconds: TogetherPolicy.aiQuietSeconds) else {
+                return ("Not changed: the user just acted (within 2s). Wait and retry.", false)
+            }
             var out: [String] = []
             if let sh = args["shuffle"] as? Bool { out.append(TogetherPlayer.shared.setShuffleForAI(sh)) }
             let rep = str("repeat").lowercased()
             if !rep.isEmpty { out.append(TogetherPlayer.shared.setRepeatForAI(rep)) }
             return (out.isEmpty ? "No mode change given." : out.joined(separator: " "), !out.isEmpty)
+        case "together_note":
+            guard let at = num("at") else { return ("Missing 'at' (seconds).", false) }
+            let text = str("text")
+            guard !text.isEmpty else { return ("Missing 'text'.", false) }
+            let ok = TogetherStore.shared.addNote(at: at, text: text, by: .ai,
+                                                  trackId: nil, personaId: personaId)
+            return (ok ? "Line saved at \(Int(at))s for this persona."
+                       : "Not saved: no track playing, or this persona already left its line this listen.",
+                    ok)
+        case "together_mood":
+            let word = str("word")
+            guard !word.isEmpty else { return ("Missing 'word'.", false) }
+            let intensity = Int(num("intensity") ?? 3)
+            TogetherStore.shared.setMood(word, intensity: intensity, personaId: personaId)
+            return ("Mood set for this persona.", true)
+        case "together_resonance":
+            let whisper = str("whisper")
+            guard !whisper.isEmpty else { return ("Missing 'whisper'.", false) }
+            TogetherStore.shared.triggerResonance(from: .ai, whisper: whisper, personaId: personaId)
+            return ("Resonance sent for this persona.", true)
         case "together_delete":
             // [一起听全修 12-20] AI 删歌/删歌单必须她点头：弹一次审批，
-            // 没批准就只回拒绝，不执行。
+            // 没批准就只回拒绝，不执行。防抢窗也一视同仁。
+            guard TogetherPolicy.shouldExecuteAICommand(
+                secondsSinceUserIntent: TogetherStore.now() - TogetherPlayer.shared.lastUserIntentSeconds,
+                quietSeconds: TogetherPolicy.aiQuietSeconds) else {
+                return ("Not deleted: the user just acted (within 2s). Wait and retry.", false)
+            }
             let kind = str("kind").lowercased()
             let id = str("id")
             guard !id.isEmpty, kind == "track" || kind == "playlist" else {
@@ -108,6 +139,11 @@ extension AIChatViewModel {
             return ("Deleted the playlist \"\(label)\" (soft delete, restorable from Deleted).", true)
         case "together_queue":
             let action = str("action").lowercased()
+            if action != "get", !TogetherPolicy.shouldExecuteAICommand(
+                secondsSinceUserIntent: TogetherStore.now() - TogetherPlayer.shared.lastUserIntentSeconds,
+                quietSeconds: TogetherPolicy.aiQuietSeconds) {
+                return ("Not changed: the user just acted (within 2s). Wait and retry.", false)
+            }
             let store = TogetherStore.shared
             switch action {
             case "get":
@@ -1265,10 +1301,15 @@ extension AIChatViewModel {
 
         case "together_play", "together_pause", "together_resume", "together_next",
              "together_prev", "together_seek", "together_mode", "together_queue",
-             "together_lib", "together_delete":
+             "together_lib", "together_delete", "together_note", "together_mood",
+             "together_resonance":
             // [一起听全修 12-20] 一起听原生工具全家：一次调用一个动作，
             // 不再绕 shell 找 together 命令。结果原样回给模型。
-            let togetherResult = await Self.runTogetherTool(name: tu.name, args: toolArgs)
+            // [1127 打回 4/5] 刻字/心情/共振都带当前人设，绝不写 nil。
+            let togetherPersona = SoulStore.displayPersonaId(sessionPersonaId)
+            let togetherResult = await Self.runTogetherTool(name: tu.name, args: toolArgs,
+                                                           personaId: togetherPersona)
+
             toolOutput = togetherResult.output
             toolSuccess = togetherResult.success
 

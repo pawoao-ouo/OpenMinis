@@ -65,11 +65,54 @@ struct TogetherCoreTests {
               TogetherPolicy.shouldExecuteAICommand(secondsSinceUserIntent: 3))
         checkEq("旧 heldPause 落盘一律 false", TogetherPolicy.heldPauseAfterStop(), false)
 
+        // [1127 打回 13] 真扫描路径：TogetherStore.reconcile 用的就是这个函数，
+        // 这里补一条「她真机上那种」的组合：老条目 lyrics 空、旁挂 .lrc 后到。
+        checkEq("真扫描：老条目 + 旁挂后到 → 补登记",
+                TogetherPolicy.lyricRegistration(existing: nil, sidecarCopied: true,
+                                                idFileExists: false, trackId: "t_old"),
+                "lyrics/t_old.lrc")
+        checkEq("真扫描：已经登记的不会被改写",
+                TogetherPolicy.lyricRegistration(existing: "lyrics/t_old.lrc", sidecarCopied: true,
+                                                idFileExists: true, trackId: "t_old"), nil)
+
+        print("\n[2b] 播放确认：别把已经放上的歌报成被抢")
+        check("盘面写着在放 + 本机在响 + 同一首 → 确认",
+              TogetherPolicy.isPlayConfirmed(trackId: "t1", currentTrackId: "t1",
+                                             stateTrackId: "t1", statePlaying: true,
+                                             isPlaying: true, rate: 1))
+        check("item 刚重载（isPlaying=false 但 rate>0）也算确认",
+              TogetherPolicy.isPlayConfirmed(trackId: "t1", currentTrackId: "t1",
+                                             stateTrackId: "t1", statePlaying: true,
+                                             isPlaying: false, rate: 1))
+        check("盘面已经被别的歌占了 → 才是 superseded",
+              TogetherPolicy.isSuperseded(trackId: "t1", stateTrackId: "t2", statePlaying: true))
+        check("盘面就是这首 → 不是 superseded",
+              !TogetherPolicy.isSuperseded(trackId: "t1", stateTrackId: "t1", statePlaying: true))
+        check("盘面停着 → 不是 superseded",
+              !TogetherPolicy.isSuperseded(trackId: "t1", stateTrackId: "t2", statePlaying: false))
+
         print("\n[3] 遥控器在她手里，AI 仍然能暂停")
         check("AI 事件照执行（归属只管显示）", TogetherPolicy.shouldExecute(eventBy: "ai"))
         check("她的命令不算 AI 命令", !TogetherPolicy.shouldExecute(eventBy: "user"))
         check("AI 暂停只过 2 秒窗",
               TogetherPolicy.shouldExecuteAICommand(secondsSinceUserIntent: 5))
+        // [1127 打回 13] 遥控器在她手里，跟随回放照执行 AI 事件（真门口径）
+        checkEq("遥控器在她手里，AI pause 照执行",
+                TogetherPolicy.decideRemoteEvent(eventBy: "ai", controller: "user",
+                                                 intentAt: 0, eventTs: 100, userBusyUntil: 0),
+                .execute)
+        checkEq("她刚动过 1 秒内，AI 命令被 quiet-window 压住并回报",
+                TogetherPolicy.decideRemoteEvent(eventBy: "ai", controller: "user",
+                                                 intentAt: 50, eventTs: 51, userBusyUntil: 52),
+                .suppress("quiet-window"))
+        checkEq("比她最后一次手动还旧 → stale",
+                TogetherPolicy.decideRemoteEvent(eventBy: "ai", controller: "user",
+                                                 intentAt: 50, eventTs: 40, userBusyUntil: 52),
+                .suppress("stale"))
+        checkEq("她自己的事件不重放",
+                TogetherPolicy.decideRemoteEvent(eventBy: "user", controller: "user",
+                                                 intentAt: 0, eventTs: 100, userBusyUntil: 0),
+                .skip)
 
         print("\n[4] 加载窗口里暂停")
         check("ready 时不认在放（pendingPause）",
@@ -133,6 +176,26 @@ struct TogetherCoreTests {
         if let s = TogetherLyrics.decodeLyricData(utf16) {
             check("UTF-16(BOM,LE) 能读", s.contains("他"))
         } else { check("UTF-16(BOM,LE) 能读", false) }
+
+        print("\n[接线] 政策函数就是生产路径")
+        let here = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let agentDir = here.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Agent/Together")
+        func src(_ name: String) -> String {
+            (try? String(contentsOf: agentDir.appendingPathComponent(name), encoding: .utf8)) ?? ""
+        }
+        let storeSrc = src("TogetherStore.swift")
+        let playerSrc = src("TogetherPlayer.swift")
+        check("store 的扫描自愈调 TogetherPolicy.lyricRegistration",
+              storeSrc.contains("TogetherPolicy.lyricRegistration("))
+        check("播放器跟随回放走 decideRemoteEvent",
+              playerSrc.contains("TogetherPolicy.decideRemoteEvent("))
+        check("播放器确认走 isPlayConfirmed / isSuperseded",
+              playerSrc.contains("TogetherPolicy.isPlayConfirmed(")
+              && playerSrc.contains("TogetherPolicy.isSuperseded("))
+        check("AI 加载中暂停真的会进 pause()（pendingPause 路径）",
+              playerSrc.contains("player != nil {")
+              && playerSrc.contains("pendingPause = true"))
 
         if failures > 0 {
             print("\n\(failures) FAILURE(S)")

@@ -39,6 +39,11 @@ final class TogetherStateHub: ObservableObject {
     private var lastStateRevision: Int
     private var lastLibraryMtime: Date?
     private var lastMusicDirMtime: Date?
+    /// [一起听 1127 打回 1] 歌词目录和 music 子目录也要看：词后到落在
+    /// lyrics/<id>.lrc、或歌放进 music 的子目录，只看 index 和 music 根
+    /// 的 mtime 永远发现不了，自愈扫描不跑，四处 onChange 就是空挂。
+    private var lastLyricsDirMtime: Date?
+    private var lastMusicTreeStamp: String?
 
     private init() {
         let store = TogetherStore.shared
@@ -83,6 +88,8 @@ final class TogetherStateHub: ObservableObject {
     func refreshLibraryNow() {
         lastLibraryMtime = nil
         lastMusicDirMtime = nil
+        lastLyricsDirMtime = nil
+        lastMusicTreeStamp = nil
         refreshLibraryIfNeeded()
     }
 
@@ -102,11 +109,37 @@ final class TogetherStateHub: ObservableObject {
         let store = TogetherStore.shared
         let libMtime = Self.mtime(of: store.libraryURL)
         let dirMtime = Self.mtime(of: store.musicDirectory)
-        guard libMtime != lastLibraryMtime || dirMtime != lastMusicDirMtime else { return }
+        let lyricsMtime = Self.mtime(of: store.lyricsDirectory)
+        let treeStamp = Self.treeStamp(of: store.musicDirectory)
+        guard libMtime != lastLibraryMtime
+            || dirMtime != lastMusicDirMtime
+            || lyricsMtime != lastLyricsDirMtime
+            || treeStamp != lastMusicTreeStamp else { return }
         lastLibraryMtime = libMtime
         lastMusicDirMtime = dirMtime
+        lastLyricsDirMtime = lyricsMtime
+        lastMusicTreeStamp = treeStamp
+        // library() 内部会 reconcile：歌词目录/子目录的变化在这里被消纳，
+        // 老歌 lyrics 空着的会在同一趟里补登记。
         let lib = store.library()
         if lib != library { library = lib }
+    }
+
+    /// music 目录（含子目录）的轻量指纹：只数目录项数和目录 mtime，
+    /// 不读文件内容。子目录里加歌会改子目录 mtime，这里能看见。
+    private static func treeStamp(of root: URL) -> String {
+        let fm = FileManager.default
+        guard let en = fm.enumerator(at: root,
+                                    includingPropertiesForKeys: [.isDirectoryKey, .contentModificationDateKey],
+                                    options: [.skipsHiddenFiles]) else { return "-" }
+        var parts: [String] = []
+        for case let url as URL in en {
+            let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey])
+            if vals?.isDirectory == true {
+                parts.append("\(url.lastPathComponent):\(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0)")
+            }
+        }
+        return "\(parts.count)|\(parts.sorted().joined(separator: ","))"
     }
 
     private static func mtime(of url: URL) -> Date? {

@@ -362,6 +362,35 @@ extension AIChatViewModel {
                 required: ["action"], propertyOrdering: ["tool_title", "action", "trackId", "ids"]
             ),
             AgentToolDefinition(
+                name: "together_note",
+                description: "Leave a line at a second on the current Together track. Counts against the per-listen quota (one line per persona per listen) — the result says whether it was saved.",
+                parameters: [
+                    "tool_title": AgentToolParam(type: .string, description: "Optional: concise summary."),
+                    "at": AgentToolParam(type: .integer, description: "Position in seconds of the current track."),
+                    "text": AgentToolParam(type: .string, description: "The line to leave."),
+                ],
+                required: ["at", "text"], propertyOrdering: ["tool_title", "at", "text"]
+            ),
+            AgentToolDefinition(
+                name: "together_mood",
+                description: "Set the mood word shown in the Together panel, for the current persona only.",
+                parameters: [
+                    "tool_title": AgentToolParam(type: .string, description: "Optional: concise summary."),
+                    "word": AgentToolParam(type: .string, description: "One short mood word."),
+                    "intensity": AgentToolParam(type: .integer, description: "1-5, default 3."),
+                ],
+                required: ["word"], propertyOrdering: ["tool_title", "word", "intensity"]
+            ),
+            AgentToolDefinition(
+                name: "together_resonance",
+                description: "Send a resonance whisper to the shared Together panel, for the current persona only.",
+                parameters: [
+                    "tool_title": AgentToolParam(type: .string, description: "Optional: concise summary."),
+                    "whisper": AgentToolParam(type: .string, description: "One short line."),
+                ],
+                required: ["whisper"], propertyOrdering: ["tool_title", "whisper"]
+            ),
+            AgentToolDefinition(
                 name: "together_delete",
                 description: "Delete a track or a playlist from Together. Deletion is permanent and always asks the user for confirmation first. The result is the truth: only a result that says it is deleted means it is gone.",
                 parameters: [
@@ -1038,7 +1067,7 @@ public final class ToolCatalogRouter: @unchecked Sendable {
         "minis-model-use": ["shell_execute"],
         "minis-theme": ["shell_execute"],
         "open_terminal": ["shell_execute"],
-        "together": ["together_play", "together_pause", "together_resume", "together_next", "together_prev", "together_seek", "together_mode", "together_queue", "together_lib", "together_delete"],
+        "together": ["together_play", "together_pause", "together_resume", "together_next", "together_prev", "together_seek", "together_mode", "together_queue", "together_lib", "together_delete", "together_note", "together_mood", "together_resonance"],
         "device_data_tools": ["weather", "currentLocation", "calendarQuery", "calendarCreate", "remindersQuery", "remindersCreate", "remindersComplete", "healthSummary"],
         "memory_tools": ["memory_write", "memory_get"],
         "skills_catalog": ["file_read", "shell_execute"],

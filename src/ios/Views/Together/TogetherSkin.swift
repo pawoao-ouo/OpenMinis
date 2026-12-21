@@ -132,8 +132,8 @@ enum TogetherCopy {
     @MainActor static func waitingForHandoff(_ name: String) -> String {
         String(format: AppLocalized("Waiting for %@ to take the remote…", comment: "一起听 · 等待接手遥控器"), name)
     }
-    @MainActor static func remoteOffered(_ name: String) -> String {
-        String(format: AppLocalized("Remote offered to %@", comment: "一起听 · 遥控器已递出"), name)
+    @MainActor static func waitingForUserToTakeRemote() -> String {
+        AppLocalized("Waiting for you to take the remote…", comment: "一起听 · 等她接手遥控器")
     }
     // 无障碍标签：图标按钮不能只有图形。
     static var a11yPlay: String { AppLocalized("Play", comment: "一起听 · 无障碍：播放") }

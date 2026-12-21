@@ -265,7 +265,16 @@ final class TogetherStore {
             togetherLogger.warning("[Together][Lyrics] file missing track=\(track.id) path=\(rel)")
             return nil
         }
-        return parseLyricsFile(url, trackId: track.id, source: "field")
+        if let parsed = parseLyricsFile(url, trackId: track.id, source: "field") {
+            return parsed
+        }
+        // [1127 打回 11] 登记的那份是空文件/解析零行时，不许遮住旁挂的好词：
+        // 回退到和音频同目录的 <name>.lrc。
+        if let audio = audioURL(for: track), let sidecar = Self.sidecarLRC(beside: audio),
+           sidecar.path != url.path {
+            return parseLyricsFile(sidecar, trackId: track.id, source: "sidecar-retry")
+        }
+        return nil
     }
 
     /// 把 lyrics 字段 / 旁挂 / lyrics/<id>.lrc 解析成真实文件 URL。
@@ -449,23 +458,51 @@ final class TogetherStore {
         }
 
         // [歌词自愈] 老歌 lyrics 空着但词已经到位（旁挂同名 .lrc / lyrics/<id>.lrc）：
-        // 补登记，不用等她重扫整库。
+        // 补登记，不用等她重扫整库。判定走 TogetherPolicy.lyricRegistration——
+        // CI 断言测的就是这条生产路径，不是另写一份。
         for i in lib.tracks.indices {
             let t = lib.tracks[i]
-            if let l = t.lyrics, !l.isEmpty { continue }
-            if let audio = audioURL(for: t), let lrc = Self.sidecarLRC(beside: audio),
-               copyLyricsFile(lrc, id: t.id) {
-                lib.tracks[i].lyrics = "lyrics/\(t.id).lrc"
-                changed = true
-            } else if fm.fileExists(atPath: lyricsDirectory.appendingPathComponent("\(t.id).lrc").path) {
-                lib.tracks[i].lyrics = "lyrics/\(t.id).lrc"
+            var sidecarCopied = false
+            if let audio = audioURL(for: t), let lrc = Self.sidecarLRC(beside: audio) {
+                sidecarCopied = copyLyricsFile(lrc, id: t.id)
+            }
+            let idFileExists = fm.fileExists(atPath: lyricsDirectory.appendingPathComponent("\(t.id).lrc").path)
+            if let registered = TogetherPolicy.lyricRegistration(
+                existing: t.lyrics,
+                sidecarCopied: sidecarCopied,
+                idFileExists: idFileExists,
+                trackId: t.id) {
+                lib.tracks[i].lyrics = registered
                 changed = true
             }
         }
 
+        // [1127 打回 11] 存量复验清退：以前扫进来的 ogg/opus（iOS 播不了）
+        // 和实测验不过的老条目，别留在库里当死歌。
+        let beforePrune = lib.tracks.count
+        var prunedIds = Set<String>()
+        lib.tracks.removeAll { t in
+            guard let f = t.file, f.hasPrefix("music/") else { return false }
+            let ext = (f as NSString).pathExtension.lowercased()
+            if ext == "ogg" || ext == "opus" {
+                prunedIds.insert(t.id)
+                return true
+            }
+            guard let audio = audioURL(for: t) else { return false }
+            if !Self.isPlayableSync(audio) {
+                prunedIds.insert(t.id)
+                return true
+            }
+            return false
+        }
+        if lib.tracks.count != beforePrune {
+            changed = true
+            togetherLogger.info("[Together] 清退不可播条目 \(beforePrune - lib.tracks.count) 条")
+        }
+
         // 文件被删了/改名了，index 里那条也别留着当幽灵。
         let before = lib.tracks.count
-        var deadTrackIds = Set<String>()
+        var deadTrackIds = prunedIds
         lib.tracks.removeAll { track in
             guard let f = track.file, f.hasPrefix("music/") else { return false }
             let exists = fm.fileExists(atPath: audioURL(for: track)?.path ?? "")
@@ -517,7 +554,14 @@ final class TogetherStore {
         let fm = FileManager.default
         try? fm.createDirectory(at: lyricsDirectory, withIntermediateDirectories: true)
         let dest = lyricsDirectory.appendingPathComponent("\(id).lrc")
-        if fm.fileExists(atPath: dest.path) { return true }
+        if fm.fileExists(atPath: dest.path) {
+            // [1127 打回 11] 目标是空文件时不当成功：空词遮住旁挂的好词，
+            // 用户永远看不见歌词。空就覆盖成旁挂这份。
+            let attrs = try? fm.attributesOfItem(atPath: dest.path)
+            let size = (attrs?[.size] as? NSNumber)?.intValue ?? 0
+            if size > 0 { return true }
+            try? fm.removeItem(at: dest)
+        }
         do {
             try fm.copyItem(at: source, to: dest)
             return true
@@ -804,10 +848,9 @@ extension TogetherStore {
         }
     }
 
-    /// 播放/暂停。heldPause 只在调用方明确知道时传：她攥住的暂停要落盘；
-    /// 来电打断的暂停也要落盘攥住（通话中杀进程重开不能自己响），
-    /// 打断结束恢复时由打断处理自己清掉。耳机拔掉的暂停不攥——
-    /// 插回去从不自动恢复，文件里"停着"就够了。
+    /// 播放/暂停。[1127 打回 12] heldPause 不再是锁，也不再攥住任何一方：
+    /// 参数只为兼容旧调用点保留，新代码一律传 TogetherPolicy.heldPauseAfterStop()
+    /// （永 false）。暂停只是状态，谁都可以再显式 play/resume。
     func setPlaying(_ playing: Bool, by actor: TogetherActor, heldPause: Bool? = nil) {
         mutate(by: actor, event: playing ? "resume" : "pause") { state in
             state.playback.playing = playing
@@ -941,11 +984,23 @@ extension TogetherStore {
     @discardableResult
     func expireHandoff(requestedAt: Int) -> Bool {
         mutateOrReject(by: .ai, event: "handoff.expired") { state in
+            // [1127 打回 7] 双向同规矩：递给他、递给她都一样，超时作废，
+            // 不替任何一方接手。
             guard let p = state.pendingHandoff,
-                  p.requestedAt == requestedAt, p.to == "user" else { return false }
+                  p.requestedAt == requestedAt else { return false }
             state.pendingHandoff = nil
             return true
         } != nil
+    }
+
+    /// [1127 打回 7] 「接回来」只翻控制权：不动播放位置、不动播停、
+    /// 不重播。暂停中点它不许突然出声，播放中不许跳回落盘进度。
+    func claimControl(by actor: TogetherActor) {
+        mutate(by: actor, event: "handoff.accept", detail: TogetherEventDetail(text: actor.rawValue)) { state in
+            state.playback.by = actor.rawValue
+            state.playback.updatedAt = TogetherStore.now()
+            state.pendingHandoff = nil
+        }
     }
 
     /// 取消还没落定的递交。
@@ -997,7 +1052,7 @@ extension TogetherStore {
                 from: actor.rawValue,
                 text: trimmed,
                 ts: TogetherStore.now(),
-                persona: personaId == TogetherState.defaultPersona ? nil : personaId
+                persona: personaId
             ))
             if state.listen.trackId == target {
                 if actor == .user { state.listen.userSpoke = true }
@@ -1043,7 +1098,9 @@ extension TogetherStore {
     func setLoopLine(trackId: String, text: String, by actor: TogetherActor = .ai, personaId: String = TogetherState.defaultPersona) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         mutate(by: actor, event: "loopline", detail: TogetherEventDetail(trackId: trackId, text: trimmed)) { state in
-            var mine = state.loopLinesByPersona[personaId] ?? (personaId == TogetherState.defaultPersona ? state.loopLines : [:])
+            // [1127 打回 4] 只写这个人设那一格；旧全局表只给 default 镜像，
+            // 别的人设的字不落进所有人可见的位置。
+            var mine = state.loopLinesByPersona[personaId] ?? [:]
             if trimmed.isEmpty {
                 mine.removeValue(forKey: trackId)
             } else {
@@ -1611,14 +1668,19 @@ extension TogetherStore {
     }
 
     /// 小惊喜：双人和角色的心动共振（按人设分：键是 personaId，缺省是 "default"）。
-    func triggerResonance(from actor: TogetherActor, whisper: String, personaId: String = "default") {
+    func triggerResonance(from actor: TogetherActor, whisper: String, personaId: String = TogetherState.defaultPersona) {
         mutate(by: actor, event: "resonance") { state in
-            state.resonance = TogetherResonance(
+            let value = TogetherResonance(
                 from: actor.rawValue,
                 whisper: whisper,
                 ts: TogetherStore.now()
             )
-            state.resonanceByPersona[personaId] = state.resonance
+            // [1127 打回 4] 不先写全局再抄一份：别的人设点的共振落进全局，
+            // default 人设就把它当成自己的。只有 default 才写全局那一格。
+            state.resonanceByPersona[personaId] = value
+            if personaId == TogetherState.defaultPersona {
+                state.resonance = value
+            }
         }
     }
 
@@ -1635,7 +1697,9 @@ extension TogetherStore {
     @discardableResult
     func setQueue(_ ids: [String], by actor: TogetherActor = .user) -> Bool {
         let lib = library()
-        let live = ids.filter { lib.track(id: $0) != nil }
+        // 同一 id 只留一次：重复 id 会让队列 ForEach 身份撞车。
+        var seen = Set<String>()
+        let live = ids.filter { lib.track(id: $0) != nil && seen.insert($0).inserted }
         return mutate(by: actor, event: "queue") { state in
             state.playback.queue = live
             state.playback.updatedBy = actor.rawValue
