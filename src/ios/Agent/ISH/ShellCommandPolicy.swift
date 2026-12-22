@@ -716,6 +716,10 @@ enum ShellCommandPolicy {
             }
             if !changed { break }
         }
+        // 花括号展开取第一支：tog{ether,x} 先拼回 together，再剥符号
+        if let re = try? NSRegularExpression(pattern: #"\{([^,}]*)[,}][^}]*\}"#) {
+            s = re.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "$1")
+        }
         for ch in ["\\", "'", "\"", "`", "{", "}", "[", "]", ",", "$"] {
             s = s.replacingOccurrences(of: ch, with: "")
         }
