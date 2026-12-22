@@ -116,6 +116,7 @@ final class TogetherStateHub: ObservableObject {
         let lyricsMtime = Self.mtime(of: store.lyricsDirectory)
         let lyricsStamp = Self.lyricsStamp(of: store.lyricsDirectory)
         let treeStamp = Self.treeStamp(of: store.musicDirectory)
+        let lastLyricsStampBeforeRefresh = lastLyricsStamp
         guard libMtime != lastLibraryMtime
             || dirMtime != lastMusicDirMtime
             || lyricsMtime != lastLyricsDirMtime
@@ -129,7 +130,11 @@ final class TogetherStateHub: ObservableObject {
         // library() 内部会 reconcile：歌词目录/子目录的变化在这里被消纳，
         // 老歌 lyrics 空着的会在同一趟里补登记。
         let lib = store.library()
-        if lib != library { library = lib }
+        // [1137] 词文件原地改内容时 library 内容不变，但界面靠
+        // onChange(hub.library) 重读歌词：指纹变了就强制发一次。
+        if lib != library || lyricsStamp != lastLyricsStampBeforeRefresh {
+            library = lib
+        }
     }
 
     /// lyrics 目录里每份词文件的「名字+mtime+大小」：原地改内容靠它发现。
@@ -159,6 +164,10 @@ final class TogetherStateHub: ObservableObject {
             let vals = try? url.resourceValues(forKeys: [.isDirectoryKey, .contentModificationDateKey])
             if vals?.isDirectory == true {
                 parts.append("\(url.lastPathComponent):\(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0)")
+            } else if url.pathExtension.lowercased() == "lrc" {
+                // [1137] 旁挂词原地改内容也要发现：带上 mtime+大小。
+                let size = (try? fm.attributesOfItem(atPath: url.path))?[.size] as? NSNumber
+                parts.append("\(url.lastPathComponent):\(vals?.contentModificationDate?.timeIntervalSince1970 ?? 0):\(size?.intValue ?? 0)")
             }
         }
         return "\(parts.count)|\(parts.sorted().joined(separator: ","))"

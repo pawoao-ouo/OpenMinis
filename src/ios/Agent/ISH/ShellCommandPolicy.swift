@@ -674,10 +674,20 @@ enum ShellCommandPolicy {
     private static let togetherDataPaths = #"(/var/minis/(shared/)?(together|music)(/|\s|;|&|$)|shared/(together|music)(/|\s|;|&|$))"#
 
     private static func togetherDataMutationHit(in command: String) -> String? {
-        // [1131 打回 2] 默认形：命令里提到一起听/曲库数据路径，**并且**带写语义，
-        // 就确认。不再逐个动词列白名单——cp 覆盖、dd、install、ln -sf、
-        // find -delete、cd 进目录后删相对路径，都算「提到 + 写」。
-        guard firstMatch([togetherDataPaths], in: command) != nil else { return nil }
+        // [1131 打回 2 + 1137] 默认形：命令里提到一起听/曲库数据路径，**并且**
+        // 带写语义，就确认。提及的认法要宽：先去掉反斜杠转义（tog\\ether），
+        // 再认完整路径、cd 进 shared 后相对写 together/、通配缩写 tog*/mus*。
+        // 变量赋值带路径（D=.../together; rm $D/x）和先建软链再删
+        // （ln -s .../together /tmp/t; rm /tmp/t/x）命令里都留着路径原文，
+        // 同样命中。只读（cat/ls/find 不带 -delete）不带写语义，放行。
+        let normalized = command.replacingOccurrences(of: "\\", with: "")
+        let mentions: [String] = [
+            togetherDataPaths,
+            #"(^|[\s'"/=;|&])(together|music)(/|\s|;|&|$)"#,
+            #"(tog|mus)[a-z]*\*"#,
+        ]
+        guard mentions.contains(where: { firstMatch([$0], in: normalized) != nil }) else { return nil }
+        let command = normalized
         let mutating: [String] = [
             // 删除 / 移动 / 复制覆盖 / 落盘安装 / 链接覆盖 / 截断
             #"\b(rm|rmdir|mv|cp|dd|install|ln|truncate|tee|shred|unlink|touch|rsync|patch)\b"#,
@@ -688,8 +698,10 @@ enum ShellCommandPolicy {
             #"\bperl\s+-pi"#,
             // 重定向写
             #">\s*[^\s;|&]*"#,
-            // 脚本里写
-            #"\b(python3?|node|ruby|php)\b.*(write|open\s*\(|writeFile|=>\s*open)"#,
+            // 下载落盘覆盖
+            #"\b(curl|wget)\b.*(\s-[a-zA-Z]*[oO]\b|--output)"#,
+            // 脚本里写/删
+            #"\b(python3?|node|ruby|php)\b.*(write|open\s*\(|writeFile|os\.(remove|unlink|rename|replace|rmdir)|shutil\.rmtree|\.unlink\s*\(|rmSync|unlinkSync)"#,
             #"\bchmod\b"#,
             #"\bchown\b"#,
         ]
