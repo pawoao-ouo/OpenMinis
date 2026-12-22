@@ -207,7 +207,7 @@ struct TogetherCoreTests {
               && execSrc.contains("claimOrAccept(to: .ai)"))
         check("store 的接手走 claimOrAccept（递给 AI 不会只剩过期）",
               storeSrc.contains("func claimOrAccept(to actor: TogetherActor")
-              && storeSrc.contains("acceptHandoff(requestedAt: requestedAt ?? p.requestedAt)"))
+              && storeSrc.contains("mutateOrReject(by: actor, event: \"handoff.accept\""))
         check("词文件原地改内容也能刷新（hub 记 lyricsStamp）",
               hubSrc.contains("lyricsStamp(of: store.lyricsDirectory)")
               && hubSrc.contains("func lyricsStamp"))
