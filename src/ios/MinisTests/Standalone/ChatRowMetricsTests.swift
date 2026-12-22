@@ -491,7 +491,9 @@ struct ChatRowMetricsTests {
             heights: grown2, spacingAfter: gaps, width: 390)
         check("某行长高后重排，所有行不重叠", ChatRowMetricsCore.framesAreDisjoint(after2))
         check("长高的那行确实把下面推下去了", after2[3].minY >= after2[2].maxY - 0.01)
-        let expectedBottom: CGFloat = 40 + 120 + 130 + 80 + 47 + 30 + 24 + 8 * 6
+        // 别写成长串字面量相加：macos-15 runner 上 swiftc -O 推类型会超时
+        // （run 51111330439 step12 实挂）。从数据本身求和，值不变。
+        let expectedBottom = grown2.reduce(0, +) + gaps.reduce(0, +)
         let actualBottom: CGFloat = after2.last?.maxY ?? 0
         checkEq("最后一行底 = 高度和 + 间距", actualBottom, expectedBottom)
         // footer 估算给真实值
