@@ -671,7 +671,7 @@ enum ShellCommandPolicy {
     /// [1127 打回 5] 一起听的数据文件（state.json / 曲库 / 歌词）正门都有确认：
     /// AI 删歌/删歌单走 together_delete 弹审批；shell 直接 rm/mv/改写就是绕过。
     /// 碰到这些路径的删改一律降成「先问」，她点头才跑。
-    private static let togetherDataPaths = #"(/var/minis/(shared/)?(together|music)(/|\s|;|&|'|"|`|\)|\]|}|,|:|$)|shared/(together|music)(/|\s|;|&|'|"|`|\)|\]|}|,|:|$))"#
+    private static let togetherDataPaths = #"(/var/minis/(shared/)?(together|music)(/|\s|;|&|'|"|`|\)|\]|\}|,|:|$)|shared/(together|music)(/|\s|;|&|'|"|`|\)|\]|\}|,|:|$))"#
 
     private static func togetherDataMutationHit(in command: String) -> String? {
         // [1131 打回 2 + 1137] 默认形：命令里提到一起听/曲库数据路径，**并且**
@@ -683,7 +683,7 @@ enum ShellCommandPolicy {
         let normalized = command.replacingOccurrences(of: "\\", with: "")
         let mentions: [String] = [
             togetherDataPaths,
-            #"(^|[\s'"/=;|&])(together|music)(/|\s|;|&|'|"|`|\)|\]|}|,|:|$)"#,
+            #"(^|[\s'"/=;|&])(together|music)(/|\s|;|&|'|"|`|\)|\]|\}|,|:|$)"#,
             #"(tog|mus)[a-z]*\*"#,
         ]
         guard mentions.contains(where: { firstMatch([$0], in: normalized) != nil }) else { return nil }
