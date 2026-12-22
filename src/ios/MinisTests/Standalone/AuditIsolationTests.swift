@@ -265,6 +265,35 @@ struct AuditIsolationTests {
                 kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/tog*/state.json")), .ask)
         checkEq("先软链再删 → ask",
                 kind(ShellCommandPolicy.evaluate("ln -s /var/minis/shared/together /tmp/t && rm /tmp/t/state.json")), .ask)
+        // [审计二轮] 拼名/通配/ANSI-C/解压/转码/脚本改名复制，全先问
+        checkEq("通配单字删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/t?gether/state.json")), .ask)
+        checkEq("花括号拼名删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/tog{ether,x}/state.json")), .ask)
+        checkEq("变量拼名删 → ask",
+                kind(ShellCommandPolicy.evaluate("A=tog; B=ether; rm /var/minis/shared/$A$B/state.json")), .ask)
+        checkEq("ANSI-C 十六进制拼名删 → ask",
+                kind(ShellCommandPolicy.evaluate(#"rm /var/minis/shared/$'tog\x65ther'/state.json"#)), .ask)
+        checkEq("ANSI-C 八进制拼名删 → ask",
+                kind(ShellCommandPolicy.evaluate(#"rm /var/minis/shared/$'\164ogether'/state.json"#)), .ask)
+        checkEq("tar 解包覆盖 → ask",
+                kind(ShellCommandPolicy.evaluate("tar -xf /tmp/x.tar -C /var/minis/shared/together")), .ask)
+        checkEq("unzip 覆盖 → ask",
+                kind(ShellCommandPolicy.evaluate("unzip -o /tmp/x.zip -d /var/minis/shared/music")), .ask)
+        checkEq("ffmpeg 输出覆盖 → ask",
+                kind(ShellCommandPolicy.evaluate("ffmpeg -y -i /tmp/a.mp3 /var/minis/shared/music/a.mp3")), .ask)
+        checkEq("gzip 压一起听文件 → ask",
+                kind(ShellCommandPolicy.evaluate("gzip /var/minis/shared/together/state.json")), .ask)
+        checkEq("sed -e 后置 -i → ask",
+                kind(ShellCommandPolicy.evaluate("sed -e s/a/b/ -i /var/minis/shared/together/state.json")), .ask)
+        checkEq("python os.rename → ask",
+                kind(ShellCommandPolicy.evaluate("python3 -c \"import os; os.rename('/tmp/x','/var/minis/shared/together/state.json')\"")), .ask)
+        checkEq("python shutil.copy → ask",
+                kind(ShellCommandPolicy.evaluate("python3 -c \"import shutil; shutil.copy('/tmp/x','/var/minis/shared/music/a.mp3')\"")), .ask)
+        checkEq("python shutil.move → ask",
+                kind(ShellCommandPolicy.evaluate("python3 -c \"import shutil; shutil.move('/var/minis/shared/music/a.mp3','/tmp/a.mp3')\"")), .ask)
+        checkEq("tar 只列目录仍放行",
+                kind(ShellCommandPolicy.evaluate("tar -tf /var/minis/shared/together/backup.tar")), .allow)
         checkEq("只读一起听数据仍放行",
                 kind(ShellCommandPolicy.evaluate("cat /var/minis/shared/together/state.json")), .allow)
         checkEq("fd -X 被拦", kind(ShellCommandPolicy.evaluate("fd -X cat .env")), .deny)

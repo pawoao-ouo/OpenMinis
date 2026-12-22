@@ -102,6 +102,10 @@ struct TogetherRoomView: View {
             // 歌先进库、词后到：曲库变了就用 id 取最新 track 重读
             reloadLyrics()
         }
+        .onChange(of: hub.lyricsRevision) { _ in
+            // 词原地改内容、library 值不变时靠这个计数重读
+            reloadLyrics()
+        }
         .onReceive(NotificationCenter.default.publisher(for: TogetherImages.didSetNotification)) { _ in
             // 槽位里的图被换掉时清一次渲染，不然壁纸还是旧那张
             hub.refreshNow()
@@ -970,7 +974,7 @@ struct TogetherRoomView: View {
                             .font(ChatFont.font(10.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(TogetherSpec.sub)
                             .padding(.horizontal, 8)
-                            .frame(minHeight: 44)
+                            .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(TogetherPressStyle())

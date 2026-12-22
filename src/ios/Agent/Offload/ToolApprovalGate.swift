@@ -77,8 +77,9 @@ enum ToolApprovalGate {
         case .ask(let reason):
             // 按类别给会话放行，不按整条命令：点过「递归删除」不代表也允许强制推。
             // [1137] 删改一起听数据和 together_delete 同规矩：每次都问，
-            // 不给会话放行，免得点一次「不再问」后面删歌全免检。
-            let noSessionGrant = reason == "删改一起听数据"
+            // 不给会话放行，免得点一次「不再问」后面删歌全免检。涉及一起听
+            // 数据的命令哪怕落进「递归删除」类别，也同样不给会话放行。
+            let noSessionGrant = reason == "删改一起听数据" || ShellCommandPolicy.mentionsTogetherData(trimmed)
             let grantKey = "dangerous-shell:\(reason)"
             if !noSessionGrant, suspension.hasSessionGrant(grantKey, sessionId: sessionId) {
                 // [P2-1] 不在这里记一行。以前这里记 askApproved、执行完再记

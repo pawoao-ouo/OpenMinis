@@ -307,6 +307,16 @@ final class TogetherPlayer: ObservableObject {
         if player == nil, store.load().track == nil {
             return "Could not resume — no track loaded. Use together_play first."
         }
+        // [审计二轮] state 里有歌但文件不见了：load() 早退、player 仍是
+        // nil，压音期也不能回报 Queued——根本没东西可续。
+        if player == nil {
+            return "Could not resume — the track file is missing. Use together_play first."
+        }
+        if let t = store.load().track,
+           let url = store.audioURL(for: t),
+           !FileManager.default.fileExists(atPath: url.path) {
+            return "Could not resume — the track file is missing. Use together_play first."
+        }
         if !isPlaying { play() }
         if isActive, !store.load().playback.playing {
             store.setPlaying(true, by: .ai, heldPause: false)
