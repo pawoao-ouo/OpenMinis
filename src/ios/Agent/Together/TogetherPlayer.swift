@@ -303,6 +303,10 @@ final class TogetherPlayer: ObservableObject {
             let st = store.load()
             if let t = st.track { load(t, from: st.playback.position, autoplay: true) }
         }
+        // [1137] 没歌可放就如实说，不许回报排队/在放。
+        if player == nil, store.load().track == nil {
+            return "Could not resume — no track loaded. Use together_play first."
+        }
         if !isPlaying { play() }
         if isActive, !store.load().playback.playing {
             store.setPlaying(true, by: .ai, heldPause: false)

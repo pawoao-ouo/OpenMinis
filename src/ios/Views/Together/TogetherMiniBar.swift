@@ -204,7 +204,9 @@ struct TogetherMiniBar: View {
                 isDraggingCapsule = true
                 if dockSide != nil {
                     dockDragX = val.translation.width
-                    dockDragY = val.translation.height
+                    // [1137] 纵拖钳在落点范围内（-18...0）：拖动中也不许
+                    // 把吸边胶囊拖到消息列表上盖着吃点击。
+                    dockDragY = max(-18 - dockYOffset, min(-dockYOffset, val.translation.height))
                 } else {
                     pillDragX = val.translation.width
                 }
