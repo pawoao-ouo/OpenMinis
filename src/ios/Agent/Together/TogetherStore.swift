@@ -252,38 +252,40 @@ final class TogetherStore {
     ///    不许全返回同一个 nil 装没词。
     ///  · 编码回退 UTF-8→GBK→UTF-16，剥 BOM。
     func lyrics(for track: TogetherTrack) -> TogetherLyrics? {
-        let fm = FileManager.default
-        guard let rel = track.lyrics, !rel.isEmpty else {
-            // 字段空：先试旁挂同名 .lrc 和 lyrics/<id>.lrc（见 resolveLyricsURL）。
-            // [1131 打回 5] 命中的是空文件/零行时，也要再回退旁挂好词，
-            // 不能让一个空 lyrics/<id>.lrc 把旁挂的词永久遮住。
-            if let url = resolveLyricsURL(for: track) {
-                if let parsed = parseLyricsFile(url, trackId: track.id, source: "fallback") {
-                    return parsed
-                }
-                if let audio = audioURL(for: track), let sidecar = Self.sidecarLRC(beside: audio),
-                   sidecar.path != url.path,
-                   let parsed = parseLyricsFile(sidecar, trackId: track.id, source: "sidecar-retry") {
-                    return parsed
-                }
+        // [1137] 候选逐个试到解析出词为止：登记份/旁挂/lyrics/<id>.lrc
+        // 哪份是空的都只跳过它自己，不遮后面的好词（空旁挂遮好 .lrc 同理）。
+        var seen = Set<String>()
+        for url in lyricsCandidateURLs(for: track) where seen.insert(url.path).inserted {
+            if let parsed = parseLyricsFile(url, trackId: track.id, source: "candidate") {
+                return parsed
             }
-            togetherLogger.info("[Together][Lyrics] field empty and no usable file track=\(track.id) title=\(track.title)")
-            return nil
         }
-        guard let url = resolveLyricsURL(for: track) else {
-            togetherLogger.warning("[Together][Lyrics] file missing track=\(track.id) path=\(rel)")
-            return nil
-        }
-        if let parsed = parseLyricsFile(url, trackId: track.id, source: "field") {
-            return parsed
-        }
-        // [1127 打回 11] 登记的那份是空文件/解析零行时，不许遮住旁挂的好词：
-        // 回退到和音频同目录的 <name>.lrc。
-        if let audio = audioURL(for: track), let sidecar = Self.sidecarLRC(beside: audio),
-           sidecar.path != url.path {
-            return parseLyricsFile(sidecar, trackId: track.id, source: "sidecar-retry")
-        }
+        togetherLogger.info("[Together][Lyrics] no usable file track=\(track.id) title=\(track.title)")
         return nil
+    }
+
+    /// 全部歌词候选（登记字段多路退路 + 旁挂 + lyrics/<id>.lrc），
+    /// 只留真实存在的，顺序即优先级。
+    func lyricsCandidateURLs(for track: TogetherTrack) -> [URL] {
+        let fm = FileManager.default
+        var out: [URL] = []
+        if let first = resolveLyricsURL(for: track) { out.append(first) }
+        if let audio = audioURL(for: track), let side = Self.sidecarLRC(beside: audio) {
+            out.append(side)
+        }
+        out.append(lyricsDirectory.appendingPathComponent("\(track.id).lrc"))
+        if let rel = track.lyrics?.trimmingCharacters(in: .whitespacesAndNewlines), !rel.isEmpty {
+            var trimmed = rel
+            if trimmed.hasPrefix("shared/") { trimmed = String(trimmed.dropFirst("shared/".count)) }
+            out.append(rootURL.appendingPathComponent(trimmed))
+            out.append(Self.sharedRootURL.appendingPathComponent(trimmed))
+            let base = (trimmed as NSString).lastPathComponent
+            if !base.isEmpty {
+                out.append(lyricsDirectory.appendingPathComponent(base))
+                out.append(rootURL.appendingPathComponent(base))
+            }
+        }
+        return out.filter { fm.fileExists(atPath: $0.path) }
     }
 
     /// 把 lyrics 字段 / 旁挂 / lyrics/<id>.lrc 解析成真实文件 URL。
@@ -507,18 +509,10 @@ final class TogetherStore {
             togetherLogger.info("[Together] 清退不可播条目 \(beforePrune - lib.tracks.count) 条")
         }
 
-        // 文件被删了/改名了，index 里那条也别留着当幽灵。
-        let before = lib.tracks.count
-        var deadTrackIds = prunedIds
-        lib.tracks.removeAll { track in
-            guard let f = track.file, f.hasPrefix("music/") else { return false }
-            let exists = fm.fileExists(atPath: audioURL(for: track)?.path ?? "")
-            if !exists { deadTrackIds.insert(track.id) }
-            return !exists
-        }
-        if lib.tracks.count != before { changed = true }
-
-        // 级联清理：如果磁盘文件被删了，歌单和喜欢列表里的孤儿ID必须连根拔除
+        // [1137] 文件暂时不在（改名中/同步中/挂载没回来）不删条目、
+        // 不级联清歌单和喜欢：文件回来记录还在。真删歌走 together_delete
+        // 的确认路径，那里才级联。ogg/opus 清退（上面）照旧级联。
+        let deadTrackIds = prunedIds
         if !deadTrackIds.isEmpty {
             DispatchQueue.main.async { [weak self] in
                 self?.cleanupOrphanTracks(deadTrackIds)
@@ -1017,6 +1011,11 @@ extension TogetherStore {
     @discardableResult
     func claimOrAccept(to actor: TogetherActor, requestedAt: Int? = nil) -> String {
         let pending = load().pendingHandoff
+        // [1137] AI 不许抢走递给她的那笔：pending 指向 user 时 claim
+        // 直接拒绝，等她接或过期；只有递给 AI 的能接、没 pending 才能 claim。
+        if actor == .ai, let p = pending, p.to == TogetherActor.user.rawValue {
+            return "Could not take the remote — a hand-off to the user is pending."
+        }
         if let p = pending, p.to == actor.rawValue {
             if acceptHandoff(requestedAt: requestedAt ?? p.requestedAt) {
                 return "Remote taken."

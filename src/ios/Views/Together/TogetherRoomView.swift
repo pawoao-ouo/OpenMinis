@@ -969,7 +969,8 @@ struct TogetherRoomView: View {
                         Text(TogetherCopy.restore)
                             .font(ChatFont.font(10.5, weight: .medium, design: .monospaced))
                             .foregroundStyle(TogetherSpec.sub)
-                            .padding(.vertical, 4)
+                            .padding(.horizontal, 8)
+                            .frame(minHeight: 44)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(TogetherPressStyle())

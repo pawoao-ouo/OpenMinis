@@ -76,8 +76,11 @@ enum ToolApprovalGate {
             return .blocked(reason)
         case .ask(let reason):
             // 按类别给会话放行，不按整条命令：点过「递归删除」不代表也允许强制推。
+            // [1137] 删改一起听数据和 together_delete 同规矩：每次都问，
+            // 不给会话放行，免得点一次「不再问」后面删歌全免检。
+            let noSessionGrant = reason == "删改一起听数据"
             let grantKey = "dangerous-shell:\(reason)"
-            if suspension.hasSessionGrant(grantKey, sessionId: sessionId) {
+            if !noSessionGrant, suspension.hasSessionGrant(grantKey, sessionId: sessionId) {
                 // [P2-1] 不在这里记一行。以前这里记 askApproved、执行完再记
                 // executed，同一条命令两行，对不上账。改成留一个标记，
                 // 执行路径写那一行时带上「会话放行」。
@@ -92,8 +95,8 @@ enum ToolApprovalGate {
                 rows: [
                     ApprovalRow(key: "命令", value: String(ShellCommandPolicy.redactSecrets(trimmed).prefix(500))),
                 ],
-                grantKey: grantKey,
-                allowSessionGrant: true,
+                grantKey: noSessionGrant ? nil : grantKey,
+                allowSessionGrant: !noSessionGrant,
                 denyMessage: denyMessage,
                 sessionId: sessionId,
                 timeoutSeconds: 30

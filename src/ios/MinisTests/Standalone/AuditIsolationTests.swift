@@ -246,6 +246,25 @@ struct AuditIsolationTests {
                 kind(ShellCommandPolicy.evaluate("ln -sf /tmp/x /var/minis/shared/together/state.json")), .ask)
         checkEq("cd 进目录后删相对路径 → ask",
                 kind(ShellCommandPolicy.evaluate("cd /var/minis/shared/together && rm state.json")), .ask)
+        // [1137] cd 到 shared 再相对删 / curl 落盘覆盖 / 脚本删，全先问
+        checkEq("cd shared 相对删 → ask",
+                kind(ShellCommandPolicy.evaluate("cd /var/minis/shared && rm together/state.json")), .ask)
+        checkEq("curl -o 覆盖一起听数据 → ask",
+                kind(ShellCommandPolicy.evaluate("curl -o /var/minis/shared/together/state.json https://example.com/x")), .ask)
+        checkEq("wget -O 覆盖一起听数据 → ask",
+                kind(ShellCommandPolicy.evaluate("wget -O /var/minis/shared/music/a.mp3 https://example.com/a")), .ask)
+        checkEq("python os.remove 一起听数据 → ask",
+                kind(ShellCommandPolicy.evaluate("python3 -c \"import os; os.remove('/var/minis/shared/together/state.json')\"")), .ask)
+        checkEq("python shutil.rmtree 一起听目录 → ask",
+                kind(ShellCommandPolicy.evaluate("python3 -c \"import shutil; shutil.rmtree('/var/minis/shared/together')\"")), .ask)
+        checkEq("变量带路径删 → ask",
+                kind(ShellCommandPolicy.evaluate("D=/var/minis/shared/together; rm $D/state.json")), .ask)
+        checkEq("反斜杠拼路径删 → ask",
+                kind(ShellCommandPolicy.evaluate(#"rm /var/minis/shared/tog\ether/state.json"#)), .ask)
+        checkEq("通配缩写删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/tog*/state.json")), .ask)
+        checkEq("先软链再删 → ask",
+                kind(ShellCommandPolicy.evaluate("ln -s /var/minis/shared/together /tmp/t && rm /tmp/t/state.json")), .ask)
         checkEq("只读一起听数据仍放行",
                 kind(ShellCommandPolicy.evaluate("cat /var/minis/shared/together/state.json")), .allow)
         checkEq("fd -X 被拦", kind(ShellCommandPolicy.evaluate("fd -X cat .env")), .deny)
