@@ -1156,11 +1156,7 @@ extension TogetherStore {
         guard state.me.spokenDay == TogetherStore.today() else { return true }
         return state.me.spokenToday < 3
     }
-
-    /// 我说话。她那边看到的是留在当前这一秒的一句。
-    /// 名额（一天三句 + 一轮一句）全在写盘锁里再判一次：判在锁外面，
-    /// 两个同时进来会都通过；没歌可留时一句都不消耗。
-    @discardableResult}
+}
 // MARK: - 歌单
 
 extension TogetherStore {

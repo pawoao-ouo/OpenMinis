@@ -392,7 +392,7 @@ extension AIChatViewModel {
             ),
             AgentToolDefinition(
                 name: "together_claim",
-                description: "Take the Together remote yourself. Works whether or not the user handed it to you; it only flips who is driving and never restarts or re-seeks playback. Use it when the user offered you the remote (their hand-off would otherwise expire).",
+                description: "Take the Together remote yourself. Works whether or not the user handed it to you; it only flips who is driving; playback continues from the same position. Use it when the user offered you the remote (their hand-off would otherwise expire).",
                 parameters: [
                     "tool_title": AgentToolParam(type: .string, description: "Optional: concise summary."),
                 ],
