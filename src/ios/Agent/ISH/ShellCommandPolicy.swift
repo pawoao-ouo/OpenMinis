@@ -673,35 +673,97 @@ enum ShellCommandPolicy {
     /// 碰到这些路径的删改一律降成「先问」，她点头才跑。
     private static let togetherDataPaths = #"(/var/minis/(shared/)?(together|music)(/|\s|;|&|'|"|`|\)|\]|\}|,|:|$)|shared/(together|music)(/|\s|;|&|'|"|`|\)|\]|\}|,|:|$))"#
 
-    private static func togetherDataMutationHit(in command: String) -> String? {
-        // [1131 打回 2 + 1137] 默认形：命令里提到一起听/曲库数据路径，**并且**
-        // 带写语义，就确认。提及的认法要宽：先去掉反斜杠转义（tog\\ether），
-        // 再认完整路径、cd 进 shared 后相对写 together/、通配缩写 tog*/mus*。
-        // 变量赋值带路径（D=.../together; rm $D/x）和先建软链再删
-        // （ln -s .../together /tmp/t; rm /tmp/t/x）命令里都留着路径原文，
-        // 同样命中。只读（cat/ls/find 不带 -delete）不带写语义，放行。
-        let normalized = command.replacingOccurrences(of: "\\", with: "")
+    /// 命令归一到「拼名也认得出」：解 ANSI-C 转义（$'tog\x65ther'、
+    /// $'\164ogether'），展开简单变量赋值拼名（A=tog;B=ether;rm $A$B/x），
+    /// 去掉引号/花括号/方括号/逗号（tog{ether,x}、[t]ogether、'tog'ether
+    /// 都拼回 together），再去反斜杠。只用于一起听提及判定，不改原命令。
+    static func togetherNormalized(_ command: String) -> String {
+        var s = command
+        // ANSI-C / printf 式转义：\xNN 十六进制、\NNN 八进制
+        if let re = try? NSRegularExpression(pattern: #"\\x([0-9a-fA-F]{2})"#) {
+            for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed() {
+                if let r = Range(m.range, in: s), let vr = Range(m.range(at: 1), in: s),
+                   let v = UInt8(s[vr], radix: 16) {
+                    s.replaceSubrange(r, with: String(UnicodeScalar(v)))
+                }
+            }
+        }
+        if let re = try? NSRegularExpression(pattern: #"\\([0-7]{3})"#) {
+            for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed() {
+                if let r = Range(m.range, in: s), let vr = Range(m.range(at: 1), in: s),
+                   let v = UInt8(s[vr], radix: 8), v >= 0x20, v < 0x7f {
+                    s.replaceSubrange(r, with: String(UnicodeScalar(v)))
+                }
+            }
+        }
+        // 简单变量赋值展开：NAME=value（值不带空白），$NAME / ${NAME} 代回，
+        // 迭代几轮认 A=tog B=$Aether 这类链式拼名。
+        var vars: [String: String] = [:]
+        if let re = try? NSRegularExpression(pattern: #"(?:^|[;|&\s])([A-Za-z_][A-Za-z0-9_]*)=([^\s;|&]+)"#) {
+            for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)) {
+                if let kr = Range(m.range(at: 1), in: s), let vr = Range(m.range(at: 2), in: s) {
+                    vars[String(s[kr])] = String(s[vr])
+                }
+            }
+        }
+        for _ in 0..<5 where !vars.isEmpty {
+            var changed = false
+            for (k, v) in vars {
+                for form in ["${\(k)}", "$\(k)"] where s.contains(form) {
+                    s = s.replacingOccurrences(of: form, with: v)
+                    changed = true
+                }
+            }
+            if !changed { break }
+        }
+        for ch in ["\\", "'", "\"", "`", "{", "}", "[", "]", ",", "$"] {
+            s = s.replacingOccurrences(of: ch, with: "")
+        }
+        return s
+    }
+
+    /// 命令里提没提一起听/曲库数据（拼名、通配都算）。会话放行判定也用它：
+    /// 涉及一起听数据的危险命令不许借「递归删除」等别的类别拿会话放行。
+    static func mentionsTogetherData(_ command: String) -> Bool {
+        let normalized = togetherNormalized(command)
         let mentions: [String] = [
             togetherDataPaths,
             #"(^|[\s'"/=;|&])(together|music)(/|\s|;|&|'|"|`|\)|\]|\}|,|:|$)"#,
             #"(tog|mus)[a-z]*\*"#,
+            // 通配单字：t?gether / to?ether / … / musi? 任一位置被 ? 顶掉
+            #"(t\?gether|to\?ether|tog\?ther|toge\?her|toget\?er|togeth\?r|togethe\?|m\?sic|mu\?ic|mus\?c|musi\?)"#,
+            #"(together|music)[?*]"#,
         ]
-        guard mentions.contains(where: { firstMatch([$0], in: normalized) != nil }) else { return nil }
-        let command = normalized
+        return mentions.contains { firstMatch([$0], in: normalized) != nil }
+    }
+
+    private static func togetherDataMutationHit(in command: String) -> String? {
+        // [1131 打回 2 + 1137 + 审计二轮] 默认形：提到一起听/曲库数据路径
+        // （含拼名/通配/ANSI-C，见 togetherNormalized）并且带写语义，就确认。
+        // 只读（cat/ls/find 不带 -delete）不带写语义，放行。
+        guard mentionsTogetherData(command) else { return nil }
+        let command = togetherNormalized(command)
         let mutating: [String] = [
             // 删除 / 移动 / 复制覆盖 / 落盘安装 / 链接覆盖 / 截断
             #"\b(rm|rmdir|mv|cp|dd|install|ln|truncate|tee|shred|unlink|touch|rsync|patch)\b"#,
             // find/fd 的执行或删除
             #"(?:^|\s)(?:-(exec|execdir|ok|okdir|delete|fprint|fprintf|fls|x|X|xargs)\b|--(exec|exec-batch)\b)"#,
-            // 原地编辑
-            #"\b(sed|perl)\s+-[a-zA-Z]*i"#,
+            // 原地编辑：-i 在参数串任意位置（sed -e ... -i 也算）
+            #"\b(sed|perl)\b[^;|&]*\s-[a-zA-Z]*i\b"#,
+            #"\b(sed|perl)\b[^;|&]*--in-place"#,
             #"\bperl\s+-pi"#,
             // 重定向写
             #">\s*[^\s;|&]*"#,
             // 下载落盘覆盖
             #"\b(curl|wget)\b.*(\s-[a-zA-Z]*[oO]\b|--output)"#,
-            // 脚本里写/删
-            #"\b(python3?|node|ruby|php)\b.*(write|open\s*\(|writeFile|os\.(remove|unlink|rename|replace|rmdir)|shutil\.rmtree|\.unlink\s*\(|rmSync|unlinkSync)"#,
+            // 解压覆盖 / 打包写：tar 解包、unzip、7z 解、ditto 复制
+            #"\btar\b[^;|&]*(\s-[a-zA-Z]*x|\sx[a-zA-Z]*\b|--extract)"#,
+            #"\b(unzip|ditto|cpio)\b"#,
+            #"\b7z\b[^;|&]*\s[xe]\b"#,
+            // 转码/压缩输出：ffmpeg 总写输出文件，gzip/bzip2/xz 压完删原文件
+            #"\b(ffmpeg|gzip|gunzip|bzip2|bunzip2|xz|unxz|zip)\b"#,
+            // 脚本里写/删/改名/复制
+            #"\b(python3?|node|ruby|php)\b.*(write|open\s*\(|writeFile|os\.(remove|unlink|rename|replace|rmdir)|shutil\.(rmtree|copy|copy2|copyfile|move|copymode|copystat)|\.(unlink|rename|replace)\s*\(|rmSync|unlinkSync|renameSync|copyFile|cpSync|FileUtils\.(mv|cp|rm)|File\.(delete|write|rename))"#,
             #"\bchmod\b"#,
             #"\bchown\b"#,
         ]

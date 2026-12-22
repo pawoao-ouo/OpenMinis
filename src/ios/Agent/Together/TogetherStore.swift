@@ -1010,20 +1010,48 @@ extension TogetherStore {
     /// 「递给 AI 永远接不了」。
     @discardableResult
     func claimOrAccept(to actor: TogetherActor, requestedAt: Int? = nil) -> String {
-        let pending = load().pendingHandoff
-        // [1137] AI 不许抢走递给她的那笔：pending 指向 user 时 claim
-        // 直接拒绝，等她接或过期；只有递给 AI 的能接、没 pending 才能 claim。
-        if actor == .ai, let p = pending, p.to == TogetherActor.user.rawValue {
-            return "Could not take the remote — a hand-off to the user is pending."
-        }
-        if let p = pending, p.to == actor.rawValue {
-            if acceptHandoff(requestedAt: requestedAt ?? p.requestedAt) {
-                return "Remote taken."
+        // [审计二轮] 判定必须在锁内：锁外先读 pending 再 claimControl，
+        // 中间她递交落进来会被 claim 顺手清掉。一次 mutateOrReject
+        // 里读 pending、判、写，全在同一把锁里。
+        var outcome = "Could not take the remote — the offer changed."
+        let written = mutateOrReject(by: actor, event: "handoff.accept",
+                                     detail: TogetherEventDetail(text: actor.rawValue)) { state in
+            if let p = state.pendingHandoff {
+                // [1137] AI 不许抢走递给她的那笔：pending 指向 user 时
+                // 直接拒绝，等她接或过期。
+                if actor == .ai, p.to == TogetherActor.user.rawValue {
+                    outcome = "Could not take the remote — a hand-off to the user is pending."
+                    return false
+                }
+                if p.to == actor.rawValue {
+                    if let requestedAt, p.requestedAt != requestedAt {
+                        outcome = "Could not take the remote — the offer changed."
+                        return false
+                    }
+                    state.playback.by = actor.rawValue
+                    state.playback.updatedAt = TogetherStore.now()
+                    state.pendingHandoff = nil
+                    outcome = "Remote taken."
+                    return true
+                }
+                // pending 指向 AI、她亲手接回来：照旧允许，她的地盘她做主。
+                if actor == .user {
+                    state.playback.by = actor.rawValue
+                    state.playback.updatedAt = TogetherStore.now()
+                    state.pendingHandoff = nil
+                    outcome = "Remote taken."
+                    return true
+                }
+                outcome = "Could not take the remote — the offer changed."
+                return false
             }
-            return "Could not take the remote — the offer changed."
+            state.playback.by = actor.rawValue
+            state.playback.updatedAt = TogetherStore.now()
+            outcome = "Remote taken."
+            return true
         }
-        claimControl(by: actor)
-        return "Remote taken."
+        _ = written
+        return outcome
     }
 
     /// 取消还没落定的递交。

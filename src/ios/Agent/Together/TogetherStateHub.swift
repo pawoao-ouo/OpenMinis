@@ -33,6 +33,9 @@ final class TogetherStateHub: ObservableObject {
 
     @Published private(set) var state: TogetherState
     @Published private(set) var library: TogetherLibrary
+    /// [审计二轮] 词文件原地改时 library 值不变，onChange(of: library)
+    /// 按相等判定不会触发。指纹变了就 +1，视图改盯这个计数重读歌词。
+    @Published private(set) var lyricsRevision: Int = 0
 
     private var timer: AnyCancellable?
     private var stateObserver: NSObjectProtocol?
@@ -117,6 +120,7 @@ final class TogetherStateHub: ObservableObject {
         let lyricsStamp = Self.lyricsStamp(of: store.lyricsDirectory)
         let treeStamp = Self.treeStamp(of: store.musicDirectory)
         let lastLyricsStampBeforeRefresh = lastLyricsStamp
+        let lastTreeStampBeforeRefresh = lastMusicTreeStamp
         guard libMtime != lastLibraryMtime
             || dirMtime != lastMusicDirMtime
             || lyricsMtime != lastLyricsDirMtime
@@ -130,10 +134,15 @@ final class TogetherStateHub: ObservableObject {
         // library() 内部会 reconcile：歌词目录/子目录的变化在这里被消纳，
         // 老歌 lyrics 空着的会在同一趟里补登记。
         let lib = store.library()
-        // [1137] 词文件原地改内容时 library 内容不变，但界面靠
-        // onChange(hub.library) 重读歌词：指纹变了就强制发一次。
-        if lib != library || lyricsStamp != lastLyricsStampBeforeRefresh {
+        // [1137+审计二轮] 词文件原地改内容时 library 内容不变，等值赋值
+        // 不触发 onChange：lyrics/ 词指纹或 music 旁挂 .lrc 指纹变了，
+        // 就 bump lyricsRevision，视图盯它重读歌词。
+        if lib != library {
             library = lib
+        }
+        if lyricsStamp != lastLyricsStampBeforeRefresh
+            || treeStamp != lastTreeStampBeforeRefresh {
+            lyricsRevision += 1
         }
     }
 
