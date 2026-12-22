@@ -105,6 +105,7 @@ struct TogetherMiniBar: View {
         .onAppear { loadLyrics() }
         .onChange(of: player.track?.id) { _ in loadLyrics() }
         .onChange(of: hub.library) { _ in loadLyrics() }
+        .onChange(of: hub.lyricsRevision) { _ in loadLyrics() }
     }
 
     private func morphingCapsule(width: CGFloat, height: CGFloat, isDocked: Bool) -> some View {
@@ -202,13 +203,19 @@ struct TogetherMiniBar: View {
         DragGesture(minimumDistance: 8)
             .onChanged { val in
                 isDraggingCapsule = true
-                if dockSide != nil {
-                    dockDragX = val.translation.width
-                    // [1137] 纵拖钳在落点范围内（-18...0）：拖动中也不许
-                    // 把吸边胶囊拖到消息列表上盖着吃点击。
-                    dockDragY = max(-18 - dockYOffset, min(-dockYOffset, val.translation.height))
+                if let side = dockSide {
+                    // [审计二轮] 横拖只许往中间拉一小段（松手判定 35），
+                    // 不许把吸边胶囊拖出屏幕/拖到消息上。
+                    dockDragX = side == .left
+                        ? max(0, min(80, val.translation.width))
+                        : max(-80, min(0, val.translation.width))
+                    // [1137+审计二轮] 纵向落点钳在 50pt 条内（44 高胶囊
+                    // 上下各剩 3）：静止和拖动中都不盖消息列表。
+                    dockDragY = max(-3 - dockYOffset, min(3 - dockYOffset, val.translation.height))
                 } else {
-                    pillDragX = val.translation.width
+                    // 未吸边横拖钳在屏内：胶囊宽 242，中心不越出条宽。
+                    let limit = max(0, totalWidth / 2 - 121)
+                    pillDragX = max(-limit, min(limit, val.translation.width))
                 }
             }
             .onEnded { val in
@@ -224,7 +231,7 @@ struct TogetherMiniBar: View {
                         }
                     } else {
                         withAnimation(TogetherCurve.springPhysics) {
-                            dockYOffset = max(-18, min(0, dockYOffset + val.translation.height))
+                            dockYOffset = max(-3, min(3, dockYOffset + val.translation.height))
                             dockDragX = 0
                             dockDragY = 0
                         }
@@ -513,7 +520,10 @@ private struct TogetherCapsuleMarqueeTitle: View {
             .tracking(0.3)
             .foregroundStyle(textColor ?? TogetherSpec.charcoal)
             .lineLimit(1)
-            .fixedSize()
+            // [审计二轮] 减动效不滚动时，长句缩字号整句看全，不硬截断。
+            .minimumScaleFactor(reduceMotion ? 0.55 : 1)
+            .allowsTightening(reduceMotion)
+            .fixedSize(horizontal: !reduceMotion, vertical: true)
             .background(
                 GeometryReader { labelProxy in
                     Color.clear.preference(
@@ -846,6 +856,7 @@ struct TogetherDeckView: View {
             loadLyrics()
         }
         .onChange(of: hub.library) { _ in loadLyrics() }
+        .onChange(of: hub.lyricsRevision) { _ in loadLyrics() }
         .onDisappear { clearScrubState() }
     }
 
@@ -1581,6 +1592,7 @@ struct TogetherLyricDrawer: View {
         .onAppear { loadLyrics() }
         .onChange(of: player.track?.id) { _ in loadLyrics() }
         .onChange(of: hub.library) { _ in loadLyrics() }
+        .onChange(of: hub.lyricsRevision) { _ in loadLyrics() }
     }
 
     private var header: some View {
