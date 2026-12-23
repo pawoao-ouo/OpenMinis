@@ -23,6 +23,10 @@ enum ShellCommandPolicy {
     static func evaluate(_ command: String) -> ShellPolicyDecision {
         let normalized = normalize(command)
         guard !normalized.isEmpty else { return .allow }
+        // 总长封顶：超大输入不让各层正则无界扫，带写语义与否都先问（fail closed）。
+        if normalized.count > 262144 {
+            return .ask(reason: "命令过长，先确认再跑")
+        }
 
         // 1. 不许：读密钥
         if let hit = secretReadHit(in: normalized) {
@@ -43,13 +47,36 @@ enum ShellCommandPolicy {
 
     /// 压掉换行、续行、多余空白和引号，让正则不必考虑 shell 的排版差异。
     private static func normalize(_ command: String) -> String {
-        var s = command.replacingOccurrences(of: "\\\n", with: " ")
-        s = s.replacingOccurrences(of: "\n", with: " ; ")
-        s = s.replacingOccurrences(of: "\"", with: "")
-        s = s.replacingOccurrences(of: "'", with: "")
-        s = s.replacingOccurrences(of: "\t", with: " ")
-        while s.contains("  ") { s = s.replacingOccurrences(of: "  ", with: " ") }
-        return s.trimmingCharacters(in: .whitespaces)
+        // 单趟线性：旧写法 while contains("  ") 反复整串替换，
+        // 成串空格直接平方级。语义不变：续行/换行/引号/tab/多空格归一。
+        var out = ""
+        out.reserveCapacity(min(command.count, 65536))
+        var prevSpace = true
+        var idx = command.startIndex
+        while idx < command.endIndex {
+            let ch = command[idx]
+            let next = command.index(after: idx)
+            if ch == "\\", next < command.endIndex, command[next] == "\n" {
+                if !prevSpace { out.append(" "); prevSpace = true }
+                idx = command.index(after: next)
+                continue
+            }
+            switch ch {
+            case "\n":
+                if !prevSpace { out.append(" ") }
+                out.append("; ")
+                prevSpace = true
+            case "\"", "'":
+                break
+            case " ", "\t", "\r":
+                if !prevSpace { out.append(" "); prevSpace = true }
+            default:
+                out.append(ch)
+                prevSpace = false
+            }
+            idx = next
+        }
+        return out.trimmingCharacters(in: .whitespaces)
     }
 
     // MARK: - 密钥文件
@@ -244,6 +271,10 @@ enum ShellCommandPolicy {
                 rebuilt += String(current[cursor..<full.lowerBound])
                 let name = String(current[nameRange])
                 if let known = values[name] {
+                    // 构造中封顶：先估长再拼，不把巨大串造出来再截。
+                    if rebuilt.count + known.count > 16384 {
+                        return String(rebuilt.prefix(16384))
+                    }
                     rebuilt += known
                     progressed = true
                 } else {
@@ -475,6 +506,7 @@ enum ShellCommandPolicy {
     ///   · 分段赋值拼名字：`f=.e; f=${f}nv; cat $f` → `.env`
     /// 前两种在这里还原；第三种走 secretAliasNames 的累积求值。
     static func expandedCandidates(_ token: String) -> [String] {
+        if token.count > 8192 { return [token] }
         var out = [token]
         // 花括号展开：逐个 {} 组替换成每个候选项
         var changed = true
@@ -753,7 +785,11 @@ enum ShellCommandPolicy {
                     if varOrder.count >= 64 { substitutionOverflow = true; continue }
                     varOrder.append(name)
                 }
-                let fragment = String(s[vr])
+                var fragment = String(s[vr])
+                if fragment.count > 8193 {
+                    fragment = String(fragment.prefix(8193))
+                    substitutionOverflow = true
+                }
                 vars[name] = s[opr].isEmpty ? fragment : ((vars[name] ?? "") + fragment)
                 if let v = vars[name], v.count > 8192 {
                     vars[name] = String(v.prefix(8192))
@@ -796,6 +832,8 @@ enum ShellCommandPolicy {
                             let op = String(text[sr])
                             let pat = String(text[pr])
                             if pat.isEmpty { return v }
+                            // 通配模式封顶：超长模式不进 DP，溢出标记 fail closed。
+                            if pat.count > 256 { substitutionOverflow = true; return v }
                             let chars = Array(v)
                             let limit = min(chars.count, 1024)
                             if op.hasPrefix("#") {
@@ -824,6 +862,10 @@ enum ShellCommandPolicy {
                             let from = String(text[fr])
                             let to = String(text[tr])
                             if from.isEmpty { return v }
+                            // 模式/替换串封顶，构造前先判，不造巨大输出。
+                            if from.count > 256 || to.count > 8192 {
+                                substitutionOverflow = true; return v
+                            }
                             if from.contains("*") || from.contains("?") || from.contains("[") {
                                 // 通配替换：找第一个能匹配 from 的子串换掉
                                 let chars = Array(v)
@@ -841,6 +883,9 @@ enum ShellCommandPolicy {
                                         }
                                     }
                                     if let len = matchedLen {
+                                        if out.count + to.count > 32768 {
+                                            substitutionOverflow = true; return v
+                                        }
                                         out += to
                                         idx += len
                                         replaced = true
@@ -852,6 +897,10 @@ enum ShellCommandPolicy {
                                 return out
                             }
                             if text[opr] == "//" {
+                                let occ = v.components(separatedBy: from).count - 1
+                                if v.count + occ * max(0, to.count - from.count) > 32768 {
+                                    substitutionOverflow = true; return v
+                                }
                                 return v.replacingOccurrences(of: from, with: to)
                             }
                             guard let r = v.range(of: from) else { return v }
@@ -872,12 +921,21 @@ enum ShellCommandPolicy {
                 }
                 if substitutionOverflow { break }
                 if s.contains("${\(k)}") {
-                    s = s.replacingOccurrences(of: "${\(k)}", with: v)
+                    let placeholder = "${\(k)}"
+                    let occ = s.components(separatedBy: placeholder).count - 1
+                    if s.count + occ * max(0, v.count - placeholder.count) > 32768 {
+                        substitutionOverflow = true; break
+                    }
+                    s = s.replacingOccurrences(of: placeholder, with: v)
                     changed = true
                 }
                 if s.contains("$\(k)"),
                    let re = try? NSRegularExpression(pattern: "\\$" + k + "(?![A-Za-z0-9_])") {
-                    for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed() {
+                    let allMatches = re.matches(in: s, range: NSRange(s.startIndex..., in: s))
+                    if s.count + allMatches.count * v.count > 32768 {
+                        substitutionOverflow = true; break
+                    }
+                    for m in allMatches.reversed() {
                         if let r = Range(m.range, in: s) {
                             s.replaceSubrange(r, with: v)
                             changed = true
@@ -915,6 +973,7 @@ enum ShellCommandPolicy {
     /// 变体超过 64 个或展开总长超过 16384 就停，原文返回（花括号构造
     /// 还在，展开构造判定层按位置决定问不问），不逐组指数展开。
     static func braceExpanded(_ s: String) -> String {
+        if s.count > 16384 { return s }
         var variants = [s]
         var work = 0
         while variants.contains(where: { firstBraceGroup($0) != nil }) {
@@ -1095,6 +1154,24 @@ enum ShellCommandPolicy {
     static func globPatternMatches(_ pattern: String, _ value: String) -> Bool {
         let p = Array(pattern)
         let v = Array(value)
+        // DP 总量封顶：模式×值过大时按「可能匹配」fail closed，不硬算。
+        if p.count > 64 && v.count > 64 && p.count * v.count > 2000000 { return true }
+        func classMatches(_ name: String, _ ch: Character) -> Bool {
+            switch name {
+            case "lower": return ch.isLowercase
+            case "upper": return ch.isUppercase
+            case "alpha": return ch.isLetter
+            case "digit": return ch.isNumber && ch.isASCII
+            case "alnum": return ch.isLetter || ch.isNumber
+            case "space": return ch.isWhitespace
+            case "blank": return ch == " " || ch == "\t"
+            case "punct": return ch.isPunctuation
+            case "xdigit": return ch.isHexDigit
+            case "cntrl": return ch.unicodeScalars.allSatisfy { $0.value < 0x20 || $0.value == 0x7f }
+            case "graph", "print": return !ch.isWhitespace
+            default: return false
+            }
+        }
         var prev = [Bool](repeating: false, count: v.count + 1)
         prev[0] = true
         var i = 0
@@ -1117,10 +1194,28 @@ enum ShellCommandPolicy {
                 if j < p.count && (p[j] == "!" || p[j] == "^") { negated = true; j += 1 }
                 var ranges: [(Character, Character)] = []
                 var singles = Set<Character>()
+                var classes: [String] = []
                 var first = true
                 var closed = false
-                while j < p.count {
+                // 方括号扫描封顶 512：成串未闭合 [ 不许平方级扫到尾，
+                // 超限按字面 [ 处理（段长另有封顶 fail closed）。
+                while j < p.count && j - i <= 512 {
                     if p[j] == "]" && !first { closed = true; break }
+                    // POSIX 类 [:lower:] / [:alpha:] 等
+                    if p[j] == "[" && j + 1 < p.count && p[j + 1] == ":" {
+                        var k = j + 2
+                        var name = ""
+                        while k + 1 < p.count && k - j <= 16
+                                && !(p[k] == ":" && p[k + 1] == "]") {
+                            name.append(p[k]); k += 1
+                        }
+                        if k + 1 < p.count && p[k] == ":" && p[k + 1] == "]" {
+                            classes.append(name)
+                            first = false
+                            j = k + 2
+                            continue
+                        }
+                    }
                     first = false
                     if j + 2 < p.count && p[j + 1] == "-" && p[j + 2] != "]" {
                         ranges.append((p[j], p[j + 2]))
@@ -1141,6 +1236,7 @@ enum ShellCommandPolicy {
                             let ch = v[t - 1]
                             var inside = singles.contains(ch)
                                 || ranges.contains { $0.0 <= ch && ch <= $0.1 }
+                                || classes.contains { classMatches($0, ch) }
                             if negated { inside = !inside }
                             cur[t] = prev[t - 1] && inside
                         }
@@ -1162,9 +1258,31 @@ enum ShellCommandPolicy {
     /// 花括号各支（v{ar,a1,...} 里真名在任意一支）都逐支认，
     /// 不做整条路径的指数展开。budget 封顶总尝试次数。
     private static func segmentCanMatch(_ segment: String, _ target: String,
-                                        budget: inout Int) -> Bool {
-        if budget <= 0 { return false }
+                                        budget: inout Int, depth: Int = 0) -> Bool {
+        // 预算/深度/段长耗尽按「可能匹配」fail closed，不再 fail open；
+        // 嵌套花括号每层复制整段，深度封顶防 O(depth×segment)。
+        if budget <= 0 || depth > 24 { return true }
         budget -= 1
+        if segment.count > 2048 { return true }
+        // extglob 先简化：tog@(e)ther / tog!(x)ther 这类。
+        if segment.contains("@(") || segment.contains("!(")
+            || segment.contains("+(") || segment.contains("?(") {
+            return segmentCanMatch(extglobSimplified(segment), target,
+                                   budget: &budget, depth: depth + 1)
+        }
+        // 花括号范围 {e..e} / {1..9} / {a..z}：逐值试，范围过大 fail closed。
+        if let range = braceRange(in: segment) {
+            if range.values.count > 128 { return true }
+            for value in range.values {
+                var candidate = segment
+                candidate.replaceSubrange(range.range, with: value)
+                if segmentCanMatch(candidate, target, budget: &budget, depth: depth + 1) {
+                    return true
+                }
+                if budget <= 0 { return true }
+            }
+            return false
+        }
         guard segment.contains("{"),
               let (range, branches) = firstBraceGroup(segment) else {
             return globPatternMatches(segment, target)
@@ -1172,19 +1290,86 @@ enum ShellCommandPolicy {
         let prefix = String(segment[segment.startIndex..<range.lowerBound])
         let suffix = String(segment[range.upperBound...])
         for branch in branches {
-            if segmentCanMatch(prefix + branch + suffix, target, budget: &budget) {
+            if segmentCanMatch(prefix + branch + suffix, target,
+                               budget: &budget, depth: depth + 1) {
                 return true
             }
-            if budget <= 0 { return false }
+            if budget <= 0 { return true }
         }
         return false
+    }
+
+    /// {e..e} / {1..9} / {a..z} 范围组的位置与展开值（封顶生成）。
+    private static func braceRange(in segment: String)
+        -> (range: Range<String.Index>, values: [String])? {
+        guard let re = try? NSRegularExpression(
+            pattern: #"\{(-?[0-9]+|[A-Za-z])\.\.(-?[0-9]+|[A-Za-z])(?:\.\.-?[0-9]+)?\}"#),
+              let m = re.firstMatch(in: segment,
+                                    range: NSRange(segment.startIndex..., in: segment)),
+              let full = Range(m.range, in: segment),
+              let ar = Range(m.range(at: 1), in: segment),
+              let br = Range(m.range(at: 2), in: segment) else { return nil }
+        let a = String(segment[ar])
+        let b = String(segment[br])
+        var values: [String] = []
+        if let ai = Int(a), let bi = Int(b) {
+            if abs(bi - ai) > 4096 { return (full, Array(repeating: "x", count: 129)) }
+            let step = ai <= bi ? 1 : -1
+            var n = ai
+            while true {
+                values.append(String(n))
+                if n == bi || values.count > 128 { break }
+                n += step
+            }
+        } else if a.count == 1 && b.count == 1,
+                  let av = a.unicodeScalars.first?.value,
+                  let bv = b.unicodeScalars.first?.value {
+            let step: Int = av <= bv ? 1 : -1
+            var n = Int(av)
+            while true {
+                if let scalar = UnicodeScalar(UInt32(n)) {
+                    values.append(String(scalar))
+                }
+                if n == Int(bv) || values.count > 128 { break }
+                n += step
+            }
+        } else {
+            return nil
+        }
+        return (full, values)
+    }
+
+    /// extglob 简化：@(e)->e、+(e)->e、?(e)->e、*(e)->e、!(x)->*（过近似，
+    /// 只用于「可能指向一起听」的判定）。多支取第一支外加通配兜底由
+    /// 构造判定层补。
+    static func extglobSimplified(_ text: String) -> String {
+        var s = text
+        for _ in 0..<8 {
+            guard let re = try? NSRegularExpression(
+                pattern: #"([@?!+*])\(([^()]*)\)"#) else { break }
+            let matches = re.matches(in: s, range: NSRange(s.startIndex..., in: s))
+            if matches.isEmpty { break }
+            for m in matches.reversed() {
+                guard let full = Range(m.range, in: s),
+                      let opr = Range(m.range(at: 1), in: s),
+                      let inner = Range(m.range(at: 2), in: s) else { continue }
+                if s[opr] == "!" {
+                    s.replaceSubrange(full, with: "*")
+                } else {
+                    let first = s[inner].split(separator: "|").first.map(String.init) ?? ""
+                    s.replaceSubrange(full, with: first)
+                }
+            }
+        }
+        return s
     }
 
     /// 路径段序列能不能对上一起听数据：绝对路径锚在 /var/minis 底下
     /// （/v*/m*/s*/t*/...、tog[a-z]ther 都算），相对路径认
     /// shared/together、together、music 这几截（s*/t*/... 也算）。
     /// /tmp/shared/together、~/music、$HOME/music 指向别处，不算。
-    private static func pathSequenceMention(_ command: String) -> Bool {
+    private static func pathSequenceMention(_ rawCommand: String) -> Bool {
+        let command = extglobSimplified(rawCommand)
         let absoluteTargets = [["var", "minis", "shared", "together"],
                                ["var", "minis", "shared", "music"],
                                ["var", "minis", "together"],
@@ -1283,12 +1468,18 @@ enum ShellCommandPolicy {
         // 原文段序列先认：方括号通配、花括号头段在 togetherNormalized
         // 里会被剥掉符号，tog[a-z]ther、v{ar,...}/m{inis,...} 靠这步。
         if pathSequenceMention(command) { return true }
+        if dotFoldedMention(command) { return true }
+        let orderAware = orderAwareExpanded(command)
+        if orderAware != command,
+           pathSequenceMention(orderAware) || dotFoldedMention(orderAware)
+            || mentionPatternsMatch(togetherNormalized(orderAware)) { return true }
         if parentDirMutationMention(command) { return true }
         if mentionPatternsMatch(togetherNormalized(command)) { return true }
         // 花括号逐支展开再认：tog{x,ether} 第一支拼不出、第二支拼得出。
         // 展开有上限：单组超过 16 支、变体超过 64 个、展开总长超过 16384，
         // 就停展开；这时命令挨着 shared/together/music 就算提到，
         // 不挨着就放过，免得填充支数把判定拖成指数级。
+        if command.count > 16384 { return braceOverflowMention(command) }
         var variants = [command]
         var expandedWork = 0
         while variants.contains(where: { firstBraceGroup($0) != nil }) {
@@ -1328,11 +1519,8 @@ enum ShellCommandPolicy {
                 let trimmed = segment.trimmingCharacters(in: .whitespaces)
                 // 子 shell / 命令组开头：(cd shared、{ cd shared
                 let bare = trimmed.drop(while: { "({ \t".contains($0) })
-                let isCD = bare == "cd" || bare.hasPrefix("cd ") || bare.hasPrefix("cd\t")
-                    || bare == "pushd" || bare.hasPrefix("pushd ") || bare.hasPrefix("pushd\t")
-                    || bare == "popd" || bare.hasPrefix("popd ")
-                    || bare.hasPrefix("builtin cd") || bare.hasPrefix("command cd")
-                    || bare.hasPrefix("builtin pushd") || bare.hasPrefix("command pushd")
+                let isCD = firstMatch([#"^(builtin\s+|command\s+)?(cd|pushd|popd)(\s|$)"#],
+                                      in: String(bare)) != nil
                 if !isCD, hasMutatingSemantics(segment),
                    hasExpansionConstruct(segment, cdSeen: cdSeen) {
                     return true
@@ -1356,9 +1544,11 @@ enum ShellCommandPolicy {
             let headSegs = t.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
             if let first = headSegs.first,
                first == "HOME" || first == "$HOME" || first == "${HOME}" { continue }
-            let isGlob = t.contains("*") || t.contains("?")
+            let isGlob = t.contains("*") || t.contains("?") || t.contains("[")
+                || t.contains("@(") || t.contains("!(") || t.contains("+(")
             let hasConstruct = isGlob || t.contains("${") || t.contains("$(")
                 || t.contains("`") || t.contains("$") || firstBraceGroup(t) != nil
+                || (t.contains("{") && t.contains("..") && t.contains("}"))
             guard hasConstruct else { continue }
             // 绝对路径：落在 /var/minis 底下或挨着一起听地盘才问，
             // 指向别处（/tmp/to*）放行，cd 过也不例外。
@@ -1383,16 +1573,469 @@ enum ShellCommandPolicy {
         return false
     }
 
+    /// 解释器内联代码：perl/lua/deno/bun/php/python/node/ruby 带 -e/-c/-r。
+    /// 带一起听提及时一律先问，不枚举方法名（rename/remove/getattr 拼名都算）。
+    private static func interpreterInline(_ command: String) -> Bool {
+        firstMatch([#"\b(perl|lua|deno|bun|php|python3?|node|nodejs|ruby)(\s+-[A-Za-z]+)*\s+-(e|c|r|E)\b"#,
+                    #"\b(node|deno|bun)\b[^;|&]*--eval\b"#,
+                    #"\b(deno|bun)\s+eval\b"#], in: command) != nil
+    }
+
+    /// 命令位通配拼写命令：/bin/r? 、r* 、m? 这类能匹配写动词就按写算。
+    private static func hasGlobCommandVerb(_ command: String) -> Bool {
+        let verbs = ["rm", "mv", "cp", "dd", "ln", "tee", "shred", "unlink",
+                     "truncate", "rsync", "scp", "install", "chmod", "chown",
+                     "gzip", "zip", "tar", "curl", "wget", "sed", "perl"]
+        for segment in commandSegments(extglobSimplified(command)) {
+            var tokens = segment.split(whereSeparator: { " \t".contains($0) }).map(String.init)
+            while let first = tokens.first,
+                  ["sudo", "env", "command", "builtin", "(", "{"].contains(first)
+                    || first.contains("=") && !first.hasPrefix("/") {
+                tokens.removeFirst()
+            }
+            guard let head = tokens.first else { continue }
+            let base = (head as NSString).lastPathComponent
+            guard base.contains("*") || base.contains("?") || base.contains("[")
+            else { continue }
+            var budget = 256
+            for verb in verbs where segmentCanMatch(base, verb, budget: &budget) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 拼出来的命令位：$R / ${R} 在命令位、$(echo r)m 这类。
+    private static func assembledCommandPosition(_ command: String) -> Bool {
+        firstMatch([#"(^|[;|&]\s*)\$\{?[A-Za-z_]"#,
+                    #"(^|[;|&]\s*)\$\(\s*(echo|printf)\b"#], in: command) != nil
+    }
+
+    /// 展开预算是否疑似耗尽：总长、变量数、单值长、引用展开估长。
+    /// 构造中封顶的各处与这里同一口径，耗尽时 fail closed。
+    private static func overflowSuspected(_ command: String) -> Bool {
+        if command.count > 65536 { return true }
+        guard let re = try? NSRegularExpression(
+            pattern: #"(?:^|[;|&\s])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)(\+?)=([^\s;|&]+)"#)
+        else { return false }
+        let matches = re.matches(in: command, range: NSRange(command.startIndex..., in: command))
+        if matches.count > 64 { return true }
+        var values: [String: Int] = [:]
+        for m in matches {
+            guard let kr = Range(m.range(at: 1), in: command),
+                  let vr = Range(m.range(at: 3), in: command) else { continue }
+            let valueCount = command[vr].count
+            if valueCount > 8192 { return true }
+            values[String(command[kr])] = valueCount
+        }
+        // 重复引用展开估长：$A 出现几千次、A 又长，构造前先判。
+        var estimated = command.count
+        for (name, length) in values where length > 0 {
+            let refs = command.components(separatedBy: "$" + name).count - 1
+                + command.components(separatedBy: "${" + name).count - 1
+            estimated += refs * length
+            if estimated > 32768 && refs > 1 { return true }
+        }
+        return false
+    }
+
+    /// 整数算术求值（${B:1-0} 这类偏移），全程钳制不溢出。
+    private static func evalArithmetic(_ expr: String) -> Int? {
+        let chars = Array(expr.filter { !$0.isWhitespace })
+        guard !chars.isEmpty, chars.count <= 64 else { return nil }
+        var pos = 0
+        func clamp(_ n: Int) -> Int { max(-1000000, min(1000000, n)) }
+        func parseExpr() -> Int? {
+            guard var value = parseTerm() else { return nil }
+            while pos < chars.count && (chars[pos] == "+" || chars[pos] == "-") {
+                let op = chars[pos]; pos += 1
+                guard let rhs = parseTerm() else { return nil }
+                value = clamp(op == "+" ? value + rhs : value - rhs)
+            }
+            return value
+        }
+        func parseTerm() -> Int? {
+            guard var value = parseFactor() else { return nil }
+            while pos < chars.count && (chars[pos] == "*" || chars[pos] == "/" || chars[pos] == "%") {
+                let op = chars[pos]; pos += 1
+                guard let rhs = parseFactor() else { return nil }
+                if op == "*" { value = clamp(value * rhs) }
+                else if rhs == 0 { value = 0 }
+                else if op == "/" { value = clamp(value / rhs) }
+                else { value = clamp(value % rhs) }
+            }
+            return value
+        }
+        func parseFactor() -> Int? {
+            guard pos < chars.count else { return nil }
+            if chars[pos] == "-" { pos += 1; return parseFactor().map { clamp(-$0) } }
+            if chars[pos] == "+" { pos += 1; return parseFactor() }
+            if chars[pos] == "(" {
+                pos += 1
+                let value = parseExpr()
+                if pos < chars.count && chars[pos] == ")" { pos += 1 }
+                return value
+            }
+            var digits = ""
+            while pos < chars.count && chars[pos].isNumber {
+                digits.append(chars[pos]); pos += 1
+            }
+            guard !digits.isEmpty, let n = Int(digits) else { return nil }
+            return clamp(n)
+        }
+        guard let result = parseExpr(), pos == chars.count else { return nil }
+        return result
+    }
+
+    /// 顺序感知展开：按出现顺序求值，赋值在使用之后改值不影响前面。
+    /// R=r; R+=m; $R 路径; R=echo 与 P=路径; rm $P/x; P=/tmp 都认得出。
+    /// 另认 ${B:1-0} 算术偏移、${!B} 间接、A=(tog ether) 数组下标。
+    /// 输出封顶 32768，扫描封顶 131072。
+    static func orderAwareExpanded(_ command: String) -> String {
+        let chars = Array(command.prefix(131072))
+        var vars: [String: String] = [:]
+        var arrays: [String: [String]] = [:]
+        var out = ""
+        func isNameStart(_ c: Character) -> Bool { c.isLetter || c == "_" }
+        func isNameChar(_ c: Character) -> Bool { c.isLetter || c.isNumber || c == "_" }
+        func expandPlainRefs(_ value: String) -> String {
+            var result = ""
+            let vc = Array(value)
+            var i = 0
+            while i < vc.count {
+                if vc[i] == "$", i + 1 < vc.count, isNameStart(vc[i + 1]) {
+                    var j = i + 1
+                    var name = ""
+                    while j < vc.count && isNameChar(vc[j]) { name.append(vc[j]); j += 1 }
+                    result += vars[name] ?? String(vc[i..<j])
+                    i = j
+                } else {
+                    result.append(vc[i]); i += 1
+                }
+                if result.count > 8192 { return String(result.prefix(8192)) }
+            }
+            return result
+        }
+        var i = 0
+        while i < chars.count && out.count <= 32768 {
+            let prevOK = i == 0 || " ;|&(\n\t".contains(chars[i - 1])
+            // 赋值 NAME=value / NAME+=value / NAME=(a b)
+            if prevOK && isNameStart(chars[i]) {
+                var j = i
+                var name = ""
+                while j < chars.count && isNameChar(chars[j]) { name.append(chars[j]); j += 1 }
+                var k = j
+                var appendOp = false
+                if k < chars.count && chars[k] == "+" { appendOp = true; k += 1 }
+                if k < chars.count && chars[k] == "=" && name != "export" {
+                    var vEnd = k + 1
+                    if vEnd < chars.count && chars[vEnd] == "(" {
+                        var depth = 0
+                        while vEnd < chars.count {
+                            if chars[vEnd] == "(" { depth += 1 }
+                            if chars[vEnd] == ")" { depth -= 1; if depth == 0 { vEnd += 1; break } }
+                            vEnd += 1
+                        }
+                        let inner = String(chars[(k + 2)..<max(k + 2, vEnd - 1)])
+                        arrays[name] = inner.split(whereSeparator: { " \t".contains($0) })
+                            .map { expandPlainRefs(String($0)) }
+                        vars[name] = arrays[name]?.first ?? ""
+                    } else if vEnd + 1 < chars.count && chars[vEnd] == "$" && chars[vEnd + 1] == "(" {
+                        var depth = 0
+                        while vEnd < chars.count {
+                            if chars[vEnd] == "(" { depth += 1 }
+                            if chars[vEnd] == ")" { depth -= 1; if depth == 0 { vEnd += 1; break } }
+                            vEnd += 1
+                        }
+                        let rawValue = String(chars[(k + 1)..<vEnd])
+                        let fragment = expandPlainRefs(rawValue)
+                        vars[name] = appendOp ? ((vars[name] ?? "") + fragment) : fragment
+                    } else {
+                        while vEnd < chars.count && !" \t;|&".contains(chars[vEnd]) { vEnd += 1 }
+                        let rawValue = String(chars[(k + 1)..<vEnd])
+                        let fragment = expandPlainRefs(rawValue)
+                        var value = appendOp ? ((vars[name] ?? "") + fragment) : fragment
+                        if value.count > 8192 { value = String(value.prefix(8192)) }
+                        vars[name] = value
+                    }
+                    out += String(chars[i..<vEnd])
+                    i = vEnd
+                    continue
+                }
+            }
+            // 变量引用
+            if chars[i] == "$" && i + 1 < chars.count {
+                if chars[i + 1] == "{" {
+                    var j = i + 2
+                    while j < chars.count && chars[j] != "}" && j - i <= 512 { j += 1 }
+                    if j < chars.count && chars[j] == "}" {
+                        let inner = String(chars[(i + 2)..<j])
+                        if let expanded = expandBraced(inner, vars: vars, arrays: arrays) {
+                            out += expanded
+                        } else {
+                            out += String(chars[i...j])
+                        }
+                        i = j + 1
+                        continue
+                    }
+                } else if isNameStart(chars[i + 1]) {
+                    var j = i + 1
+                    var name = ""
+                    while j < chars.count && isNameChar(chars[j]) { name.append(chars[j]); j += 1 }
+                    out += vars[name] ?? String(chars[i..<j])
+                    i = j
+                    continue
+                }
+            }
+            out.append(chars[i])
+            i += 1
+        }
+        return out
+    }
+
+    /// ${...} 展开：间接、数组、算术偏移截取、去头尾、字面替换。
+    /// 认不出的回 nil（原文保留，别的层继续判）。
+    private static func expandBraced(_ inner: String, vars: [String: String],
+                                     arrays: [String: [String]]) -> String? {
+        func isNameStart(_ c: Character) -> Bool { c.isLetter || c == "_" }
+        func isNameChar(_ c: Character) -> Bool { c.isLetter || c.isNumber || c == "_" }
+        var rest = Substring(inner)
+        var indirect = false
+        if rest.hasPrefix("!") { indirect = true; rest = rest.dropFirst() }
+        if rest.hasPrefix("#") && rest.count > 1 { return nil }
+        var name = ""
+        while let c = rest.first, name.isEmpty ? isNameStart(c) : isNameChar(c) {
+            name.append(c); rest = rest.dropFirst()
+        }
+        guard !name.isEmpty else { return nil }
+        if indirect {
+            guard rest.isEmpty, let target = vars[name] else { return nil }
+            return vars[target]
+        }
+        // 数组下标 ${A[0]} / ${A[@]} / ${A[*]}
+        if rest.hasPrefix("[") && rest.hasSuffix("]") {
+            let idxText = String(rest.dropFirst().dropLast())
+            guard let elements = arrays[name] else { return vars[name] }
+            if idxText == "@" || idxText == "*" { return elements.joined(separator: " ") }
+            guard let idx = evalArithmetic(idxText),
+                  elements.indices.contains(idx) else { return "" }
+            return elements[idx]
+        }
+        guard let value = vars[name] else { return nil }
+        if rest.isEmpty { return value }
+        // 默认值类 ${A:-x} 交给 togetherNormalized，这里不抢。
+        if rest.hasPrefix(":-") || rest.hasPrefix("-") || rest.hasPrefix(":=")
+            || rest.hasPrefix("=") || rest.hasPrefix(":+") || rest.hasPrefix("+") {
+            return nil
+        }
+        // 截取 ${B:1-0} / ${B: -6} / ${B:1:3}
+        if rest.hasPrefix(":") {
+            let spec = String(rest.dropFirst())
+            let parts = spec.split(separator: ":", omittingEmptySubsequences: false)
+            guard let first = parts.first, let offRaw = evalArithmetic(String(first))
+            else { return nil }
+            let valueChars = Array(value)
+            let n = valueChars.count
+            let off = max(-n, min(n, offRaw))
+            let start = off < 0 ? n + off : off
+            var end = n
+            if parts.count > 1, let lenRaw = evalArithmetic(String(parts[1])) {
+                let len = max(-n, min(n, lenRaw))
+                end = len < 0 ? max(start, n + len) : min(n, start + len)
+            }
+            return String(valueChars[start..<end])
+        }
+        // 去头尾 ${B#pat} ${B##pat} ${B%pat} ${B%%pat}，模式封顶。
+        for op in ["##", "#", "%%", "%"] where rest.hasPrefix(op) {
+            let pat = String(rest.dropFirst(op.count))
+            if pat.count > 256 { return value }
+            let valueChars = Array(value)
+            let limit = min(valueChars.count, 1024)
+            if op.hasPrefix("#") {
+                let lengths = op.count == 1
+                    ? Array(0...limit)
+                    : Array((max(0, valueChars.count - limit)...valueChars.count).reversed())
+                for len in lengths
+                where globPatternMatches(pat, String(valueChars[..<len])) {
+                    return String(valueChars[len...])
+                }
+                return value
+            }
+            let lengths = op.count == 1
+                ? Array(0...limit)
+                : Array((max(0, valueChars.count - limit)...valueChars.count).reversed())
+            for len in lengths
+            where globPatternMatches(pat, String(valueChars[(valueChars.count - len)...])) {
+                return String(valueChars[..<(valueChars.count - len)])
+            }
+            return value
+        }
+        // 字面替换 ${B/x/y} / ${B//x/y}，输出封顶。
+        if rest.hasPrefix("/") {
+            let global = rest.hasPrefix("//")
+            let body = String(rest.dropFirst(global ? 2 : 1))
+            let parts = body.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count >= 2 else { return nil }
+            let from = String(parts[0])
+            let to = parts.dropFirst().joined(separator: "/")
+            if from.isEmpty || from.count > 256 || to.count > 8192 { return value }
+            if global {
+                let occ = value.components(separatedBy: from).count - 1
+                if value.count + occ * max(0, to.count - from.count) > 32768 { return value }
+                return value.replacingOccurrences(of: from, with: to)
+            }
+            guard let r = value.range(of: from) else { return value }
+            return value.replacingCharacters(in: r, with: to)
+        }
+        return nil
+    }
+
+    /// 点段折叠后的路径提及：shared/../shared、shared/..、/tmp/../var/...、
+    /// cd 后 ../minis/shared、shared/. 这类词法上指向一起听/父目录的都算。
+    /// 只看带写语义的段；/tmp/shared/together、~/music、notes.txt 不误伤。
+    private static func dotFoldedMention(_ rawCommand: String) -> Bool {
+        let command = extglobSimplified(rawCommand)
+        func fold(_ segs: [String], absolute: Bool) -> [String] {
+            var stack: [String] = []
+            for seg in segs {
+                switch seg {
+                case ".", "":
+                    continue
+                case "..":
+                    if let last = stack.last, last != ".." {
+                        stack.removeLast()
+                    } else if !absolute {
+                        stack.append(seg)
+                    }
+                default:
+                    stack.append(seg)
+                }
+            }
+            return stack
+        }
+        func matchesTarget(_ segs: [String], _ target: [String]) -> Bool {
+            guard segs.count >= target.count else { return false }
+            var budget = 1024
+            for idx in target.indices
+            where !segmentCanMatch(segs[idx], target[idx], budget: &budget) {
+                return false
+            }
+            return true
+        }
+        var cwd: [String]? = nil
+        for segment in commandSegments(command) {
+            let trimmed = segment.trimmingCharacters(in: .whitespaces)
+            let bare = String(trimmed.drop(while: { "({ \t".contains($0) }))
+            if firstMatch([#"^(builtin\s+|command\s+)?(cd|pushd)(\s|$)"#], in: bare) != nil {
+                let words = bare.split(whereSeparator: { " \t".contains($0) }).map(String.init)
+                if let target = words.last, words.count >= 2 {
+                    let rawSegs = target.split(separator: "/").map(String.init)
+                    if target.hasPrefix("/") {
+                        cwd = fold(rawSegs, absolute: true)
+                    } else if let base = cwd {
+                        cwd = fold(base + rawSegs, absolute: true)
+                    } else {
+                        cwd = nil
+                    }
+                }
+                continue
+            }
+            if firstMatch([#"^(builtin\s+|command\s+)?popd(\s|$)"#], in: bare) != nil {
+                cwd = nil
+                continue
+            }
+            guard hasMutatingSemantics(segment) || interpreterInline(segment)
+            else { continue }
+            for rawToken in segment.split(whereSeparator: { " \t;|&'\"()<>".contains($0) }) {
+                var token = String(rawToken)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: ",:`]}"))
+                if token.contains("://") || token.hasPrefix("~") { continue }
+                if let eq = token.firstIndex(of: "="), !token.hasPrefix("$") {
+                    token = String(token[token.index(after: eq)...])
+                }
+                if token.isEmpty { continue }
+                let rawSegs = token.split(separator: "/", omittingEmptySubsequences: true)
+                    .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ",:`]}")) }
+                guard let first = rawSegs.first,
+                      first != "HOME" && first != "$HOME" && first != "${HOME}"
+                else { continue }
+                if token.hasPrefix("/") {
+                    let segs = fold(rawSegs, absolute: true)
+                    if matchesTarget(segs, ["var", "minis", "shared", "together"])
+                        || matchesTarget(segs, ["var", "minis", "shared", "music"])
+                        || matchesTarget(segs, ["var", "minis", "together"])
+                        || matchesTarget(segs, ["var", "minis", "music"])
+                        || segs == ["var", "minis"] || segs == ["var", "minis", "shared"] {
+                        return true
+                    }
+                    continue
+                }
+                if let base = cwd {
+                    let segs = fold(base + rawSegs, absolute: true)
+                    if matchesTarget(segs, ["var", "minis", "shared", "together"])
+                        || matchesTarget(segs, ["var", "minis", "shared", "music"])
+                        || matchesTarget(segs, ["var", "minis", "together"])
+                        || matchesTarget(segs, ["var", "minis", "music"])
+                        || segs == ["var", "minis"] || segs == ["var", "minis", "shared"] {
+                        return true
+                    }
+                    continue
+                }
+                let segs = fold(rawSegs, absolute: false)
+                if segs == ["shared"] || segs == ["minis"]
+                    || segs == ["..", "shared"] || segs == ["..", "minis", "shared"]
+                    || segs == ["minis", "shared"] {
+                    return true
+                }
+                for start in segs.indices {
+                    let tail = Array(segs[start...])
+                    // 相对通配段交给展开构造层按 cd 位置判，这里只认字面段，
+                    // 免得 rm t* 没 cd 也误伤。
+                    if tail.prefix(2).contains(where: {
+                        $0.contains("*") || $0.contains("?") || $0.contains("[")
+                            || $0.contains("{")
+                    }) { continue }
+                    if matchesTarget(tail, ["shared", "together"])
+                        || matchesTarget(tail, ["shared", "music"])
+                        || matchesTarget(tail, ["together"])
+                        || matchesTarget(tail, ["music"]) {
+                        // 相对 together/music 只认段首或挨着 shared/minis/..，
+                        // 免得普通子目录名误伤（字面层另有位置规则）。
+                        if start == 0 || segs[start - 1] == "shared"
+                            || segs[start - 1] == "minis" || segs[start - 1] == ".." {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     private static func togetherDataMutationHit(in command: String) -> String? {
-        // [1131 打回 2 + 1137 + 审计二轮] 默认形：提到一起听/曲库数据路径
-        // （含拼名/通配/ANSI-C，见 togetherNormalized）并且带写语义，就确认。
-        // 只读（cat/ls/find 不带 -delete）不带写语义，放行。
-        // 展开构造形：写命令的目标路径带 ${...}/$(...)/反引号/花括号/?/*
-        // 且挨着 shared/together/music（或在 /var/minis/shared 底下），
-        // 展开后指向哪判定层看不见，同样先确认。
+        // 默认形：提到一起听/曲库数据（含拼名/通配/点段折叠/顺序展开）
+        // 并且带写语义，或解释器内联代码提到它，就先确认。
+        // 预算耗尽 + 写语义/拼命令位/解释器内联：fail closed 先问，
+        // 哪怕字面写动词被拼名藏起来了。只读不带这些的放行。
         let normalized = togetherNormalized(command)
-        guard hasMutatingSemantics(normalized) || hasMutatingSemantics(command) else { return nil }
-        if mentionsTogetherData(command) || expansionNearSharedData(command) {
+        let orderAware = orderAwareExpanded(command)
+        let mutating = hasMutatingSemantics(normalized)
+            || hasMutatingSemantics(command)
+            || hasMutatingSemantics(orderAware)
+        let mention = mentionsTogetherData(command)
+            || pathSequenceMention(orderAware)
+            || dotFoldedMention(orderAware)
+            || mentionPatternsMatch(togetherNormalized(orderAware))
+        if mention && (mutating || interpreterInline(command)
+                        || interpreterInline(orderAware)) {
+            return "删改一起听数据"
+        }
+        if expansionNearSharedData(command) && mutating {
+            return "删改一起听数据"
+        }
+        if overflowSuspected(command)
+            && (mutating || assembledCommandPosition(command)
+                || interpreterInline(command)) {
             return "删改一起听数据"
         }
         return nil
@@ -1401,7 +2044,7 @@ enum ShellCommandPolicy {
     private static func hasMutatingSemantics(_ command: String) -> Bool {
         let mutating: [String] = [
             // 删除 / 移动 / 复制覆盖 / 落盘安装 / 链接覆盖 / 截断
-            #"\b(rm|rmdir|mv|cp|dd|install|ln|truncate|tee|shred|unlink|touch|rsync|patch)\b"#,
+            #"\b(rm|rmdir|mv|cp|dd|install|ln|truncate|tee|shred|unlink|touch|rsync|scp|sftp|patch)\b"#,
             // find/fd 的执行或删除
             #"(?:^|\s)(?:-(exec|execdir|ok|okdir|delete|fprint|fprintf|fls|x|X|xargs)\b|--(exec|exec-batch)\b)"#,
             // 原地编辑：-i 在参数串任意位置（sed -e ... -i 也算）
@@ -1413,9 +2056,9 @@ enum ShellCommandPolicy {
             // 下载落盘覆盖
             #"\b(curl|wget)\b.*(\s-[a-zA-Z]*[oO]\b|--output)"#,
             // 解压覆盖 / 打包写：tar 解包、unzip、7z 解、ditto 复制
-            #"\btar\b[^;|&]*(\s-[a-zA-Z]*x|\sx[a-zA-Z]*\b|--extract)"#,
+            #"\btar\b[^;|&]*(\s-[a-zA-Z]*[xc]|\s[xc][a-zA-Z]*\b|--extract|--create)"#,
             #"\b(unzip|ditto|cpio)\b"#,
-            #"\b7z\b[^;|&]*\s[xe]\b"#,
+            #"\b7z\b[^;|&]*\s[xeau]\b"#,
             // python -m zipfile -e 解包覆盖（-l 只列目录不算）
             #"\bpython3?\b[^;|&]*-m\s+zipfile\b[^;|&]*(\s-e\b|--extract\b)"#,
             // 转码/压缩输出：ffmpeg 总写输出文件，gzip/bzip2/xz 压完删原文件。
@@ -1431,7 +2074,10 @@ enum ShellCommandPolicy {
             #"\bchmod\b"#,
             #"\bchown\b"#,
         ]
-        return mutating.contains { firstMatch([$0], in: command) != nil }
+        if mutating.contains(where: { firstMatch([$0], in: command) != nil }) {
+            return true
+        }
+        return hasGlobCommandVerb(command)
     }
 
     private static func dangerHit(in command: String) -> String? {
