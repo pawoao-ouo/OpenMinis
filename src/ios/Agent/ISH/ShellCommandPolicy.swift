@@ -746,10 +746,13 @@ enum ShellCommandPolicy {
         return branches.map { braceExpanded($0) }.joined(separator: " ")
     }
 
-    /// 命令里提没提一起听/曲库数据（拼名、通配都算）。会话放行判定也用它：
-    /// 涉及一起听数据的危险命令不许借「递归删除」等别的类别拿会话放行。
-    static func mentionsTogetherData(_ command: String) -> Bool {
-        let normalized = togetherNormalized(command)
+    /// 文本里有没有 shared / together / music 这一截路径。
+    private static func isNearShared(_ text: String) -> Bool {
+        firstMatch([#"(^|[/\s=:'"])(shared|together|music)([/\s;|&'"`)\]}]|$)"#],
+                   in: text) != nil
+    }
+
+    private static func mentionPatternsMatch(_ normalized: String) -> Bool {
         let mentions: [String] = [
             togetherDataPaths,
             #"(^|[\s'"/=;|&])(together|music)(/|\s|;|&|'|"|`|\)|\]|\}|,|:|$)"#,
@@ -778,12 +781,152 @@ enum ShellCommandPolicy {
         return false
     }
 
+    /// 第一个花括号组（{a,b,c}）的位置和各支；没有带逗号的组回 nil。
+    private static func firstBraceGroup(_ s: String) -> (Range<String.Index>, [String])? {
+        let chars = Array(s)
+        var i = 0
+        while i < chars.count {
+            guard chars[i] == "{" else { i += 1; continue }
+            var depth = 0
+            var branches: [String] = []
+            var current = ""
+            var j = i
+            var closed = false
+            while j < chars.count {
+                let c = chars[j]
+                if c == "{" {
+                    depth += 1
+                    if depth > 1 { current.append(c) }
+                } else if c == "}" {
+                    depth -= 1
+                    if depth == 0 { closed = true; break }
+                    current.append(c)
+                } else if c == "," && depth == 1 {
+                    branches.append(current)
+                    current = ""
+                } else {
+                    current.append(c)
+                }
+                j += 1
+            }
+            if closed && !branches.isEmpty {
+                branches.append(current)
+                let lo = s.index(s.startIndex, offsetBy: i)
+                let hi = s.index(s.startIndex, offsetBy: j + 1)
+                return (lo..<hi, branches)
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    /// 命令里提没提一起听/曲库数据（拼名、通配都算）。会话放行判定也用它：
+    /// 涉及一起听数据的危险命令不许借「递归删除」等别的类别拿会话放行。
+    static func mentionsTogetherData(_ command: String) -> Bool {
+        if mentionPatternsMatch(togetherNormalized(command)) { return true }
+        // 花括号逐支展开再认：tog{x,ether} 第一支拼不出、第二支拼得出。
+        // 展开有上限：单组超过 16 支、变体超过 64 个、展开总长超过 16384，
+        // 就停展开；这时命令挨着 shared/together/music 就算提到，
+        // 不挨着就放过，免得填充支数把判定拖成指数级。
+        var variants = [command]
+        var expandedWork = 0
+        while variants.contains(where: { firstBraceGroup($0) != nil }) {
+            var next: [String] = []
+            for v in variants {
+                guard let (range, branches) = firstBraceGroup(v) else {
+                    next.append(v)
+                    continue
+                }
+                if branches.count > 16 { return isNearShared(command) }
+                for branch in branches {
+                    var nv = v
+                    nv.replaceSubrange(range, with: branch)
+                    expandedWork += nv.count
+                    if next.count >= 64 || expandedWork > 16384 {
+                        return isNearShared(command)
+                    }
+                    next.append(nv)
+                }
+            }
+            variants = next
+        }
+        return variants.contains { mentionPatternsMatch(togetherNormalized($0)) }
+    }
+
+    /// 一段命令里有没有「展开后才知道指向哪」的构造挨着一起听地盘：
+    /// ${...}（含 ${A:1} 这类截取）、$(...)、反引号、花括号组、
+    /// 路径段里的 ? / *（含 shared 下的 t* / m* 单字母通配）。
+    /// 构造在别的地盘（rm /tmp/to*）不算；cd 进 shared/together/music
+    /// 之后，相对路径上的构造也算挨着。
+    private static func expansionNearSharedData(_ command: String) -> Bool {
+        for text in [command, togetherNormalized(command)] {
+            var cdNear = false
+            for segment in commandSegments(text) {
+                let segmentNear = isNearShared(segment)
+                if (cdNear || segmentNear),
+                   hasExpansionConstruct(segment, cdNear: cdNear, segmentNear: segmentNear) {
+                    return true
+                }
+                let trimmed = segment.trimmingCharacters(in: .whitespaces)
+                if trimmed == "cd" || trimmed.hasPrefix("cd ") {
+                    cdNear = segmentNear
+                }
+            }
+        }
+        return false
+    }
+
+    private static func hasExpansionConstruct(_ segment: String,
+                                              cdNear: Bool,
+                                              segmentNear: Bool) -> Bool {
+        // 命令替换：$(...) / `...` 里带路径或一起听字样才算，
+        // echo $(date) 这种不算。
+        for opener in ["$(", "`"] {
+            var rest = segment[...]
+            while let open = rest.range(of: opener) {
+                let after = rest[open.upperBound...]
+                let closer: Character = opener == "$(" ? ")" : "`"
+                guard let close = after.firstIndex(of: closer) else { break }
+                let inner = after[..<close]
+                if inner.contains("/") || isNearShared(String(inner)) { return true }
+                rest = after[after.index(after: close)...]
+            }
+        }
+        for token in segment.split(whereSeparator: { $0 == " " || $0 == "\t" }) {
+            let t = String(token)
+            let isGlob = t.contains("*") || t.contains("?")
+            let hasConstruct = isGlob || t.contains("${") || t.contains("$(")
+                || t.contains("`") || firstBraceGroup(t) != nil
+            guard hasConstruct else { continue }
+            if cdNear { return true }
+            guard segmentNear else { continue }
+            // 构造本身就在一起听路径上，或是相对路径/通配段
+            // （find /var/minis/shared -name '*.mp3' 的通配段）。
+            // 绝对路径指向别处（/tmp/to*、网址查询串）不算挨着。
+            if isNearShared(t) { return true }
+            let pointsElsewhere = (t.hasPrefix("/") && !isNearShared(t))
+                || t.contains("://")
+            if !pointsElsewhere && (t.contains("/") || isGlob) { return true }
+        }
+        return false
+    }
+
     private static func togetherDataMutationHit(in command: String) -> String? {
         // [1131 打回 2 + 1137 + 审计二轮] 默认形：提到一起听/曲库数据路径
         // （含拼名/通配/ANSI-C，见 togetherNormalized）并且带写语义，就确认。
         // 只读（cat/ls/find 不带 -delete）不带写语义，放行。
-        guard mentionsTogetherData(command) else { return nil }
-        let command = togetherNormalized(command)
+        // 展开构造形：写命令的目标路径带 ${...}/$(...)/反引号/花括号/?/*
+        // 且挨着 shared/together/music（或在 /var/minis/shared 底下），
+        // 展开后指向哪判定层看不见，同样先确认。
+        let normalized = togetherNormalized(command)
+        guard hasMutatingSemantics(normalized) else { return nil }
+        if mentionsTogetherData(command) || expansionNearSharedData(command) {
+            return "删改一起听数据"
+        }
+        return nil
+    }
+
+    private static func hasMutatingSemantics(_ command: String) -> Bool {
         let mutating: [String] = [
             // 删除 / 移动 / 复制覆盖 / 落盘安装 / 链接覆盖 / 截断
             #"\b(rm|rmdir|mv|cp|dd|install|ln|truncate|tee|shred|unlink|touch|rsync|patch)\b"#,
@@ -801,19 +944,19 @@ enum ShellCommandPolicy {
             #"\btar\b[^;|&]*(\s-[a-zA-Z]*x|\sx[a-zA-Z]*\b|--extract)"#,
             #"\b(unzip|ditto|cpio)\b"#,
             #"\b7z\b[^;|&]*\s[xe]\b"#,
-            // 转码/压缩输出：ffmpeg 总写输出文件，gzip/bzip2/xz 压完删原文件
-            #"\b(ffmpeg|gzip|gunzip|bzip2|bunzip2|xz|unxz|zip)\b"#,
-            // 脚本里写/删/改名/复制
-            #"\b(python3?|node|ruby|php)\b.*(write|open\s*\(|writeFile|os\.(remove|unlink|rename|replace|rmdir)|shutil\.(rmtree|copy|copy2|copyfile|move|copymode|copystat|unpack_archive)|\.(unlink|rename|replace)\s*\(|rmSync|unlinkSync|renameSync|copyFile|cpSync|FileUtils\.(mv|cp|rm)|File\.(delete|write|rename))"#,
+            // python -m zipfile -e 解包覆盖（-l 只列目录不算）
+            #"\bpython3?\b[^;|&]*-m\s+zipfile\b[^;|&]*(\s-e\b|--extract\b)"#,
+            // 转码/压缩输出：ffmpeg 总写输出文件，gzip/bzip2/xz 压完删原文件。
+            // 命令位才算，backup.zip 这类文件名里的 zip 不算。
+            #"(^|\s)(ffmpeg|gzip|gunzip|bzip2|bunzip2|xz|unxz|zip)\s"#,
+            // 脚本里写/删/改名/复制/解包（.extract( 单文件解包也算）
+            #"\b(python3?|node|ruby|php)\b.*(write|open\s*\(|writeFile|os\.(remove|unlink|rename|replace|rmdir)|shutil\.(rmtree|copy|copy2|copyfile|move|copymode|copystat|unpack_archive)|\.(unlink|rename|replace|extract|extractall)\s*\(|rmSync|unlinkSync|renameSync|copyFile|cpSync|FileUtils\.(mv|cp|rm)|File\.(delete|write|rename))"#,
             // 脚本解压覆盖：zipfile/tarfile extractall、unpack_archive
             #"\b(extractall|unpack_archive)\b"#,
             #"\bchmod\b"#,
             #"\bchown\b"#,
         ]
-        for p in mutating where firstMatch([p], in: command) != nil {
-            return "删改一起听数据"
-        }
-        return nil
+        return mutating.contains { firstMatch([$0], in: command) != nil }
     }
 
     private static func dangerHit(in command: String) -> String? {
