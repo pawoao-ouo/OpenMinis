@@ -802,18 +802,72 @@ enum ShellCommandPolicy {
         return variants.joined(separator: " ")
     }
 
-    /// 文本里有没有 shared / together / music 这一截路径。
+    /// 文本里有没有 shared / minis 这一截路径（together/music
+    /// 字面段走 literalMention 的位置判定，不在这里一刀切）。
     private static func isNearShared(_ text: String) -> Bool {
-        firstMatch([#"(^|[/\s=:'"])(shared|together|music)([/\s;|&'"`)\]}]|$)"#],
+        firstMatch([#"(^|[/\s=:'"])(shared|minis)([/\s;|&'"`)\]}]|$)"#],
                    in: text) != nil
     }
 
+    /// 字面 together/music 段也要看位置，和通配同一规矩：
+    /// 相对路径、挨着 shared/minis、在 /var/minis 底下才算提到；
+    /// 绝对路径指向别处（rm /tmp/together/state.json、
+    /// rm /tmp/music/a.mp3）不误伤。cd 过之后相对段照样算，
+    /// 绝对路径指向别处 cd 过也不例外（token 本身已带位置）。
+    private static func literalMention(_ normalized: String) -> Bool {
+        let tokens = normalized.split(whereSeparator: { " \t;|&'\"()<>".contains($0) })
+        for rawToken in tokens {
+            var token = String(rawToken)
+                .trimmingCharacters(in: CharacterSet(charactersIn: ",:`]}"))
+            if token.contains("://") { continue }
+            if let eq = token.firstIndex(of: "=") {
+                token = String(token[token.index(after: eq)...])
+            }
+            let parts = token.split(separator: "/", omittingEmptySubsequences: false)
+                .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ",:`]}")) }
+            for (idx, seg) in parts.enumerated()
+            where seg == "together" || seg == "music" {
+                let preceding = parts[..<idx]
+                let nearData = preceding.contains {
+                    ["shared", "minis"].contains($0)
+                }
+                if token.hasPrefix("/") && !nearData { continue }
+                return true
+            }
+        }
+        return false
+    }
+
+    /// 花括号展开超限时看位置：构造落在 /var/minis 底下、挨着
+    /// shared/minis、或是相对路径拼 together/music/shared，
+    /// 才算提到；绝对路径指向别处（/tmp 填充支）放行。
+    private static func braceOverflowMention(_ command: String) -> Bool {
+        let tokens = command.split(whereSeparator: { " \t;|&'\"()<>".contains($0) })
+        for rawToken in tokens where rawToken.contains("{") {
+            var token = String(rawToken)
+            if let eq = token.firstIndex(of: "=") {
+                token = String(token[token.index(after: eq)...])
+            }
+            if token.hasPrefix("/") {
+                if token.hasPrefix("/var/minis/") || token == "/var/minis" {
+                    return true
+                }
+                let head = token.split(separator: "{", maxSplits: 1).first ?? ""
+                if head.split(separator: "/").contains(where: {
+                    ["shared", "minis"].contains(String($0))
+                }) { return true }
+                continue
+            }
+            let lower = token.lowercased()
+            if ["together", "music", "shared", "minis", "tog", "ether", "musi"]
+                .contains(where: { lower.contains($0) }) { return true }
+        }
+        return false
+    }
+
     private static func mentionPatternsMatch(_ normalized: String) -> Bool {
-        let mentions: [String] = [
-            togetherDataPaths,
-            #"(^|[\s'"/=;|&])(together|music)(/|\s|;|&|'|"|`|\)|\]|\}|,|:|$)"#,
-        ]
-        if mentions.contains(where: { firstMatch([$0], in: normalized) != nil }) { return true }
+        if firstMatch([togetherDataPaths], in: normalized) != nil { return true }
+        if literalMention(normalized) { return true }
         // 通配拼名：tog* / to*ether / t*her / musi* / t?gether 这类，
         // 字面字母是 together/music 的子序列且带 ?/*，就能匹配到真目录。
         // 但要看位置：挨着 shared/minis、或相对路径（当前目录不明，
@@ -908,13 +962,13 @@ enum ShellCommandPolicy {
                     next.append(v)
                     continue
                 }
-                if branches.count > 16 { return isNearShared(command) }
+                if branches.count > 16 { return braceOverflowMention(command) }
                 for branch in branches {
                     var nv = v
                     nv.replaceSubrange(range, with: branch)
                     expandedWork += nv.count
                     if next.count >= 64 || expandedWork > 16384 {
-                        return isNearShared(command)
+                        return braceOverflowMention(command)
                     }
                     next.append(nv)
                 }
@@ -950,7 +1004,7 @@ enum ShellCommandPolicy {
     }
 
     private static func hasExpansionConstruct(_ segment: String, cdSeen: Bool) -> Bool {
-        let segmentNear = isNearShared(segment)
+        let segmentNear = isNearShared(segment) || literalMention(segment)
             || segment.contains("/var/minis/") || segment.contains("/var/minis ")
         for rawToken in segment.split(whereSeparator: { " \t'\"<>".contains($0) }) {
             var t = String(rawToken).trimmingCharacters(in: CharacterSet(charactersIn: "();"))

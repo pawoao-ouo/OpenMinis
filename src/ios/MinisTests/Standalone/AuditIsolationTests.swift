@@ -405,6 +405,26 @@ struct AuditIsolationTests {
                 kind(ShellCommandPolicy.evaluate("cd /var/minis/shared && rm /tmp/tog*")), .allow)
         checkEq("没 cd 相对普通通配仍放行",
                 kind(ShellCommandPolicy.evaluate("rm *.log")), .allow)
+        // 字面 together/music 看位置：绝对路径指向别处放行，
+        // 相对 / 挨着 shared / 在 minis 底下仍先问
+        checkEq("rm /tmp/together/state.json 仍放行",
+                kind(ShellCommandPolicy.evaluate("rm /tmp/together/state.json")), .allow)
+        checkEq("rm /tmp/music/a.mp3 仍放行",
+                kind(ShellCommandPolicy.evaluate("rm /tmp/music/a.mp3")), .allow)
+        checkEq("cd shared 后删 /tmp/together 仍放行",
+                kind(ShellCommandPolicy.evaluate("cd shared && rm /tmp/together/state.json")), .allow)
+        checkEq("花括号填充支含 together 在 /tmp 仍放行",
+                kind(ShellCommandPolicy.evaluate("rm /tmp/{" + String(repeating: "x,", count: 20) + "together}/state.json")), .allow)
+        checkEq("花括号填充在 /tmp/together 底下仍放行",
+                kind(ShellCommandPolicy.evaluate("rm /tmp/together/{" + String(repeating: "x,", count: 20) + "state}.json")), .allow)
+        checkEq("相对 together 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm together/state.json")), .ask)
+        checkEq("相对 music 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm music/a.mp3")), .ask)
+        checkEq("shared/together 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm shared/together/state.json")), .ask)
+        checkEq("/var/minis/music 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/music/a.mp3")), .ask)
         checkEq("tar 只列目录仍放行",
                 kind(ShellCommandPolicy.evaluate("tar -tf /var/minis/shared/together/backup.tar")), .allow)
         checkEq("只读一起听数据仍放行",
