@@ -367,6 +367,44 @@ struct AuditIsolationTests {
                 kind(ShellCommandPolicy.evaluate("python3 -m zipfile -l /var/minis/shared/together/backup.zip")), .allow)
         checkEq("展开构造在别的段不误伤",
                 kind(ShellCommandPolicy.evaluate("echo ${HOME} && rm /var/minis/shared/notes.txt")), .allow)
+        // [1158 审计] 截取拼 shared/上层通配/花括号拼 shared+填充/
+        // extract 别名/命令位写工具/子 shell cd，位置规则统一先问
+        checkEq("变量截取拼 shared 删 → ask",
+                kind(ShellCommandPolicy.evaluate("B=xshared; rm /var/minis/${B:1}/together/state.json")), .ask)
+        checkEq("变量截取拼整路径删 → ask",
+                kind(ShellCommandPolicy.evaluate("B=x/var/minis/shared/together; rm ${B:1}/state.json")), .ask)
+        checkEq("变量去头拼名删 → ask",
+                kind(ShellCommandPolicy.evaluate("B=xshared; rm /var/minis/${B#x}/music/a.mp3")), .ask)
+        checkEq("上层通配 sha*/t* 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/sha*/t*/state.json")), .ask)
+        checkEq("cd /var/minis 后 sha*/t* 删 → ask",
+                kind(ShellCommandPolicy.evaluate("cd /var/minis && rm sha*/t*/state.json")), .ask)
+        checkEq("花括号拼 shared 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/{sha,x}red/tog*/state.json")), .ask)
+        checkEq("花括号拼 shared 填充超 16 支 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/{" + String(repeating: "x,", count: 20) + "shared}/tog*/state.json")), .ask)
+        checkEq("花括号多组在 minis 底下删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}/state.json")), .ask)
+        checkEq("python .extract 别名解包 → ask",
+                kind(ShellCommandPolicy.evaluate("python3 -c \"import zipfile; z=zipfile.ZipFile('/tmp/x.zip'); e=z.extract; e('state.json','/var/minis/shared/together')\"")), .ask)
+        checkEq("python getattr extract 解包 → ask",
+                kind(ShellCommandPolicy.evaluate("python3 -c \"import zipfile; z=zipfile.ZipFile('/tmp/x.zip'); getattr(z,'extract')('state.json','/var/minis/shared/music')\"")), .ask)
+        checkEq("分号后 ffmpeg 输出覆盖 → ask",
+                kind(ShellCommandPolicy.evaluate("true;ffmpeg -y -i /tmp/a.mp3 /var/minis/shared/music/a.mp3")), .ask)
+        checkEq("&& 后 gzip 压一起听文件 → ask",
+                kind(ShellCommandPolicy.evaluate("true&&gzip /var/minis/shared/together/state.json")), .ask)
+        checkEq("/usr/bin/zip 打包一起听 → ask",
+                kind(ShellCommandPolicy.evaluate("/usr/bin/zip /tmp/x.zip /var/minis/shared/together/state.json")), .ask)
+        checkEq("子 shell cd shared 后 t* 删 → ask",
+                kind(ShellCommandPolicy.evaluate("(cd shared && rm t*/state.json)")), .ask)
+        checkEq("cd 任意目录后相对通配删 → ask",
+                kind(ShellCommandPolicy.evaluate("cd /tmp/work && rm t*/state.json")), .ask)
+        checkEq("cd shared 后删 /tmp/to* 仍放行",
+                kind(ShellCommandPolicy.evaluate("cd shared && rm /tmp/to*")), .allow)
+        checkEq("cd /var/minis/shared 后删 /tmp/tog* 仍放行",
+                kind(ShellCommandPolicy.evaluate("cd /var/minis/shared && rm /tmp/tog*")), .allow)
+        checkEq("没 cd 相对普通通配仍放行",
+                kind(ShellCommandPolicy.evaluate("rm *.log")), .allow)
         checkEq("tar 只列目录仍放行",
                 kind(ShellCommandPolicy.evaluate("tar -tf /var/minis/shared/together/backup.tar")), .allow)
         checkEq("只读一起听数据仍放行",

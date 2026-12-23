@@ -719,6 +719,48 @@ enum ShellCommandPolicy {
         for _ in 0..<5 where !vars.isEmpty {
             var changed = false
             for (k, v) in vars {
+                // 参数展开拼名：${B:1} 截取、${B#x}/${B%x} 去头尾、
+                // ${B/x/y} 替换，值已知就先算出来再认
+                // （B=xshared; rm /var/minis/${B:1}/together）。
+                let forms: [(String, (NSTextCheckingResult, String) -> String?)] = [
+                    ("\\$\\{" + k + ":(-?[0-9]+)(?::(-?[0-9]+))?\\}", { m, text in
+                        guard let or_ = Range(m.range(at: 1), in: text),
+                              let off = Int(text[or_]) else { return nil }
+                        let chars = Array(v)
+                        let start = off < 0 ? max(0, chars.count + off) : min(off, chars.count)
+                        var end = chars.count
+                        if m.range(at: 2).location != NSNotFound,
+                           let lr = Range(m.range(at: 2), in: text), let len = Int(text[lr]) {
+                            end = len < 0 ? max(start, chars.count + len)
+                                          : min(chars.count, start + len)
+                        }
+                        return String(chars[start..<end])
+                    }),
+                    ("\\$\\{" + k + "([#%])([^}]*)\\}", { m, text in
+                        guard let sr = Range(m.range(at: 1), in: text),
+                              let pr = Range(m.range(at: 2), in: text) else { return nil }
+                        let pat = String(text[pr])
+                        if text[sr] == "#" {
+                            return v.hasPrefix(pat) ? String(v.dropFirst(pat.count)) : v
+                        }
+                        return v.hasSuffix(pat) ? String(v.dropLast(pat.count)) : v
+                    }),
+                    ("\\$\\{" + k + "/([^}/]*)/([^}]*)\\}", { m, text in
+                        guard let fr = Range(m.range(at: 1), in: text),
+                              let tr = Range(m.range(at: 2), in: text) else { return nil }
+                        return v.replacingOccurrences(of: String(text[fr]),
+                                                      with: String(text[tr]))
+                    }),
+                ]
+                for (pattern, build) in forms {
+                    guard let re = try? NSRegularExpression(pattern: pattern) else { continue }
+                    for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed() {
+                        if let r = Range(m.range, in: s), let out = build(m, s) {
+                            s.replaceSubrange(r, with: out)
+                            changed = true
+                        }
+                    }
+                }
                 for form in ["${\(k)}", "$\(k)"] where s.contains(form) {
                     s = s.replacingOccurrences(of: form, with: v)
                     changed = true
@@ -734,16 +776,30 @@ enum ShellCommandPolicy {
         return s
     }
 
-    /// 花括号全支展开（上限 16 支防爆炸），支间空格拼接供提及判定逐支认。
+    /// 花括号全支展开，支间空格拼接供提及判定逐支认。封顶防爆炸：
+    /// 变体超过 64 个或展开总长超过 16384 就停，原文返回（花括号构造
+    /// 还在，展开构造判定层按位置决定问不问），不逐组指数展开。
     static func braceExpanded(_ s: String) -> String {
-        guard let open = s.firstIndex(of: "{"),
-              let close = s[open...].firstIndex(of: "}") else { return s }
-        let inner = s[s.index(after: open)..<close]
-        guard inner.contains(",") else { return s }
-        let pre = String(s[..<open]), post = String(s[s.index(after: close)...])
-        let branches = inner.split(separator: ",", omittingEmptySubsequences: false)
-            .prefix(16).map { pre + $0 + post }
-        return branches.map { braceExpanded($0) }.joined(separator: " ")
+        var variants = [s]
+        var work = 0
+        while variants.contains(where: { firstBraceGroup($0) != nil }) {
+            var next: [String] = []
+            for v in variants {
+                guard let (range, branches) = firstBraceGroup(v) else {
+                    next.append(v)
+                    continue
+                }
+                for branch in branches {
+                    var nv = v
+                    nv.replaceSubrange(range, with: branch)
+                    work += nv.count
+                    if next.count >= 64 || work > 16384 { return s }
+                    next.append(nv)
+                }
+            }
+            variants = next
+        }
+        return variants.joined(separator: " ")
     }
 
     /// 文本里有没有 shared / together / music 这一截路径。
@@ -868,60 +924,59 @@ enum ShellCommandPolicy {
         return variants.contains { mentionPatternsMatch(togetherNormalized($0)) }
     }
 
-    /// 一段命令里有没有「展开后才知道指向哪」的构造挨着一起听地盘：
-    /// ${...}（含 ${A:1} 这类截取）、$(...)、反引号、花括号组、
-    /// 路径段里的 ? / *（含 shared 下的 t* / m* 单字母通配）。
-    /// 构造在别的地盘（rm /tmp/to*）不算；cd 进 shared/together/music
-    /// 之后，相对路径上的构造也算挨着。
+    /// 一段命令里有没有「展开后才知道指向哪」的构造落在危险位置：
+    /// ${...}（含 ${B:1} 截取）、$(...)、反引号、花括号组、$变量、
+    /// 路径段里的 ? / *（含 sha*/t* 这类上层通配）。
+    /// 位置规则：构造在 /var/minis 底下、挨着 shared/together/music，
+    /// 或是 cd 过之后的相对路径（cd 到哪都算，子 shell 里也算），
+    /// 展开后指向哪判定层看不见，先问。绝对路径指向别处
+    /// （cd shared && rm /tmp/to*）不误伤；只读段不算。
     private static func expansionNearSharedData(_ command: String) -> Bool {
         for text in [command, togetherNormalized(command)] {
-            var cdNear = false
+            var cdSeen = false
             for segment in commandSegments(text) {
-                let segmentNear = isNearShared(segment)
-                if (cdNear || segmentNear),
-                   hasExpansionConstruct(segment, cdNear: cdNear, segmentNear: segmentNear) {
+                let trimmed = segment.trimmingCharacters(in: .whitespaces)
+                // 子 shell / 命令组开头：(cd shared、{ cd shared
+                let bare = trimmed.drop(while: { "({ \t".contains($0) })
+                let isCD = bare == "cd" || bare.hasPrefix("cd ") || bare.hasPrefix("cd\t")
+                if !isCD, hasMutatingSemantics(segment),
+                   hasExpansionConstruct(segment, cdSeen: cdSeen) {
                     return true
                 }
-                let trimmed = segment.trimmingCharacters(in: .whitespaces)
-                if trimmed == "cd" || trimmed.hasPrefix("cd ") {
-                    cdNear = segmentNear
-                }
+                if isCD { cdSeen = true }
             }
         }
         return false
     }
 
-    private static func hasExpansionConstruct(_ segment: String,
-                                              cdNear: Bool,
-                                              segmentNear: Bool) -> Bool {
-        // 命令替换：$(...) / `...` 里带路径或一起听字样才算，
-        // echo $(date) 这种不算。
-        for opener in ["$(", "`"] {
-            var rest = segment[...]
-            while let open = rest.range(of: opener) {
-                let after = rest[open.upperBound...]
-                let closer: Character = opener == "$(" ? ")" : "`"
-                guard let close = after.firstIndex(of: closer) else { break }
-                let inner = after[..<close]
-                if inner.contains("/") || isNearShared(String(inner)) { return true }
-                rest = after[after.index(after: close)...]
+    private static func hasExpansionConstruct(_ segment: String, cdSeen: Bool) -> Bool {
+        let segmentNear = isNearShared(segment)
+            || segment.contains("/var/minis/") || segment.contains("/var/minis ")
+        for rawToken in segment.split(whereSeparator: { " \t'\"<>".contains($0) }) {
+            var t = String(rawToken).trimmingCharacters(in: CharacterSet(charactersIn: "();"))
+            // NAME=/var/minis/sha*、--output=/tmp/to*：等号后面才是路径
+            if let eq = t.firstIndex(of: "="), !t.hasPrefix("$") {
+                t = String(t[t.index(after: eq)...])
             }
-        }
-        for token in segment.split(whereSeparator: { $0 == " " || $0 == "\t" }) {
-            let t = String(token)
+            if t.contains("://") { continue }
             let isGlob = t.contains("*") || t.contains("?")
             let hasConstruct = isGlob || t.contains("${") || t.contains("$(")
-                || t.contains("`") || firstBraceGroup(t) != nil
+                || t.contains("`") || t.contains("$") || firstBraceGroup(t) != nil
             guard hasConstruct else { continue }
-            if cdNear { return true }
-            guard segmentNear else { continue }
-            // 构造本身就在一起听路径上，或是相对路径/通配段
-            // （find /var/minis/shared -name '*.mp3' 的通配段）。
-            // 绝对路径指向别处（/tmp/to*、网址查询串）不算挨着。
-            if isNearShared(t) { return true }
-            let pointsElsewhere = (t.hasPrefix("/") && !isNearShared(t))
-                || t.contains("://")
-            if !pointsElsewhere && (t.contains("/") || isGlob) { return true }
+            // 绝对路径：落在 /var/minis 底下或挨着一起听地盘才问，
+            // 指向别处（/tmp/to*）放行，cd 过也不例外。
+            if t.hasPrefix("/") {
+                if t.hasPrefix("/var/minis/") || t == "/var/minis" || isNearShared(t) {
+                    return true
+                }
+                continue
+            }
+            // 相对路径 / 裸通配段 / 变量拼的路径：cd 过（当前目录已变）、
+            // 或本段挨着一起听地盘（find /var/minis/shared -name '*.mp3'），
+            // 就先问。没 cd 又不挨着的普通相对通配不误伤。
+            let pathLike = t.contains("/") || isGlob || t.contains("${")
+                || t.contains("$(") || firstBraceGroup(t) != nil
+            if pathLike && (cdSeen || segmentNear) { return true }
         }
         return false
     }
@@ -963,11 +1018,14 @@ enum ShellCommandPolicy {
             #"\bpython3?\b[^;|&]*-m\s+zipfile\b[^;|&]*(\s-e\b|--extract\b)"#,
             // 转码/压缩输出：ffmpeg 总写输出文件，gzip/bzip2/xz 压完删原文件。
             // 命令位才算，backup.zip 这类文件名里的 zip 不算。
-            #"(^|\s)(ffmpeg|gzip|gunzip|bzip2|bunzip2|xz|unxz|zip)\s"#,
+            #"(^|[\s;|&(]|/)(ffmpeg|gzip|gunzip|bzip2|bunzip2|xz|unxz|zip)(?=[\s;|&]|$)"#,
             // 脚本里写/删/改名/复制/解包（.extract( 单文件解包也算）
             #"\b(python3?|node|ruby|php)\b.*(write|open\s*\(|writeFile|os\.(remove|unlink|rename|replace|rmdir)|shutil\.(rmtree|copy|copy2|copyfile|move|copymode|copystat|unpack_archive)|\.(unlink|rename|replace|extract|extractall)\s*\(|rmSync|unlinkSync|renameSync|copyFile|cpSync|FileUtils\.(mv|cp|rm)|File\.(delete|write|rename))"#,
             // 脚本解压覆盖：zipfile/tarfile extractall、unpack_archive
             #"\b(extractall|unpack_archive)\b"#,
+            // .extract 别名：e = z.extract; e(...) / getattr(z, 'extract')(...)
+            #"\.extract(all)?(?![\w.])"#,
+            #"getattr\s*\([^)]*['"]?extract"#,
             #"\bchmod\b"#,
             #"\bchown\b"#,
         ]
