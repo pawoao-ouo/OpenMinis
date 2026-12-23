@@ -775,6 +775,10 @@ enum ShellCommandPolicy {
         var vars: [String: String] = [:]
         var varOrder: [String] = []
         var substitutionOverflow = inputOverflow
+        // 参数展开通配的总工作预算：模式封顶 × 值封顶 × 逐长度 DP
+        // 单次就能上亿格，重复展开更甚。跨长度/跨展开累计收费
+        // （模式长 × 候选长），耗尽就溢出标记 fail closed。
+        var globWorkBudget = 4000000
         if let re = try? NSRegularExpression(pattern: #"(?:^|[;|&\s])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)(\+?)=([^\s;|&]+)"#) {
             for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)) {
                 guard let kr = Range(m.range(at: 1), in: s),
@@ -840,18 +844,34 @@ enum ShellCommandPolicy {
                                 let lengths = op.count == 1
                                     ? Array(0...limit)
                                     : Array((max(0, chars.count - limit)...chars.count).reversed())
-                                for len in lengths
-                                where Self.globPatternMatches(pat, String(chars[..<len])) {
-                                    return String(chars[len...])
+                                for len in lengths {
+                                    let cost = pat.count * (len + 1)
+                                    if cost > globWorkBudget {
+                                        globWorkBudget = 0
+                                        substitutionOverflow = true
+                                        return v
+                                    }
+                                    globWorkBudget -= cost
+                                    if Self.globPatternMatches(pat, String(chars[..<len])) {
+                                        return String(chars[len...])
+                                    }
                                 }
                                 return v
                             }
                             let lengths = op.count == 1
                                 ? Array(0...limit)
                                 : Array((max(0, chars.count - limit)...chars.count).reversed())
-                            for len in lengths
-                            where Self.globPatternMatches(pat, String(chars[(chars.count - len)...])) {
-                                return String(chars[..<(chars.count - len)])
+                            for len in lengths {
+                                let cost = pat.count * (len + 1)
+                                if cost > globWorkBudget {
+                                    globWorkBudget = 0
+                                    substitutionOverflow = true
+                                    return v
+                                }
+                                globWorkBudget -= cost
+                                if Self.globPatternMatches(pat, String(chars[(chars.count - len)...])) {
+                                    return String(chars[..<(chars.count - len)])
+                                }
                             }
                             return v
                         }),
@@ -876,10 +896,18 @@ enum ShellCommandPolicy {
                                 while idx < chars.count {
                                     var matchedLen: Int? = nil
                                     if !replaced || text[opr] == "//" {
-                                        for len in 1...min(64, chars.count - idx)
-                                        where Self.globPatternMatches(from, String(chars[idx..<(idx + len)])) {
-                                            matchedLen = len
-                                            break
+                                        for len in 1...min(64, chars.count - idx) {
+                                            let cost = from.count * (len + 1)
+                                            if cost > globWorkBudget {
+                                                globWorkBudget = 0
+                                                substitutionOverflow = true
+                                                return v
+                                            }
+                                            globWorkBudget -= cost
+                                            if Self.globPatternMatches(from, String(chars[idx..<(idx + len)])) {
+                                                matchedLen = len
+                                                break
+                                            }
                                         }
                                     }
                                     if let len = matchedLen {
@@ -896,6 +924,12 @@ enum ShellCommandPolicy {
                                 }
                                 return out
                             }
+                            if v.count > globWorkBudget {
+                                globWorkBudget = 0
+                                substitutionOverflow = true
+                                return v
+                            }
+                            globWorkBudget -= v.count
                             if text[opr] == "//" {
                                 let occ = v.components(separatedBy: from).count - 1
                                 if v.count + occ * max(0, to.count - from.count) > 32768 {
@@ -1006,23 +1040,62 @@ enum ShellCommandPolicy {
     /// 剥路径 token 两端的标点（, : ` ] } ;），但段尾的 } 只在
     /// 花括号不配平（多出闭合）时才剥：musi{c..c}、share{d..d}
     /// 这类段尾 } 是花括号范围的一部分，剥掉就认不出展开名；
-    /// together}（命令组收尾）那种多出的 } 照剥。
+    /// together}（命令组收尾）那种多出的 } 照剥。段尾的 ] 同理：
+    /// musi[a-z]、togethe[[:lower:]]、togethe[!x] 的段尾 ] 是
+    /// 方括号类的闭合，剥掉就认不出通配名；只有多出的 ] 才剥。
+    /// POSIX 类 [:lower:] 里的 ] 是类名的一部分，不算闭合外层；
+    /// 类首的 ]（[]a]）是字面成员，也不算闭合。
     private static func trimPathPunct(_ text: String, extra: String = "") -> String {
         var t = Substring(text)
         while let first = t.first, ",:`]}".contains(first) || extra.contains(first) {
             t = t.dropFirst()
         }
-        var balance = 0
+        var braceBalance = 0
         for ch in t {
-            if ch == "{" { balance += 1 }
-            if ch == "}" { balance -= 1 }
+            if ch == "{" { braceBalance += 1 }
+            if ch == "}" { braceBalance -= 1 }
+        }
+        // 方括号配平：多出的 ] 记负数，配平或未闭合都不剥段尾 ]。
+        var bracketBalance = 0
+        let chars = Array(t)
+        var i = 0
+        var inClass = false
+        while i < chars.count {
+            if inClass {
+                if chars[i] == "[", i + 1 < chars.count, chars[i + 1] == ":" {
+                    var k = i + 2
+                    while k + 1 < chars.count && !(chars[k] == ":" && chars[k + 1] == "]") {
+                        k += 1
+                    }
+                    if k + 1 < chars.count { i = k + 2; continue }
+                }
+                if chars[i] == "]" { inClass = false }
+                i += 1
+                continue
+            }
+            switch chars[i] {
+            case "[":
+                inClass = true
+                i += 1
+                if i < chars.count && (chars[i] == "!" || chars[i] == "^") { i += 1 }
+                if i < chars.count && chars[i] == "]" { i += 1 }
+                continue
+            case "]":
+                bracketBalance -= 1
+            default:
+                break
+            }
+            i += 1
         }
         while let last = t.last {
-            if ",:`]".contains(last) || extra.contains(last) {
+            if ",:`".contains(last) || extra.contains(last) {
                 t = t.dropLast()
-            } else if last == "}", balance < 0 {
+            } else if last == "]", bracketBalance < 0 {
                 t = t.dropLast()
-                balance += 1
+                bracketBalance += 1
+            } else if last == "}", braceBalance < 0 {
+                t = t.dropLast()
+                braceBalance += 1
             } else {
                 break
             }
@@ -1175,11 +1248,52 @@ enum ShellCommandPolicy {
         return nil
     }
 
+    /// 通配模式最少匹配几个字：* 算 0，? / 方括号类 / 字面各算 1。
+    /// 超过 cap 就提前回（只用来判「必然对不上」，宁可少算不多算：
+    /// 未闭合的 [ 按字面 1 算，POSIX 类 [:lower:] 整类算 1）。
+    private static func globMinLength(_ p: [Character], cap: Int) -> Int {
+        if !p.contains("]") {
+            return min(cap + 1, p.filter { $0 != "*" }.count)
+        }
+        var count = 0
+        var i = 0
+        while i < p.count {
+            if p[i] == "*" { i += 1; continue }
+            if p[i] == "[" {
+                var j = i + 1
+                if j < p.count && (p[j] == "!" || p[j] == "^") { j += 1 }
+                if j < p.count && p[j] == "]" { j += 1 }
+                var closed = false
+                while j < p.count {
+                    if p[j] == "[", j + 1 < p.count, p[j + 1] == ":" {
+                        var k = j + 2
+                        while k + 1 < p.count && !(p[k] == ":" && p[k + 1] == "]") {
+                            k += 1
+                        }
+                        if k + 1 < p.count { j = k + 2; continue }
+                    }
+                    if p[j] == "]" { closed = true; break }
+                    j += 1
+                }
+                count += 1
+                i = closed ? j + 1 : i + 1
+            } else {
+                count += 1
+                i += 1
+            }
+            if count > cap { return count }
+        }
+        return count
+    }
+
     /// 通配段能不能匹配某个名字：* / ? / [a-z] / [!a-z] 都认。
     /// DP 逐字比，段再长也只是段长 × 名字长，不回溯爆炸。
     static func globPatternMatches(_ pattern: String, _ value: String) -> Bool {
         let p = Array(pattern)
         let v = Array(value)
+        // 最短长度都超过值就必然对不上，不进 DP：
+        // 成串 [ 的段（恰好 2048 个）靠这步线性判掉，不平方扫。
+        if globMinLength(p, cap: v.count) > v.count { return false }
         // DP 总量封顶：模式×值过大时按「可能匹配」fail closed，不硬算。
         if p.count > 64 && v.count > 64 && p.count * v.count > 2000000 { return true }
         func classMatches(_ name: String, _ ch: Character) -> Bool {
@@ -1328,6 +1442,15 @@ enum ShellCommandPolicy {
         }
         guard segment.contains("{"),
               let (range, branches) = firstBraceGroup(segment) else {
+            // <=2048 的段也要方括号工作封顶：最短长度对不上先判掉，
+            // 方括号成串（[x2047] 这类）按可能匹配 fail closed，
+            // 不让逐个 [ 扫到尾把判定拖成平方级。
+            if globMinLength(Array(segment), cap: target.count) > target.count {
+                return false
+            }
+            if segment.reduce(0, { $0 + ($1 == "[" ? 1 : 0) }) > 64 {
+                return true
+            }
             return globPatternMatches(segment, target)
         }
         let prefix = String(segment[segment.startIndex..<range.lowerBound])
@@ -1356,7 +1479,13 @@ enum ShellCommandPolicy {
         let b = String(segment[br])
         var values: [String] = []
         if let ai = Int(a), let bi = Int(b) {
-            if abs(bi - ai) > 4096 { return (full, Array(repeating: "x", count: 129)) }
+            // 端点贴着 Int 上下限时 bi-ai 本身就溢出崩掉，
+            // 先用 reporting overflow 判距离，不做会溢出的减法。
+            let diff = ai <= bi ? bi.subtractingReportingOverflow(ai)
+                                : ai.subtractingReportingOverflow(bi)
+            if diff.overflow || diff.partialValue > 4096 {
+                return (full, Array(repeating: "x", count: 129))
+            }
             let step = ai <= bi ? 1 : -1
             var n = ai
             while true {
@@ -1614,12 +1743,20 @@ enum ShellCommandPolicy {
         return false
     }
 
-    /// 解释器内联代码：perl/lua/deno/bun/php/python/node/ruby 带 -e/-c/-r。
-    /// 带一起听提及时一律先问，不枚举方法名（rename/remove/getattr 拼名都算）。
+    /// 解释器内联代码：perl/lua/deno/bun/php/python/node/ruby 带 -e/-c/-r，
+    /// node -p/--print 也算。从 stdin 读代码同样算内联：lua -、
+    /// php <<EOF、python3 < 脚本、echo 代码 | lua，代码本体就在
+    /// 命令里，带一起听提及时一律先问，不枚举方法名。
+    /// 带脚本文件参数的（node app.js、python3 -m json.tool）不算。
     private static func interpreterInline(_ command: String) -> Bool {
-        firstMatch([#"\b(perl|lua|deno|bun|php|python3?|node|nodejs|ruby)(\s+-[A-Za-z]+)*\s+-(e|c|r|E)\b"#,
-                    #"\b(node|deno|bun)\b[^;|&]*--eval\b"#,
-                    #"\b(deno|bun)\s+eval\b"#], in: command) != nil
+        firstMatch([#"\b(perl|lua|deno|bun|php|python3?|node|nodejs|ruby)(\s+-[A-Za-z]+)*\s+-(e|c|r|E|p)\b"#,
+                    #"\b(node|deno|bun)\b[^;|&]*--(eval|print)\b"#,
+                    #"\b(deno|bun)\s+eval\b"#,
+                    #"\b(perl|lua|php|python3?|node|nodejs|ruby|deno|bun)(\s+-[A-Za-z]+|\s+-)*\s*<<"#,
+                    #"\b(perl|lua|php|python3?|node|nodejs|ruby|deno|bun)(\s+-[A-Za-z]+)*\s+-\s*(;|&|\||$)"#,
+                    #"\b(perl|lua|php|python3?|node|nodejs|ruby|deno|bun)(\s+-[A-Za-z]+|\s+-)*\s*<(?!<)"#,
+                    #"\|\s*(sudo\s+)?(perl|lua|php|python3?|node|nodejs|ruby)\s*(-\s*)?(;|&|\||$)"#],
+                   in: command) != nil
     }
 
     /// 命令位通配拼写命令：/bin/r? 、r* 、m? 这类能匹配写动词就按写算。
@@ -1627,7 +1764,7 @@ enum ShellCommandPolicy {
         let verbs = ["rm", "mv", "cp", "dd", "ln", "tee", "shred", "unlink",
                      "truncate", "rsync", "scp", "install", "chmod", "chown",
                      "gzip", "zip", "tar", "curl", "wget", "sed", "perl"]
-        for segment in commandSegments(extglobSimplified(command)) {
+        for segment in commandSegments(command) {
             var tokens = segment.split(whereSeparator: { " \t".contains($0) }).map(String.init)
             while let first = tokens.first,
                   ["sudo", "env", "command", "builtin", "(", "{"].contains(first)
@@ -1635,12 +1772,20 @@ enum ShellCommandPolicy {
                 tokens.removeFirst()
             }
             guard let head = tokens.first else { continue }
-            let base = (head as NSString).lastPathComponent
-            guard base.contains("*") || base.contains("?") || base.contains("[")
-            else { continue }
-            var budget = 256
-            for verb in verbs where segmentCanMatch(base, verb, budget: &budget) {
-                return true
+            // extglob 简化后可能不带通配字了：r@(m) / r+(m) / r?(m)
+            // 简化成 rm，照样过动词表。普通字面命令头（sed/tar 这类
+            // 只读形态也用同一个词）不进这张表，写语义另有规则判；
+            // 预算按每个动词单独给，免得段多耗尽误判。
+            let simplifiedHead = extglobSimplified(head)
+            let base = (simplifiedHead as NSString).lastPathComponent
+            let isGlob = base.contains("*") || base.contains("?")
+                || base.contains("[") || base.contains("{")
+            if !isGlob && simplifiedHead == head { continue }
+            for verb in verbs {
+                var budget = 256
+                if segmentCanMatch(base, verb, budget: &budget) {
+                    return true
+                }
             }
         }
         return false
@@ -1737,6 +1882,10 @@ enum ShellCommandPolicy {
         var vars: [String: String] = [:]
         var arrays: [String: [String]] = [:]
         var out = ""
+        // 参数展开通配总工作预算，和 togetherNormalized 同一口径：
+        // 跨长度/跨展开累计，耗尽留一起听标记 fail closed。
+        var globWorkBudget = 4000000
+        var globWorkExhausted = false
         func isNameStart(_ c: Character) -> Bool { c.isLetter || c == "_" }
         func isNameChar(_ c: Character) -> Bool { c.isLetter || c.isNumber || c == "_" }
         func expandPlainRefs(_ value: String) -> String {
@@ -1811,7 +1960,9 @@ enum ShellCommandPolicy {
                     while j < chars.count && chars[j] != "}" && j - i <= 512 { j += 1 }
                     if j < chars.count && chars[j] == "}" {
                         let inner = String(chars[(i + 2)..<j])
-                        if let expanded = expandBraced(inner, vars: vars, arrays: arrays) {
+                        if let expanded = expandBraced(inner, vars: vars, arrays: arrays,
+                                                       workBudget: &globWorkBudget,
+                                                       workExhausted: &globWorkExhausted) {
                             out += expanded
                         } else {
                             out += String(chars[i...j])
@@ -1831,13 +1982,18 @@ enum ShellCommandPolicy {
             out.append(chars[i])
             i += 1
         }
+        if globWorkExhausted {
+            out += " /var/minis/shared/together "
+        }
         return out
     }
 
     /// ${...} 展开：间接、数组、算术偏移截取、去头尾、字面替换。
     /// 认不出的回 nil（原文保留，别的层继续判）。
     private static func expandBraced(_ inner: String, vars: [String: String],
-                                     arrays: [String: [String]]) -> String? {
+                                     arrays: [String: [String]],
+                                     workBudget: inout Int,
+                                     workExhausted: inout Bool) -> String? {
         func isNameStart(_ c: Character) -> Bool { c.isLetter || c == "_" }
         func isNameChar(_ c: Character) -> Bool { c.isLetter || c.isNumber || c == "_" }
         var rest = Substring(inner)
@@ -1896,18 +2052,34 @@ enum ShellCommandPolicy {
                 let lengths = op.count == 1
                     ? Array(0...limit)
                     : Array((max(0, valueChars.count - limit)...valueChars.count).reversed())
-                for len in lengths
-                where globPatternMatches(pat, String(valueChars[..<len])) {
-                    return String(valueChars[len...])
+                for len in lengths {
+                    let cost = pat.count * (len + 1)
+                    if cost > workBudget {
+                        workBudget = 0
+                        workExhausted = true
+                        return value
+                    }
+                    workBudget -= cost
+                    if globPatternMatches(pat, String(valueChars[..<len])) {
+                        return String(valueChars[len...])
+                    }
                 }
                 return value
             }
             let lengths = op.count == 1
                 ? Array(0...limit)
                 : Array((max(0, valueChars.count - limit)...valueChars.count).reversed())
-            for len in lengths
-            where globPatternMatches(pat, String(valueChars[(valueChars.count - len)...])) {
-                return String(valueChars[..<(valueChars.count - len)])
+            for len in lengths {
+                let cost = pat.count * (len + 1)
+                if cost > workBudget {
+                    workBudget = 0
+                    workExhausted = true
+                    return value
+                }
+                workBudget -= cost
+                if globPatternMatches(pat, String(valueChars[(valueChars.count - len)...])) {
+                    return String(valueChars[..<(valueChars.count - len)])
+                }
             }
             return value
         }
@@ -1920,6 +2092,12 @@ enum ShellCommandPolicy {
             let from = String(parts[0])
             let to = parts.dropFirst().joined(separator: "/")
             if from.isEmpty || from.count > 256 || to.count > 8192 { return value }
+            if value.count > workBudget {
+                workBudget = 0
+                workExhausted = true
+                return value
+            }
+            workBudget -= value.count
             if global {
                 let occ = value.components(separatedBy: from).count - 1
                 if value.count + occ * max(0, to.count - from.count) > 32768 { return value }
@@ -2066,8 +2244,22 @@ enum ShellCommandPolicy {
             || pathSequenceMention(orderAware)
             || dotFoldedMention(orderAware)
             || mentionPatternsMatch(togetherNormalized(orderAware))
+        // 解码后喂 shell/eval：解出来的就是一段没法静态看的命令，
+        // 不管字面提没提一起听都先问（和下载后直接执行同一口径）。
+        // 解码只落普通文件、不进 shell 的不算。
+        if decodeFeedsShell(command) {
+            return "解码后直接执行"
+        }
         if mention && (mutating || interpreterInline(command)
                         || interpreterInline(orderAware)) {
+            return "删改一起听数据"
+        }
+        // 解码拼命令位：$(echo cm0= | base64 -d) 一起听路径，
+        // 动词是解出来的，字面写语义看不见，提到一起听就先问。
+        if mention && decodePresent(command)
+            && (assembledCommandPosition(command)
+                || firstMatch([#"(^|[;|&]\s*)`[^`]*\b(base64|base32|xxd|openssl)\b"#],
+                              in: command) != nil) {
             return "删改一起听数据"
         }
         if expansionNearSharedData(command) && mutating {
@@ -2081,6 +2273,24 @@ enum ShellCommandPolicy {
         return nil
     }
 
+    /// 命令里有没有解码动作：base64/base32 -d、xxd -r、openssl enc -d。
+    private static func decodePresent(_ command: String) -> Bool {
+        firstMatch([#"\b(base64|base32)\b[^;|&]*(\s-[a-zA-Z]*[dD]\b|\s--decode\b)"#,
+                    #"\bxxd\b[^;|&]*\s-[a-zA-Z]*r\b"#,
+                    #"\bopenssl\b[^;|&]*\s-d\b"#], in: command) != nil
+    }
+
+    /// 解码结果有没有进 shell 执行：管道喂 sh/bash、eval、sh -c、
+    /// source 进程替换。只解码落文件/打印的不算。
+    private static func decodeFeedsShell(_ command: String) -> Bool {
+        guard decodePresent(command) else { return false }
+        return firstMatch([#"\|\s*(sudo\s+)?(sh|bash|zsh|dash|ksh|fish)\b"#,
+                           #"\beval\b"#,
+                           #"\b(sh|bash|zsh|dash|ksh)\s+-c\b"#,
+                           #"(^|[\s;|&])(source|\.)\s*<\("#,
+                           #"\b(sh|bash|zsh|dash)\s+<\("#], in: command) != nil
+    }
+
     private static func hasMutatingSemantics(_ command: String) -> Bool {
         let mutating: [String] = [
             // 删除 / 移动 / 复制覆盖 / 落盘安装 / 链接覆盖 / 截断
@@ -2091,6 +2301,13 @@ enum ShellCommandPolicy {
             #"\b(sed|perl)\b[^;|&]*\s-[a-zA-Z]*i\b"#,
             #"\b(sed|perl)\b[^;|&]*--in-place"#,
             #"\bperl\s+-pi"#,
+            // sed 写文件/执行命令：w file、e cmd、s/a/b/w file 都算写，
+            // sed -n p 只打印不算（-e 的 e 前面是 -，不在这条里）
+            #"\bsed\b[^;|&]*(?:^|\s)(?:[0-9]+(?:,[0-9]+)?|\$)?[we]\s+\S"#,
+            #"\bsed\b[^;|&]*s(.)[^;|&]*\1[^;|&]*\1[we]\b"#,
+            // git 全局选项在子命令前面：git -C 目录 clean/reset 也算写，
+            // git status/log 只读不算
+            #"\bgit\b(?:\s+-[Cc]\s+\S+|\s+--git-dir(?:=\S+|\s+\S+)|\s+--work-tree(?:=\S+|\s+\S+)|\s+-[a-zA-Z]+)*\s+(?:(?:clean|reset|checkout|restore|rm|mv)\b|stash\s+(?:pop|apply|drop|clear|push)\b)"#,
             // 重定向写
             #">\s*[^\s;|&]*"#,
             // 下载落盘覆盖

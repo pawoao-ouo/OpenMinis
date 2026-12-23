@@ -640,6 +640,94 @@ struct AuditIsolationTests {
                 kind(ShellCommandPolicy.evaluate("rm /tmp/" + String(repeating: "{a,", count: 2000) + "x" + String(repeating: "}", count: 2000))), .allow)
         checkEq("嵌套花括号近 shared fail closed → ask",
                 kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/" + String(repeating: "{a,", count: 2000) + "x" + String(repeating: "}", count: 2000))), .ask)
+        // [1167 盲审] 段尾方括号类不许当标点剥掉
+        checkEq("段尾方括号 musi[a-z] 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm musi[a-z]/a.mp3")), .ask)
+        checkEq("段尾 POSIX togethe[[:lower:]] 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm togethe[[:lower:]]/state.json")), .ask)
+        checkEq("段尾否定 togethe[!x] 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm togethe[!x]/state.json")), .ask)
+        checkEq("段尾 POSIX share[[:lower:]] 挪父目录 → ask",
+                kind(ShellCommandPolicy.evaluate("mv share[[:lower:]] /tmp/x")), .ask)
+        checkEq("段尾方括号在 /tmp 仍放行",
+                kind(ShellCommandPolicy.evaluate("rm /tmp/musi[a-z]/a.mp3")), .allow)
+        // [1167 盲审] sed w/e 与 git 全局选项的写语义
+        checkEq("sed w 写一起听 → ask",
+                kind(ShellCommandPolicy.evaluate("sed -n 'w /var/minis/shared/together/state.json' /tmp/x")), .ask)
+        checkEq("sed s///w 写一起听 → ask",
+                kind(ShellCommandPolicy.evaluate("sed -n 's/a/b/w /var/minis/shared/together/state.json' /tmp/x")), .ask)
+        checkEq("sed e 执行一起听路径 → ask",
+                kind(ShellCommandPolicy.evaluate("sed -n 'e rm /var/minis/shared/together/state.json' /tmp/x")), .ask)
+        checkEq("sed -n p 只打印一起听仍放行",
+                kind(ShellCommandPolicy.evaluate("sed -n p /var/minis/shared/together/state.json")), .allow)
+        checkEq("git -C 一起听 clean → ask",
+                kind(ShellCommandPolicy.evaluate("git -C /var/minis/shared/together clean -fdx")), .ask)
+        checkEq("git -C shared reset --hard → ask",
+                kind(ShellCommandPolicy.evaluate("git -C /var/minis/shared reset --hard")), .ask)
+        checkEq("git -C 一起听 status 只读仍放行",
+                kind(ShellCommandPolicy.evaluate("git -C /var/minis/shared/together status")), .allow)
+        checkEq("git -C shared log 只读仍放行",
+                kind(ShellCommandPolicy.evaluate("git -C /var/minis/shared log --oneline")), .allow)
+        // [1167 盲审] 解释器 stdin/heredoc/- 与 node -p
+        checkEq("lua - heredoc 删一起听 → ask",
+                kind(ShellCommandPolicy.evaluate("lua - <<EOF\nos.remove('/var/minis/shared/together/state.json')\nEOF")), .ask)
+        checkEq("php heredoc 写曲库 → ask",
+                kind(ShellCommandPolicy.evaluate("php <<EOF\n<?php file_put_contents('/var/minis/shared/music/a.mp3','x');\nEOF")), .ask)
+        checkEq("node -p 截断一起听 → ask",
+                kind(ShellCommandPolicy.evaluate("node -p \"require('fs').truncateSync('/var/minis/shared/together/state.json')\"")), .ask)
+        checkEq("node --print 一起听 → ask",
+                kind(ShellCommandPolicy.evaluate("node --print \"require('fs').truncateSync('/var/minis/shared/together/state.json')\"")), .ask)
+        checkEq("lua - heredoc 无一起听仍放行",
+                kind(ShellCommandPolicy.evaluate("lua - <<EOF\nprint(1)\nEOF")), .allow)
+        checkEq("node -p 无一起听仍放行",
+                kind(ShellCommandPolicy.evaluate("node -p \"1+1\"")), .allow)
+        // [1167 盲审] extglob 命令位动词
+        checkEq("extglob r@(m) 删一起听 → ask",
+                kind(ShellCommandPolicy.evaluate("shopt -s extglob; r@(m) /var/minis/shared/together/state.json")), .ask)
+        checkEq("extglob r+(m) 删一起听 → ask",
+                kind(ShellCommandPolicy.evaluate("shopt -s extglob; r+(m) /var/minis/shared/together/state.json")), .ask)
+        checkEq("extglob r?(m) 删一起听 → ask",
+                kind(ShellCommandPolicy.evaluate("shopt -s extglob; r?(m) /var/minis/shared/together/state.json")), .ask)
+        checkEq("extglob r@(m) 删 /tmp 仍放行",
+                kind(ShellCommandPolicy.evaluate("shopt -s extglob; r@(m) /tmp/x")), .allow)
+        checkEq("extglob e@(cho) 仍放行",
+                kind(ShellCommandPolicy.evaluate("shopt -s extglob; e@(cho) hi")), .allow)
+        // [1167 盲审] 解码后喂 shell/eval/拼命令位
+        checkEq("base64 解码管道喂 sh → ask",
+                kind(ShellCommandPolicy.evaluate("echo cm0gL3Zhci9taW5pcy9zaGFyZWQvdG9nZXRoZXIvc3RhdGUuanNvbg== | base64 -d | sh")), .ask)
+        checkEq("eval 解码结果 → ask",
+                kind(ShellCommandPolicy.evaluate("eval \"$(echo cm0gL3Zhci9taW5pcy9zaGFyZWQvdG9nZXRoZXIvc3RhdGUuanNvbg== | base64 -d)\"")), .ask)
+        checkEq("解码拼动词删一起听 → ask",
+                kind(ShellCommandPolicy.evaluate("$(echo cm0= | base64 -d) /var/minis/shared/together/state.json")), .ask)
+        checkEq("xxd 解码管道喂 bash → ask",
+                kind(ShellCommandPolicy.evaluate("echo 726d2078 | xxd -r -p | bash")), .ask)
+        checkEq("openssl 解码管道喂 sh → ask",
+                kind(ShellCommandPolicy.evaluate("openssl enc -d -base64 -in /tmp/x.b64 | sh")), .ask)
+        checkEq("base64 解码落普通文件仍放行",
+                kind(ShellCommandPolicy.evaluate("echo aGVsbG8= | base64 -d > /tmp/x")), .allow)
+        checkEq("解码拼动词删 /tmp 仍放行",
+                kind(ShellCommandPolicy.evaluate("$(echo cm0= | base64 -d) /tmp/x")), .allow)
+        // [1167 盲审] 花括号范围端点贴 Int 上下限不崩
+        checkEq("花括号范围 Int 全域正序不崩 → ask",
+                kind(ShellCommandPolicy.evaluate("rm musi{-9223372036854775808..9223372036854775807}")), .ask)
+        checkEq("花括号范围 Int 全域逆序不崩 → ask",
+                kind(ShellCommandPolicy.evaluate("rm musi{9223372036854775807..-9223372036854775808}")), .ask)
+        // [1167 盲审] 参数展开通配总工作预算耗尽 fail closed
+        checkEq("参数展开去头 at-cap 重复耗尽预算 → ask",
+                kind(ShellCommandPolicy.evaluate("B=" + String(repeating: "x", count: 1024) + "; echo " + String(repeating: "${B#" + String(repeating: "*b", count: 128) + "} ", count: 30) + "; rm /tmp/x")), .ask)
+        checkEq("参数展开通配替换 at-cap 重复耗尽预算 → ask",
+                kind(ShellCommandPolicy.evaluate("B=" + String(repeating: "x", count: 1024) + "; echo " + String(repeating: "${B/" + String(repeating: "*b", count: 128) + "/y} ", count: 30) + "; rm /tmp/x")), .ask)
+        checkEq("参数展开小形仍放行",
+                kind(ShellCommandPolicy.evaluate("B=xtogether; echo ${B#x}")), .allow)
+        // [1167 盲审] 方括号段恰好 2048 边界不平方扫
+        checkEq("恰好 2048 个 [ 的段成串只读仍放行",
+                kind(ShellCommandPolicy.evaluate("echo " + String(repeating: String(repeating: "[", count: 2048) + " ", count: 100))), .allow)
+        checkEq("2047 个 [ 加 ] 的段成串删 fail closed → ask",
+                kind(ShellCommandPolicy.evaluate("rm " + String(repeating: String(repeating: "[", count: 2047) + "] ", count: 10))), .ask)
+        // [1167 盲审] 花括号预算真耗尽（变体数超 64）fail closed：
+        // 全部展开也拼不出 together，只有预算耗尽的 fail closed 能拦
+        checkEq("花括号变体预算真耗尽 fail closed → ask",
+                kind(ShellCommandPolicy.evaluate("rm tog{a,b,c,d,e,f,g,h}{i,j,k,l,m,n,o,p}{q,r,s,t,u,v,w,x}ether/state.json")), .ask)
         // [1163] 不误伤口径复钉
         checkEq("rm shared 下普通文件仍放行",
                 kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/notes.txt")), .allow)
