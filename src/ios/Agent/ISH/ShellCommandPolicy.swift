@@ -1003,6 +1003,33 @@ enum ShellCommandPolicy {
                    in: text) != nil
     }
 
+    /// 剥路径 token 两端的标点（, : ` ] } ;），但段尾的 } 只在
+    /// 花括号不配平（多出闭合）时才剥：musi{c..c}、share{d..d}
+    /// 这类段尾 } 是花括号范围的一部分，剥掉就认不出展开名；
+    /// together}（命令组收尾）那种多出的 } 照剥。
+    private static func trimPathPunct(_ text: String, extra: String = "") -> String {
+        var t = Substring(text)
+        while let first = t.first, ",:`]}".contains(first) || extra.contains(first) {
+            t = t.dropFirst()
+        }
+        var balance = 0
+        for ch in t {
+            if ch == "{" { balance += 1 }
+            if ch == "}" { balance -= 1 }
+        }
+        while let last = t.last {
+            if ",:`]".contains(last) || extra.contains(last) {
+                t = t.dropLast()
+            } else if last == "}", balance < 0 {
+                t = t.dropLast()
+                balance += 1
+            } else {
+                break
+            }
+        }
+        return String(t)
+    }
+
     /// 字面 together/music 段也要看位置，和通配同一规矩：
     /// 相对路径、挨着 shared/minis、在 /var/minis 底下才算提到；
     /// 绝对路径指向别处（rm /tmp/together/state.json、
@@ -1011,15 +1038,14 @@ enum ShellCommandPolicy {
     private static func literalMention(_ normalized: String) -> Bool {
         let tokens = normalized.split(whereSeparator: { " \t;|&'\"()<>".contains($0) })
         for rawToken in tokens {
-            var token = String(rawToken)
-                .trimmingCharacters(in: CharacterSet(charactersIn: ",:`]}"))
+            var token = trimPathPunct(String(rawToken))
             if token.contains("://") { continue }
             if token.hasPrefix("~") { continue }
             if let eq = token.firstIndex(of: "=") {
                 token = String(token[token.index(after: eq)...])
             }
             let parts = token.split(separator: "/", omittingEmptySubsequences: false)
-                .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ",:`]}")) }
+                .map { trimPathPunct(String($0)) }
             let segs = parts.filter { !$0.isEmpty }
             if let first = segs.first, first == "HOME" || first == "$HOME" || first == "${HOME}" {
                 continue
@@ -1263,12 +1289,29 @@ enum ShellCommandPolicy {
         // 嵌套花括号每层复制整段，深度封顶防 O(depth×segment)。
         if budget <= 0 || depth > 24 { return true }
         budget -= 1
-        if segment.count > 2048 { return true }
         // extglob 先简化：tog@(e)ther / tog!(x)ther 这类。
         if segment.contains("@(") || segment.contains("!(")
             || segment.contains("+(") || segment.contains("?(") {
             return segmentCanMatch(extglobSimplified(segment), target,
                                    budget: &budget, depth: depth + 1)
+        }
+        if segment.count > 2048 {
+            // 超长段只有带能藏名字的构造（变量、花括号组/范围）才
+            // fail closed；成串未闭合 { 或普通超长段名拼不出短名字，
+            // 不误伤。方括号成串时逐个扫描会平方级，也 fail closed。
+            if segment.contains("$") || segment.contains("`")
+                || firstBraceGroup(segment) != nil
+                || braceRange(in: segment) != nil
+                || segment.reduce(0, { $0 + ($1 == "[" ? 1 : 0) }) > 64 {
+                return true
+            }
+            // 没有 * 也没有闭合方括号类时，? 和字面都是逐字对位，
+            // 段比名字长就必然对不上，不必跑 DP。
+            if segment.count > target.count && !segment.contains("*")
+                && !(segment.contains("[") && segment.contains("]")) {
+                return false
+            }
+            return globPatternMatches(segment, target)
         }
         // 花括号范围 {e..e} / {1..9} / {a..z}：逐值试，范围过大 fail closed。
         if let range = braceRange(in: segment) {
@@ -1377,14 +1420,13 @@ enum ShellCommandPolicy {
         let relativeTargets = [["shared", "together"], ["shared", "music"],
                                ["together"], ["music"]]
         for rawToken in command.split(whereSeparator: { " \t;|&'\"()<>".contains($0) }) {
-            var token = String(rawToken)
-                .trimmingCharacters(in: CharacterSet(charactersIn: ",:`]}"))
+            var token = trimPathPunct(String(rawToken))
             if token.contains("://") || token.hasPrefix("~") { continue }
             if let eq = token.firstIndex(of: "="), !token.hasPrefix("$") {
                 token = String(token[token.index(after: eq)...])
             }
             let segs = token.split(separator: "/", omittingEmptySubsequences: true)
-                .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ",:`]}")) }
+                .map { trimPathPunct(String($0)) }
             if let first = segs.first,
                first == "HOME" || first == "$HOME" || first == "${HOME}" { continue }
             guard !segs.isEmpty else { continue }
@@ -1429,14 +1471,13 @@ enum ShellCommandPolicy {
             for segment in commandSegments(text) {
                 guard hasMutatingSemantics(segment) else { continue }
                 for rawToken in segment.split(whereSeparator: { " \t'\"()<>".contains($0) }) {
-                    var token = String(rawToken)
-                        .trimmingCharacters(in: CharacterSet(charactersIn: ",:`]};"))
+                    var token = trimPathPunct(String(rawToken), extra: ";")
                     if token.contains("://") || token.hasPrefix("~") { continue }
                     if let eq = token.firstIndex(of: "="), !token.hasPrefix("$") {
                         token = String(token[token.index(after: eq)...])
                     }
                     let segs = token.split(separator: "/", omittingEmptySubsequences: true)
-                        .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ",:`]};")) }
+                        .map { trimPathPunct(String($0), extra: ";") }
                     guard let last = segs.last else { continue }
                     if let first = segs.first,
                        first == "HOME" || first == "$HOME" || first == "${HOME}" { continue }
@@ -1947,15 +1988,14 @@ enum ShellCommandPolicy {
             guard hasMutatingSemantics(segment) || interpreterInline(segment)
             else { continue }
             for rawToken in segment.split(whereSeparator: { " \t;|&'\"()<>".contains($0) }) {
-                var token = String(rawToken)
-                    .trimmingCharacters(in: CharacterSet(charactersIn: ",:`]}"))
+                var token = trimPathPunct(String(rawToken))
                 if token.contains("://") || token.hasPrefix("~") { continue }
                 if let eq = token.firstIndex(of: "="), !token.hasPrefix("$") {
                     token = String(token[token.index(after: eq)...])
                 }
                 if token.isEmpty { continue }
                 let rawSegs = token.split(separator: "/", omittingEmptySubsequences: true)
-                    .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ",:`]}")) }
+                    .map { trimPathPunct(String($0)) }
                 guard let first = rawSegs.first,
                       first != "HOME" && first != "$HOME" && first != "${HOME}"
                 else { continue }

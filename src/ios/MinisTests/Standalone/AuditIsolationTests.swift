@@ -542,6 +542,20 @@ struct AuditIsolationTests {
                 kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/tog{e..e}ther/state.json")), .ask)
         checkEq("花括号字母范围相对 musi{c..c} 删 → ask",
                 kind(ShellCommandPolicy.evaluate("rm musi{c..c}/a.mp3")), .ask)
+        // [1165] 段尾 } 是花括号范围一部分，不许当标点剥掉；
+        // 未闭合花括号挨着受保护路径仍先问，超长普通段名不误伤
+        checkEq("花括号范围段尾相对 musi{c..c} 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm musi{c..c}")), .ask)
+        checkEq("花括号范围相对 share{d..d}/together 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm share{d..d}/together/state.json")), .ask)
+        checkEq("花括号范围相对 tog{e..e}ther 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm tog{e..e}ther/state.json")), .ask)
+        checkEq("未闭合花括号近 shared 仍先问 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/tog{ether/state.json")), .ask)
+        checkEq("成串未闭合花括号加一起听路径 → ask",
+                kind(ShellCommandPolicy.evaluate("rm " + String(repeating: "{", count: 5000) + " /var/minis/shared/together/state.json")), .ask)
+        checkEq("超长普通段名不误伤 → allow",
+                kind(ShellCommandPolicy.evaluate("rm " + String(repeating: "a", count: 5000) + " x")), .allow)
         checkEq("extglob @(e) 删 → ask",
                 kind(ShellCommandPolicy.evaluate("shopt -s extglob; rm /var/minis/shared/tog@(e)ther/state.json")), .ask)
         checkEq("extglob !(x) 删 → ask",
