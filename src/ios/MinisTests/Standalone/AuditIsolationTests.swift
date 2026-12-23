@@ -365,8 +365,8 @@ struct AuditIsolationTests {
                 kind(ShellCommandPolicy.evaluate("ls /var/minis/shared/t*")), .allow)
         checkEq("python -m zipfile -l 只列目录仍放行",
                 kind(ShellCommandPolicy.evaluate("python3 -m zipfile -l /var/minis/shared/together/backup.zip")), .allow)
-        checkEq("展开构造在别的段不误伤",
-                kind(ShellCommandPolicy.evaluate("echo ${HOME} && rm /var/minis/shared/notes.txt")), .allow)
+        checkEq("展开构造在别的段不误伤 shared 外目标",
+                kind(ShellCommandPolicy.evaluate("echo ${HOME} && rm /tmp/notes.txt")), .allow)
         // [1158 审计] 截取拼 shared/上层通配/花括号拼 shared+填充/
         // extract 别名/命令位写工具/子 shell cd，位置规则统一先问
         checkEq("变量截取拼 shared 删 → ask",
@@ -729,8 +729,8 @@ struct AuditIsolationTests {
         checkEq("花括号变体预算真耗尽 fail closed → ask",
                 kind(ShellCommandPolicy.evaluate("rm tog{a,b,c,d,e,f,g,h}{i,j,k,l,m,n,o,p}{q,r,s,t,u,v,w,x}ether/state.json")), .ask)
         // [1163] 不误伤口径复钉
-        checkEq("rm shared 下普通文件仍放行",
-                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/notes.txt")), .allow)
+        checkEq("rm shared 下文件 fail-closed 先问",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/notes.txt")), .ask)
         checkEq("find -name 列一起听仍放行",
                 kind(ShellCommandPolicy.evaluate("find /var/minis/shared/together -name '*.lrc'")), .allow)
 
@@ -744,7 +744,33 @@ struct AuditIsolationTests {
         checkEq("find -delete 不算列目录（落到危险检查）", kind(ShellCommandPolicy.evaluate("find /var/minis/workspace -delete")), .allow)
 
         checkEq("ls 仍放行", kind(ShellCommandPolicy.evaluate("ls -la")), .allow)
-        checkEq("解释器无密钥名仍放行", kind(ShellCommandPolicy.evaluate(#"python3 -c "import os; print(os.environ)""#)), .allow)
+        // [fail-closed 白名单] 证明不了目标在共享外就先问，不再堵拼法
+        checkEq("只读 ls shared 放行", kind(ShellCommandPolicy.evaluate("ls /var/minis/shared/together")), .allow)
+        checkEq("只读 cat shared 放行", kind(ShellCommandPolicy.evaluate("cat /var/minis/shared/together/state.json")), .allow)
+        checkEq("rm /tmp 字面放行", kind(ShellCommandPolicy.evaluate("rm /tmp/x.txt")), .allow)
+        checkEq("rm /tmp 通配放行", kind(ShellCommandPolicy.evaluate("rm /tmp/*.log")), .allow)
+        checkEq("rm 变量目标先问", kind(ShellCommandPolicy.evaluate("rm $TARGET")), .ask)
+        checkEq("rm 替换目标先问", kind(ShellCommandPolicy.evaluate("rm $(cat /tmp/list)")), .ask)
+        checkEq("rm 反引号目标先问", kind(ShellCommandPolicy.evaluate("rm `cat /tmp/list`")), .ask)
+        checkEq("cd 后相对删先问", kind(ShellCommandPolicy.evaluate("cd /var/minis && rm shared/together/state.json")), .ask)
+        checkEq("cd /tmp 后相对删放行", kind(ShellCommandPolicy.evaluate("cd /tmp && rm x.txt")), .allow)
+        checkEq("相对 .. 删先问", kind(ShellCommandPolicy.evaluate("rm ../shared/together/state.json")), .ask)
+        checkEq("未知动词动态目标先问", kind(ShellCommandPolicy.evaluate("frobnicate $DIR/state.json")), .ask)
+        checkEq("未知动词普通参数放行", kind(ShellCommandPolicy.evaluate("npm test")), .allow)
+        checkEq("解释器内联删文件先问", kind(ShellCommandPolicy.evaluate("python3 -c \"import os; os.remove(p)\"")), .ask)
+        checkEq("解释器 stdin 脚本先问", kind(ShellCommandPolicy.evaluate("python3 - <<EOF\nimport os\nEOF")), .ask)
+        checkEq("解释器平凡打印放行", kind(ShellCommandPolicy.evaluate("python3 -c \"print(1)\"")), .allow)
+        checkEq("解码喂 shell 先问", kind(ShellCommandPolicy.evaluate("echo cm0= | base64 -d | sh")), .ask)
+        checkEq("动态动词删相对先问", kind(ShellCommandPolicy.evaluate("$(echo rm) state.json")), .ask)
+        checkEq("动态动词删 /tmp 放行", kind(ShellCommandPolicy.evaluate("$(echo rm) /tmp/x")), .allow)
+        checkEq("重定向动态目标先问", kind(ShellCommandPolicy.evaluate("echo hi > $OUT")), .ask)
+        checkEq("重定向 /tmp 放行", kind(ShellCommandPolicy.evaluate("echo hi > /tmp/x")), .allow)
+        checkEq("cp 变量源先问", kind(ShellCommandPolicy.evaluate("cp $SRC /tmp/x")), .ask)
+        checkEq("find 相对删先问", kind(ShellCommandPolicy.evaluate("cd /var/minis/shared && find . -delete")), .ask)
+        checkEq("git status 放行", kind(ShellCommandPolicy.evaluate("git status")), .allow)
+        checkEq("grep shared 放行", kind(ShellCommandPolicy.evaluate("grep -r hello /var/minis/shared/together")), .allow)
+
+        checkEq("解释器内联未知代码 fail-closed 先问", kind(ShellCommandPolicy.evaluate(#"python3 -c "import os; print(os.environ)""#)), .ask)
         // [P2] 样板文件不是密钥
         checkEq(".env.example 放行", kind(ShellCommandPolicy.evaluate("cat .env.example")), .allow)
         checkEq("cp 样板成真配置放行", kind(ShellCommandPolicy.evaluate("cp .env.example .env")), .allow)
