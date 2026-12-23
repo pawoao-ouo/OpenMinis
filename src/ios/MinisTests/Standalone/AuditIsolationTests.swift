@@ -353,6 +353,10 @@ struct AuditIsolationTests {
                 kind(ShellCommandPolicy.evaluate("rm /tmp/to*")), .allow)
         checkEq("rm /tmp/t* 仍放行",
                 kind(ShellCommandPolicy.evaluate("rm /tmp/t*")), .allow)
+        checkEq("rm /tmp/tog* 不挨着 shared 仍放行",
+                kind(ShellCommandPolicy.evaluate("rm /tmp/tog*")), .allow)
+        checkEq("cd shared 后 to* 删 → ask",
+                kind(ShellCommandPolicy.evaluate("cd /var/minis/shared && rm to*/state.json")), .ask)
         checkEq("花括号填充在 /tmp 仍放行",
                 kind(ShellCommandPolicy.evaluate("rm /tmp/tog{" + String(repeating: "x,", count: 20) + "ether}/state.json")), .allow)
         checkEq("花括号多组展开在 /tmp 仍放行",
