@@ -3551,6 +3551,13 @@ enum ShellCommandPolicy {
                 // node -r 模块、php -d 配置）后面的整段是值，不算内联。
                 var attachedCode: [String] = []
                 var attachedFlagTokens: Set<String> = []
+                // perl/ruby 的 -n/-p 是逐行循环（print 会回显输入行）、
+                // -i 是原地改文件：带了就不许走平凡打印/算术豁免。
+                // 只认短旗标组合里内联/带值字母之前的字母，值里面的
+                // 字母不算（如 perl -Mstrict 的 i 是模块名的一部分）。
+                var loopOrInPlaceFlag = false
+                let loopLetters: Set<Character> =
+                    ["perl", "ruby"].contains(verb) ? ["n", "p", "i"] : []
                 var inlineFlagPresent = args.contains(where: {
                     inlineFlags.contains($0)
                 })
@@ -3589,6 +3596,9 @@ enum ShellCommandPolicy {
                         var pos = 0
                         while pos < chars.count {
                             let ch = chars[pos]
+                            if loopLetters.contains(ch) {
+                                loopOrInPlaceFlag = true
+                            }
                             if inlineLetters.contains(ch) {
                                 inlineFlagPresent = true
                                 attachedFlagTokens.insert(a)
@@ -3662,7 +3672,8 @@ enum ShellCommandPolicy {
                              })
                     let mentionsData = ["together", "music", "shared", "minis"]
                         .contains(where: { lowered.contains($0) })
-                    if (pureArithmetic || trivialPrint), !mentionsData,
+                    if (pureArithmetic || trivialPrint),
+                       !loopOrInPlaceFlag, !mentionsData,
                        !hasWriteRedirect {
                         continue
                     }
