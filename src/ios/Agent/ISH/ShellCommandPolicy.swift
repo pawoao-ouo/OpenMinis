@@ -212,7 +212,8 @@ enum ShellCommandPolicy {
             // `+=` 是追加：`f=.e; f+=nv` 拼出 `.env`。
             // 只认 `=` 的话，第二条会被当成把 f 重新赋成 `nv`，
             // 于是两条单看都不像密钥名，拼起来的那个真名就漏了。
-            let resolved = isAppend ? ((values[name] ?? "") + fragment) : fragment
+            var resolved = isAppend ? ((values[name] ?? "") + fragment) : fragment
+            if resolved.count > 16384 { resolved = String(resolved.prefix(16384)) }
             values[name] = resolved
             if firstMatch(secretNamePatterns, in: resolved) != nil
                 || globMatchesSecretName(resolved)
@@ -251,6 +252,8 @@ enum ShellCommandPolicy {
                 cursor = full.upperBound
             }
             rebuilt += String(current[cursor...])
+            // 展开封顶：自引用拼名不能把字符串撑爆
+            if rebuilt.count > 16384 { return String(rebuilt.prefix(16384)) }
             current = rebuilt
             if !progressed { return current }
         }
@@ -488,6 +491,8 @@ enum ShellCommandPolicy {
                 let body = String(current[current.index(after: open)..<close])
                 let options = body.split(separator: ",").map(String.init)
                 guard options.count >= 2 else { continue }
+                // 支数封顶：填充支不能把候选表撑爆
+                if out.count + options.count > 128 { return [token] }
                 out.removeAll { $0 == current }
                 for option in options {
                     out.append(prefix + option + suffix)
@@ -671,7 +676,7 @@ enum ShellCommandPolicy {
     /// [1127 打回 5] 一起听的数据文件（state.json / 曲库 / 歌词）正门都有确认：
     /// AI 删歌/删歌单走 together_delete 弹审批；shell 直接 rm/mv/改写就是绕过。
     /// 碰到这些路径的删改一律降成「先问」，她点头才跑。
-    private static let togetherDataPaths = #"(/var/minis/(shared/)?(together|music)(/|\s|;|&|'|"|`|\)|\]|\}|,|:|$)|shared/(together|music)(/|\s|;|&|'|"|`|\)|\]|\}|,|:|$))"#
+    private static let togetherDataPaths = #"(/var/minis/(shared/)?(together|music)(/|\s|;|&|'|"|`|\)|\]|\}|,|:|$)|(^|[\s=:'"(])shared/(together|music)(/|\s|;|&|'|"|`|\)|\]|\}|,|:|$))"#
 
     /// 命令归一到「拼名也认得出」：解 ANSI-C 转义（$'tog\x65ther'、
     /// $'\164ogether'），展开简单变量赋值拼名（A=tog;B=ether;rm $A$B/x），
@@ -679,6 +684,11 @@ enum ShellCommandPolicy {
     /// 都拼回 together），再去反斜杠。只用于一起听提及判定，不改原命令。
     static func togetherNormalized(_ command: String) -> String {
         var s = command
+        var inputOverflow = false
+        if s.count > 65536 {
+            s = String(s.prefix(65536))
+            inputOverflow = true
+        }
         // ANSI-C / printf 式转义：\xNN 十六进制、\NNN 八进制
         if let re = try? NSRegularExpression(pattern: #"\\x([0-9a-fA-F]{2})"#) {
             for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed() {
@@ -697,76 +707,201 @@ enum ShellCommandPolicy {
             }
         }
         // 命令替换拼名：$(echo tog)ether / `echo tog`ether / $(printf tog)
-        for pattern in [#"\$\(\s*(?:echo|printf)\s+([^)\s]+)\s*\)"#, #"`\s*(?:echo|printf)\s+([^`\s]+)\s*`"#] {
-            if let re = try? NSRegularExpression(pattern: pattern) {
-                s = re.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "$1")
+        // echo/printf 的开关（-n/-e）不是输出，printf 的格式串也不是：
+        // $(echo -n r)m 拼的是 rm，$(printf %s r) 同理，
+        // P=$(echo -n /var/minis/shared/tog) 的值也靠这步先还原。
+        for pattern in [#"\$\(\s*(echo|printf)\s+([^)]*)\)"#, #"`\s*(echo|printf)\s+([^`]*)`"#] {
+            guard let re = try? NSRegularExpression(pattern: pattern) else { continue }
+            for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed() {
+                guard let full = Range(m.range, in: s),
+                      let nameRange = Range(m.range(at: 1), in: s),
+                      let innerRange = Range(m.range(at: 2), in: s) else { continue }
+                var words = s[innerRange].split(separator: " ").map(String.init)
+                    .filter { !$0.hasPrefix("-") }
+                if s[nameRange] == "printf", let first = words.first, first.contains("%") {
+                    words = Array(words.dropFirst())
+                }
+                s.replaceSubrange(full, with: words.joined(separator: " "))
             }
+        }
+        // ${IFS}/$IFS 是词分隔符：rm${IFS}/var/... 就是 rm /var/...
+        s = s.replacingOccurrences(of: "${IFS}", with: " ")
+        if let re = try? NSRegularExpression(pattern: #"\$IFS(?![A-Za-z0-9_])"#) {
+            s = re.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s),
+                                            withTemplate: " ")
         }
         // 变量默认值拼名：${A:-tog}ether / ${A-tog} / ${A:=tog} / ${A:+tog}
         if let re = try? NSRegularExpression(pattern: #"\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=+]([^}]*)\}"#) {
             s = re.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "$1")
         }
-        // 简单变量赋值展开：NAME=value（值不带空白），$NAME / ${NAME} 代回，
+        // 简单变量赋值展开：NAME=value / NAME+=value 按出现顺序累积
+        // （R=r; R+=m 拼出 rm，V=va; V+=r 拼出 var），$NAME / ${NAME} 代回，
         // 迭代几轮认 A=tog B=$Aether 这类链式拼名。
+        // 封顶：最多处理 64 个变量、单值 8192 字、展开总长 32768 字；
+        // 超限就停展开并在末尾留一起听路径标记，带写语义时判定层先问，
+        // 不挂不崩。
         var vars: [String: String] = [:]
-        if let re = try? NSRegularExpression(pattern: #"(?:^|[;|&\s])([A-Za-z_][A-Za-z0-9_]*)=([^\s;|&]+)"#) {
+        var varOrder: [String] = []
+        var substitutionOverflow = inputOverflow
+        if let re = try? NSRegularExpression(pattern: #"(?:^|[;|&\s])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)(\+?)=([^\s;|&]+)"#) {
             for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)) {
-                if let kr = Range(m.range(at: 1), in: s), let vr = Range(m.range(at: 2), in: s) {
-                    vars[String(s[kr])] = String(s[vr])
+                guard let kr = Range(m.range(at: 1), in: s),
+                      let opr = Range(m.range(at: 2), in: s),
+                      let vr = Range(m.range(at: 3), in: s) else { continue }
+                let name = String(s[kr])
+                if vars[name] == nil {
+                    if varOrder.count >= 64 { substitutionOverflow = true; continue }
+                    varOrder.append(name)
+                }
+                let fragment = String(s[vr])
+                vars[name] = s[opr].isEmpty ? fragment : ((vars[name] ?? "") + fragment)
+                if let v = vars[name], v.count > 8192 {
+                    vars[name] = String(v.prefix(8192))
+                    substitutionOverflow = true
                 }
             }
         }
         for _ in 0..<5 where !vars.isEmpty {
             var changed = false
-            for (k, v) in vars {
-                // 参数展开拼名：${B:1} 截取、${B#x}/${B%x} 去头尾、
-                // ${B/x/y} 替换，值已知就先算出来再认
-                // （B=xshared; rm /var/minis/${B:1}/together）。
-                let forms: [(String, (NSTextCheckingResult, String) -> String?)] = [
-                    ("\\$\\{" + k + ":(-?[0-9]+)(?::(-?[0-9]+))?\\}", { m, text in
-                        guard let or_ = Range(m.range(at: 1), in: text),
-                              let off = Int(text[or_]) else { return nil }
-                        let chars = Array(v)
-                        let start = off < 0 ? max(0, chars.count + off) : min(off, chars.count)
-                        var end = chars.count
-                        if m.range(at: 2).location != NSNotFound,
-                           let lr = Range(m.range(at: 2), in: text), let len = Int(text[lr]) {
-                            end = len < 0 ? max(start, chars.count + len)
-                                          : min(chars.count, start + len)
+            for k in varOrder {
+                guard let v = vars[k] else { continue }
+                if s.count > 32768 { substitutionOverflow = true; break }
+                // 参数展开拼名：${B:1}/${B: -6} 截取、${B#?}/${B##x}/
+                // ${B%x}/${B%%x*} 去头尾（通配）、${B/x/y} 替换、${#B} 长度，
+                // 值已知就先算出来再认（B=xshared; rm /var/minis/${B#?}/together）。
+                if s.contains("${\(k)") || s.contains("${#\(k)}") {
+                    let forms: [(String, (NSTextCheckingResult, String) -> String?)] = [
+                        ("\\$\\{" + k + ":\\s*(-?[0-9]+)(?:\\s*:\\s*(-?[0-9]+))?\\s*\\}", { m, text in
+                            guard let or_ = Range(m.range(at: 1), in: text),
+                                  let offRaw = Int(text[or_]) else { return nil }
+                            // 先钳制再做加法：${B:1:9223372036854775807}
+                            // 直接 start+len 会 Int 溢出崩掉。
+                            let chars = Array(v)
+                            let n = chars.count
+                            let off = max(-n, min(n, offRaw))
+                            let start = off < 0 ? n + off : off
+                            var end = n
+                            if m.range(at: 2).location != NSNotFound,
+                               let lr = Range(m.range(at: 2), in: text),
+                               let lenRaw = Int(text[lr]) {
+                                let len = max(-n, min(n, lenRaw))
+                                end = len < 0 ? max(start, n + len)
+                                              : min(n, start + len)
+                            }
+                            return String(chars[start..<end])
+                        }),
+                        ("\\$\\{" + k + "(#{1,2}|%{1,2})([^}]*)\\}", { m, text in
+                            guard let sr = Range(m.range(at: 1), in: text),
+                                  let pr = Range(m.range(at: 2), in: text) else { return nil }
+                            let op = String(text[sr])
+                            let pat = String(text[pr])
+                            if pat.isEmpty { return v }
+                            let chars = Array(v)
+                            let limit = min(chars.count, 1024)
+                            if op.hasPrefix("#") {
+                                let lengths = op.count == 1
+                                    ? Array(0...limit)
+                                    : Array((max(0, chars.count - limit)...chars.count).reversed())
+                                for len in lengths
+                                where Self.globPatternMatches(pat, String(chars[..<len])) {
+                                    return String(chars[len...])
+                                }
+                                return v
+                            }
+                            let lengths = op.count == 1
+                                ? Array(0...limit)
+                                : Array((max(0, chars.count - limit)...chars.count).reversed())
+                            for len in lengths
+                            where Self.globPatternMatches(pat, String(chars[(chars.count - len)...])) {
+                                return String(chars[..<(chars.count - len)])
+                            }
+                            return v
+                        }),
+                        ("\\$\\{" + k + "(//?)([^}/]*)/([^}]*)\\}", { m, text in
+                            guard let opr = Range(m.range(at: 1), in: text),
+                                  let fr = Range(m.range(at: 2), in: text),
+                                  let tr = Range(m.range(at: 3), in: text) else { return nil }
+                            let from = String(text[fr])
+                            let to = String(text[tr])
+                            if from.isEmpty { return v }
+                            if from.contains("*") || from.contains("?") || from.contains("[") {
+                                // 通配替换：找第一个能匹配 from 的子串换掉
+                                let chars = Array(v)
+                                guard chars.count <= 1024 else { return v }
+                                var out = ""
+                                var idx = 0
+                                var replaced = false
+                                while idx < chars.count {
+                                    var matchedLen: Int? = nil
+                                    if !replaced || text[opr] == "//" {
+                                        for len in 1...min(64, chars.count - idx)
+                                        where Self.globPatternMatches(from, String(chars[idx..<(idx + len)])) {
+                                            matchedLen = len
+                                            break
+                                        }
+                                    }
+                                    if let len = matchedLen {
+                                        out += to
+                                        idx += len
+                                        replaced = true
+                                    } else {
+                                        out.append(chars[idx])
+                                        idx += 1
+                                    }
+                                }
+                                return out
+                            }
+                            if text[opr] == "//" {
+                                return v.replacingOccurrences(of: from, with: to)
+                            }
+                            guard let r = v.range(of: from) else { return v }
+                            return v.replacingCharacters(in: r, with: to)
+                        }),
+                        ("\\$\\{#" + k + "\\}", { _, _ in "\(v.count)" }),
+                    ]
+                    for (pattern, build) in forms {
+                        guard let re = try? NSRegularExpression(pattern: pattern) else { continue }
+                        for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed() {
+                            if let r = Range(m.range, in: s), let out = build(m, s) {
+                                s.replaceSubrange(r, with: out)
+                                changed = true
+                            }
                         }
-                        return String(chars[start..<end])
-                    }),
-                    ("\\$\\{" + k + "([#%])([^}]*)\\}", { m, text in
-                        guard let sr = Range(m.range(at: 1), in: text),
-                              let pr = Range(m.range(at: 2), in: text) else { return nil }
-                        let pat = String(text[pr])
-                        if text[sr] == "#" {
-                            return v.hasPrefix(pat) ? String(v.dropFirst(pat.count)) : v
-                        }
-                        return v.hasSuffix(pat) ? String(v.dropLast(pat.count)) : v
-                    }),
-                    ("\\$\\{" + k + "/([^}/]*)/([^}]*)\\}", { m, text in
-                        guard let fr = Range(m.range(at: 1), in: text),
-                              let tr = Range(m.range(at: 2), in: text) else { return nil }
-                        return v.replacingOccurrences(of: String(text[fr]),
-                                                      with: String(text[tr]))
-                    }),
-                ]
-                for (pattern, build) in forms {
-                    guard let re = try? NSRegularExpression(pattern: pattern) else { continue }
+                        if s.count > 32768 { substitutionOverflow = true; break }
+                    }
+                }
+                if substitutionOverflow { break }
+                if s.contains("${\(k)}") {
+                    s = s.replacingOccurrences(of: "${\(k)}", with: v)
+                    changed = true
+                }
+                if s.contains("$\(k)"),
+                   let re = try? NSRegularExpression(pattern: "\\$" + k + "(?![A-Za-z0-9_])") {
                     for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed() {
-                        if let r = Range(m.range, in: s), let out = build(m, s) {
-                            s.replaceSubrange(r, with: out)
+                        if let r = Range(m.range, in: s) {
+                            s.replaceSubrange(r, with: v)
                             changed = true
                         }
                     }
                 }
-                for form in ["${\(k)}", "$\(k)"] where s.contains(form) {
-                    s = s.replacingOccurrences(of: form, with: v)
-                    changed = true
-                }
+                if s.count > 32768 { substitutionOverflow = true; break }
             }
-            if !changed { break }
+            if substitutionOverflow || !changed { break }
+        }
+        if substitutionOverflow {
+            if s.count > 32768 { s = String(s.prefix(32768)) }
+            s += " /var/minis/shared/together "
+        }
+        // 字符串拼接：'sha'+'red'（引号已被 normalize 去掉）拼回 shared，
+        // getattr(z,'ext'+'ract') 拼回 extract。赋值 += 上面已处理完，
+        // 这里只拼词字符之间的 +。
+        if let re = try? NSRegularExpression(pattern: #"([A-Za-z0-9_/])\s*\+\s*([A-Za-z0-9_/])"#) {
+            for _ in 0..<8 {
+                let joined = re.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s),
+                                                         withTemplate: "$1$2")
+                if joined == s { break }
+                s = joined
+            }
         }
         // 花括号展开全部支：tog{x,ether} 两支都拼出来逐支认，空格拼接
         s = Self.braceExpanded(s)
@@ -820,18 +955,22 @@ enum ShellCommandPolicy {
             var token = String(rawToken)
                 .trimmingCharacters(in: CharacterSet(charactersIn: ",:`]}"))
             if token.contains("://") { continue }
+            if token.hasPrefix("~") { continue }
             if let eq = token.firstIndex(of: "=") {
                 token = String(token[token.index(after: eq)...])
             }
             let parts = token.split(separator: "/", omittingEmptySubsequences: false)
                 .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ",:`]}")) }
-            for (idx, seg) in parts.enumerated()
-            where seg == "together" || seg == "music" {
-                let preceding = parts[..<idx]
-                let nearData = preceding.contains {
-                    ["shared", "minis"].contains($0)
-                }
-                if token.hasPrefix("/") && !nearData { continue }
+            let segs = parts.filter { !$0.isEmpty }
+            if let first = segs.first, first == "HOME" || first == "$HOME" || first == "${HOME}" {
+                continue
+            }
+            // 绝对路径只认锚在 /var/minis 底下的：/tmp/shared/together、
+            // /tmp/together、~/music 都不是一起听数据，不误伤。
+            if token.hasPrefix("/") {
+                guard segs.count >= 2, segs[0] == "var", segs[1] == "minis" else { continue }
+            }
+            for seg in parts where seg == "together" || seg == "music" {
                 return true
             }
         }
@@ -845,17 +984,20 @@ enum ShellCommandPolicy {
         let tokens = command.split(whereSeparator: { " \t;|&'\"()<>".contains($0) })
         for rawToken in tokens where rawToken.contains("{") {
             var token = String(rawToken)
+            if token.hasPrefix("~") { continue }
             if let eq = token.firstIndex(of: "=") {
                 token = String(token[token.index(after: eq)...])
             }
             if token.hasPrefix("/") {
-                if token.hasPrefix("/var/minis/") || token == "/var/minis" {
+                // 绝对路径只认锚在 /var/minis 底下的（含 v{ar,...}/m{inis,...}
+                // 这类头段花括号），/tmp 填充支放行。
+                let segs = token.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+                var budget = 1024
+                if segs.count >= 2,
+                   segmentCanMatch(segs[0], "var", budget: &budget),
+                   segmentCanMatch(segs[1], "minis", budget: &budget) {
                     return true
                 }
-                let head = token.split(separator: "{", maxSplits: 1).first ?? ""
-                if head.split(separator: "/").contains(where: {
-                    ["shared", "minis"].contains(String($0))
-                }) { return true }
                 continue
             }
             let lower = token.lowercased()
@@ -881,17 +1023,23 @@ enum ShellCommandPolicy {
             if let eq = token.firstIndex(of: "=") {
                 token = String(token[token.index(after: eq)...])
             }
+            if token.hasPrefix("~") { continue }
             let parts = token.split(separator: "/", omittingEmptySubsequences: false)
-            for (idx, seg) in parts.enumerated()
+            let segs = parts.map(String.init).filter { !$0.isEmpty }
+            if let first = segs.first, first == "HOME" || first == "$HOME" || first == "${HOME}" {
+                continue
+            }
+            // 绝对路径只认锚在 /var/minis 底下的，/tmp/shared/tog* 指向别处
+            if token.hasPrefix("/") {
+                var budget = 1024
+                guard segs.count >= 2,
+                      segmentCanMatch(segs[0], "var", budget: &budget),
+                      segmentCanMatch(segs[1], "minis", budget: &budget) else { continue }
+            }
+            for seg in parts
             where seg.contains("*") || seg.contains("?") {
                 let letters = seg.filter { $0.isLetter }
                 guard letters.count >= 2 else { continue }
-                let preceding = parts[..<idx].map(String.init)
-                let nearData = preceding.contains {
-                    ["shared", "minis", "together", "music"].contains($0)
-                }
-                // 绝对路径（以 / 开头）且前面没有一起听地盘 → 指向别处
-                if token.hasPrefix("/") && !nearData { continue }
                 for target in ["together", "music"] {
                     var rest = Substring(target)
                     var ok = true
@@ -907,47 +1055,235 @@ enum ShellCommandPolicy {
     }
 
     /// 第一个花括号组（{a,b,c}）的位置和各支；没有带逗号的组回 nil。
+    /// 单趟扫描 + 栈：每个逗号只记给当时栈顶那一层，总量线性。
+    /// 旧写法每个 { 都往后扫到尾，成串未闭合 { 直接平方级卡死。
     private static func firstBraceGroup(_ s: String) -> (Range<String.Index>, [String])? {
         let chars = Array(s)
+        var stack: [(start: Int, commas: [Int])] = []
         var i = 0
         while i < chars.count {
-            guard chars[i] == "{" else { i += 1; continue }
-            var depth = 0
-            var branches: [String] = []
-            var current = ""
-            var j = i
-            var closed = false
-            while j < chars.count {
-                let c = chars[j]
-                if c == "{" {
-                    depth += 1
-                    if depth > 1 { current.append(c) }
-                } else if c == "}" {
-                    depth -= 1
-                    if depth == 0 { closed = true; break }
-                    current.append(c)
-                } else if c == "," && depth == 1 {
-                    branches.append(current)
-                    current = ""
-                } else {
-                    current.append(c)
+            switch chars[i] {
+            case "{":
+                stack.append((start: i, commas: []))
+            case ",":
+                if !stack.isEmpty {
+                    stack[stack.count - 1].commas.append(i)
                 }
-                j += 1
-            }
-            if closed && !branches.isEmpty {
-                branches.append(current)
-                let lo = s.index(s.startIndex, offsetBy: i)
-                let hi = s.index(s.startIndex, offsetBy: j + 1)
-                return (lo..<hi, branches)
+            case "}":
+                if let frame = stack.popLast(), !frame.commas.isEmpty {
+                    var branches: [String] = []
+                    var prev = frame.start + 1
+                    for comma in frame.commas {
+                        branches.append(String(chars[prev..<comma]))
+                        prev = comma + 1
+                    }
+                    branches.append(String(chars[prev..<i]))
+                    let lo = s.index(s.startIndex, offsetBy: frame.start)
+                    let hi = s.index(s.startIndex, offsetBy: i + 1)
+                    return (lo..<hi, branches)
+                }
+            default:
+                break
             }
             i += 1
         }
         return nil
     }
 
+    /// 通配段能不能匹配某个名字：* / ? / [a-z] / [!a-z] 都认。
+    /// DP 逐字比，段再长也只是段长 × 名字长，不回溯爆炸。
+    static func globPatternMatches(_ pattern: String, _ value: String) -> Bool {
+        let p = Array(pattern)
+        let v = Array(value)
+        var prev = [Bool](repeating: false, count: v.count + 1)
+        prev[0] = true
+        var i = 0
+        while i < p.count {
+            var cur = [Bool](repeating: false, count: v.count + 1)
+            if p[i] == "*" {
+                while i < p.count && p[i] == "*" { i += 1 }
+                cur[0] = prev[0]
+                if !v.isEmpty {
+                    for j in 1...v.count { cur[j] = prev[j] || cur[j - 1] }
+                }
+            } else if p[i] == "?" {
+                if !v.isEmpty {
+                    for j in 1...v.count { cur[j] = prev[j - 1] }
+                }
+                i += 1
+            } else if p[i] == "[" {
+                var j = i + 1
+                var negated = false
+                if j < p.count && (p[j] == "!" || p[j] == "^") { negated = true; j += 1 }
+                var ranges: [(Character, Character)] = []
+                var singles = Set<Character>()
+                var first = true
+                var closed = false
+                while j < p.count {
+                    if p[j] == "]" && !first { closed = true; break }
+                    first = false
+                    if j + 2 < p.count && p[j + 1] == "-" && p[j + 2] != "]" {
+                        ranges.append((p[j], p[j + 2]))
+                        j += 3
+                    } else {
+                        singles.insert(p[j])
+                        j += 1
+                    }
+                }
+                if !closed {
+                    if !v.isEmpty {
+                        for t in 1...v.count { cur[t] = prev[t - 1] && v[t - 1] == "[" }
+                    }
+                    i += 1
+                } else {
+                    if !v.isEmpty {
+                        for t in 1...v.count {
+                            let ch = v[t - 1]
+                            var inside = singles.contains(ch)
+                                || ranges.contains { $0.0 <= ch && ch <= $0.1 }
+                            if negated { inside = !inside }
+                            cur[t] = prev[t - 1] && inside
+                        }
+                    }
+                    i = j + 1
+                }
+            } else {
+                if !v.isEmpty {
+                    for t in 1...v.count { cur[t] = prev[t - 1] && v[t - 1] == p[i] }
+                }
+                i += 1
+            }
+            prev = cur
+        }
+        return prev[v.count]
+    }
+
+    /// 一个路径段能不能拼出某个名字：通配（tog[a-z]ther、v*、s*）和
+    /// 花括号各支（v{ar,a1,...} 里真名在任意一支）都逐支认，
+    /// 不做整条路径的指数展开。budget 封顶总尝试次数。
+    private static func segmentCanMatch(_ segment: String, _ target: String,
+                                        budget: inout Int) -> Bool {
+        if budget <= 0 { return false }
+        budget -= 1
+        guard segment.contains("{"),
+              let (range, branches) = firstBraceGroup(segment) else {
+            return globPatternMatches(segment, target)
+        }
+        let prefix = String(segment[segment.startIndex..<range.lowerBound])
+        let suffix = String(segment[range.upperBound...])
+        for branch in branches {
+            if segmentCanMatch(prefix + branch + suffix, target, budget: &budget) {
+                return true
+            }
+            if budget <= 0 { return false }
+        }
+        return false
+    }
+
+    /// 路径段序列能不能对上一起听数据：绝对路径锚在 /var/minis 底下
+    /// （/v*/m*/s*/t*/...、tog[a-z]ther 都算），相对路径认
+    /// shared/together、together、music 这几截（s*/t*/... 也算）。
+    /// /tmp/shared/together、~/music、$HOME/music 指向别处，不算。
+    private static func pathSequenceMention(_ command: String) -> Bool {
+        let absoluteTargets = [["var", "minis", "shared", "together"],
+                               ["var", "minis", "shared", "music"],
+                               ["var", "minis", "together"],
+                               ["var", "minis", "music"]]
+        let relativeTargets = [["shared", "together"], ["shared", "music"],
+                               ["together"], ["music"]]
+        for rawToken in command.split(whereSeparator: { " \t;|&'\"()<>".contains($0) }) {
+            var token = String(rawToken)
+                .trimmingCharacters(in: CharacterSet(charactersIn: ",:`]}"))
+            if token.contains("://") || token.hasPrefix("~") { continue }
+            if let eq = token.firstIndex(of: "="), !token.hasPrefix("$") {
+                token = String(token[token.index(after: eq)...])
+            }
+            let segs = token.split(separator: "/", omittingEmptySubsequences: true)
+                .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ",:`]}")) }
+            if let first = segs.first,
+               first == "HOME" || first == "$HOME" || first == "${HOME}" { continue }
+            guard !segs.isEmpty else { continue }
+            var budget = 4096
+            if token.hasPrefix("/") {
+                guard segs.count >= 2,
+                      segmentCanMatch(segs[0], "var", budget: &budget),
+                      segmentCanMatch(segs[1], "minis", budget: &budget) else { continue }
+                for target in absoluteTargets where segs.count >= target.count {
+                    var ok = true
+                    for idx in target.indices
+                    where !segmentCanMatch(segs[idx], target[idx], budget: &budget) {
+                        ok = false
+                        break
+                    }
+                    if ok { return true }
+                }
+            } else {
+                for target in relativeTargets where segs.count >= target.count {
+                    for start in 0...(segs.count - target.count) {
+                        var ok = true
+                        for idx in target.indices
+                        where !segmentCanMatch(segs[start + idx], target[idx], budget: &budget) {
+                            ok = false
+                            break
+                        }
+                        if ok { return true }
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    /// 父目录本身被当写目标：mv /var/minis/shared /tmp/x、
+    /// find /var/minis/shared -delete、rsync --delete ... /var/minis/shared/
+    /// 动的是整棵一起听数据，先问。只看带写语义的那一段，
+    /// cd /var/minis/shared 后删别处不误伤；shared 底下的普通文件
+    /// （rm /var/minis/shared/notes.txt）shared 不是末段，不算。
+    private static func parentDirMutationMention(_ command: String) -> Bool {
+        for text in [command, togetherNormalized(command)] {
+            for segment in commandSegments(text) {
+                guard hasMutatingSemantics(segment) else { continue }
+                for rawToken in segment.split(whereSeparator: { " \t'\"()<>".contains($0) }) {
+                    var token = String(rawToken)
+                        .trimmingCharacters(in: CharacterSet(charactersIn: ",:`]};"))
+                    if token.contains("://") || token.hasPrefix("~") { continue }
+                    if let eq = token.firstIndex(of: "="), !token.hasPrefix("$") {
+                        token = String(token[token.index(after: eq)...])
+                    }
+                    let segs = token.split(separator: "/", omittingEmptySubsequences: true)
+                        .map { String($0).trimmingCharacters(in: CharacterSet(charactersIn: ",:`]};")) }
+                    guard let last = segs.last else { continue }
+                    if let first = segs.first,
+                       first == "HOME" || first == "$HOME" || first == "${HOME}" { continue }
+                    var budget = 1024
+                    if token.hasPrefix("/") {
+                        if segs.count == 3,
+                           segmentCanMatch(segs[0], "var", budget: &budget),
+                           segmentCanMatch(segs[1], "minis", budget: &budget),
+                           segmentCanMatch(last, "shared", budget: &budget) { return true }
+                        if segs.count == 2,
+                           segmentCanMatch(segs[0], "var", budget: &budget),
+                           segmentCanMatch(last, "minis", budget: &budget) { return true }
+                    } else if segs.count == 1,
+                              segmentCanMatch(last, "shared", budget: &budget) {
+                        return true
+                    } else if segs.count == 2, segs[0] == ".",
+                              segmentCanMatch(last, "shared", budget: &budget) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
     /// 命令里提没提一起听/曲库数据（拼名、通配都算）。会话放行判定也用它：
     /// 涉及一起听数据的危险命令不许借「递归删除」等别的类别拿会话放行。
     static func mentionsTogetherData(_ command: String) -> Bool {
+        // 原文段序列先认：方括号通配、花括号头段在 togetherNormalized
+        // 里会被剥掉符号，tog[a-z]ther、v{ar,...}/m{inis,...} 靠这步。
+        if pathSequenceMention(command) { return true }
+        if parentDirMutationMention(command) { return true }
         if mentionPatternsMatch(togetherNormalized(command)) { return true }
         // 花括号逐支展开再认：tog{x,ether} 第一支拼不出、第二支拼得出。
         // 展开有上限：单组超过 16 支、变体超过 64 个、展开总长超过 16384，
@@ -993,6 +1329,10 @@ enum ShellCommandPolicy {
                 // 子 shell / 命令组开头：(cd shared、{ cd shared
                 let bare = trimmed.drop(while: { "({ \t".contains($0) })
                 let isCD = bare == "cd" || bare.hasPrefix("cd ") || bare.hasPrefix("cd\t")
+                    || bare == "pushd" || bare.hasPrefix("pushd ") || bare.hasPrefix("pushd\t")
+                    || bare == "popd" || bare.hasPrefix("popd ")
+                    || bare.hasPrefix("builtin cd") || bare.hasPrefix("command cd")
+                    || bare.hasPrefix("builtin pushd") || bare.hasPrefix("command pushd")
                 if !isCD, hasMutatingSemantics(segment),
                    hasExpansionConstruct(segment, cdSeen: cdSeen) {
                     return true
@@ -1012,7 +1352,10 @@ enum ShellCommandPolicy {
             if let eq = t.firstIndex(of: "="), !t.hasPrefix("$") {
                 t = String(t[t.index(after: eq)...])
             }
-            if t.contains("://") { continue }
+            if t.contains("://") || t.hasPrefix("~") { continue }
+            let headSegs = t.split(separator: "/", omittingEmptySubsequences: true).map(String.init)
+            if let first = headSegs.first,
+               first == "HOME" || first == "$HOME" || first == "${HOME}" { continue }
             let isGlob = t.contains("*") || t.contains("?")
             let hasConstruct = isGlob || t.contains("${") || t.contains("$(")
                 || t.contains("`") || t.contains("$") || firstBraceGroup(t) != nil
@@ -1020,7 +1363,12 @@ enum ShellCommandPolicy {
             // 绝对路径：落在 /var/minis 底下或挨着一起听地盘才问，
             // 指向别处（/tmp/to*）放行，cd 过也不例外。
             if t.hasPrefix("/") {
-                if t.hasPrefix("/var/minis/") || t == "/var/minis" || isNearShared(t) {
+                // 绝对路径只认锚在 /var/minis 底下的（含 v{ar,...} 头段），
+                // /tmp/shared/tog* 指向别处放行。
+                var budget = 1024
+                if headSegs.count >= 2,
+                   segmentCanMatch(headSegs[0], "var", budget: &budget),
+                   segmentCanMatch(headSegs[1], "minis", budget: &budget) {
                     return true
                 }
                 continue
@@ -1043,7 +1391,7 @@ enum ShellCommandPolicy {
         // 且挨着 shared/together/music（或在 /var/minis/shared 底下），
         // 展开后指向哪判定层看不见，同样先确认。
         let normalized = togetherNormalized(command)
-        guard hasMutatingSemantics(normalized) else { return nil }
+        guard hasMutatingSemantics(normalized) || hasMutatingSemantics(command) else { return nil }
         if mentionsTogetherData(command) || expansionNearSharedData(command) {
             return "删改一起听数据"
         }
