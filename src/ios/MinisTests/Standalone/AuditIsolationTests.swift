@@ -503,6 +503,135 @@ struct AuditIsolationTests {
         checkEq("变量展开超上限带删 → ask",
                 kind(ShellCommandPolicy.evaluate("A=" + String(repeating: "x", count: 4000) + "; B=" + String(repeating: "$A", count: 20) + "; rm $B/state.json")), .ask)
 
+        // [1163 审计] POSIX 类/点段折叠/花括号范围/extglob/命令位通配
+        checkEq("POSIX 类 tog[[:lower:]]ther 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/tog[[:lower:]]ther/state.json")), .ask)
+        checkEq("POSIX 类 sha[[:alpha:]]ed 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/sha[[:alpha:]]ed/together/state.json")), .ask)
+        checkEq("POSIX 类 tog[[:alpha:]]ther 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/tog[[:alpha:]]ther/state.json")), .ask)
+        checkEq("否定方括号 tog[!x]ther 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/tog[!x]ther/state.json")), .ask)
+        checkEq("否定方括号近 shared fail closed → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/tog[!e]ther/state.json")), .ask)
+        checkEq("未闭合方括号近 shared → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/tog[ether/state.json")), .ask)
+        checkEq("未闭合方括号在 /tmp 仍放行",
+                kind(ShellCommandPolicy.evaluate("rm /tmp/tog[ether/state.json")), .allow)
+        checkEq("点段 mv shared/../shared → ask",
+                kind(ShellCommandPolicy.evaluate("mv /var/minis/shared/../shared /tmp/x")), .ask)
+        checkEq("点段 find shared/.. -delete → ask",
+                kind(ShellCommandPolicy.evaluate("find /var/minis/shared/.. -delete")), .ask)
+        checkEq("点段 /tmp/../var 折回一起听删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /tmp/../var/minis/shared/../shared/together/state.json")), .ask)
+        checkEq("cd 后 ../minis/shared 挪 → ask",
+                kind(ShellCommandPolicy.evaluate("cd /var/minis && mv ../minis/shared /tmp/x")), .ask)
+        checkEq("相对 ../shared 挪 → ask",
+                kind(ShellCommandPolicy.evaluate("mv ../shared /tmp/x")), .ask)
+        checkEq("点段 find shared/. -delete → ask",
+                kind(ShellCommandPolicy.evaluate("find /var/minis/shared/. -delete")), .ask)
+        checkEq("点段 mv shared/.. → ask",
+                kind(ShellCommandPolicy.evaluate("mv /var/minis/shared/.. /tmp/x")), .ask)
+        checkEq("相对 find shared/. -delete → ask",
+                kind(ShellCommandPolicy.evaluate("find shared/. -delete")), .ask)
+        checkEq("rm -rf 父目录 shared → ask",
+                kind(ShellCommandPolicy.evaluate("rm -rf /var/minis/shared")), .ask)
+        checkEq("相对 mv shared 父目录 → ask",
+                kind(ShellCommandPolicy.evaluate("mv shared /tmp/x")), .ask)
+        checkEq("花括号范围 tog{e..e}ther 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/tog{e..e}ther/state.json")), .ask)
+        checkEq("花括号字母范围相对 musi{c..c} 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm musi{c..c}/a.mp3")), .ask)
+        checkEq("extglob @(e) 删 → ask",
+                kind(ShellCommandPolicy.evaluate("shopt -s extglob; rm /var/minis/shared/tog@(e)ther/state.json")), .ask)
+        checkEq("extglob !(x) 删 → ask",
+                kind(ShellCommandPolicy.evaluate("shopt -s extglob; rm /var/minis/shared/tog!(x)ther/state.json")), .ask)
+        checkEq("命令位通配 /bin/r? 删 → ask",
+                kind(ShellCommandPolicy.evaluate("/bin/r? /var/minis/shared/together/state.json")), .ask)
+        // [1163] 解释器内联 + 提及一律先问，不枚举方法名
+        checkEq("perl rename 一起听 → ask",
+                kind(ShellCommandPolicy.evaluate("perl -e 'rename(\"/var/minis/shared/together/state.json\",\"/tmp/x\")'")), .ask)
+        checkEq("lua os.remove 一起听 → ask",
+                kind(ShellCommandPolicy.evaluate("lua -e 'os.remove(\"/var/minis/shared/together/state.json\")'")), .ask)
+        checkEq("php rename 一起听 → ask",
+                kind(ShellCommandPolicy.evaluate("php -r 'rename(\"/var/minis/shared/together/state.json\",\"/tmp/x\");'")), .ask)
+        checkEq("php file_put_contents 一起听 → ask",
+                kind(ShellCommandPolicy.evaluate("php -r 'file_put_contents(\"/var/minis/shared/music/a.mp3\",\"x\");'")), .ask)
+        checkEq("python getattr 拼接 remove → ask",
+                kind(ShellCommandPolicy.evaluate("python3 -c \"import os; getattr(os,'rem'+'ove')('/var/minis/shared/together/state.json')\"")), .ask)
+        checkEq("python __import__ remove → ask",
+                kind(ShellCommandPolicy.evaluate("python3 -c \"__import__('os').remove('/var/minis/shared/together/state.json')\"")), .ask)
+        checkEq("python 拼接带空格 → ask",
+                kind(ShellCommandPolicy.evaluate("python3 -c \"import os; os.remove('/var/minis/sha' + 'red/together/state.json')\"")), .ask)
+        checkEq("deno 内联提及一起听 → ask",
+                kind(ShellCommandPolicy.evaluate("deno eval 'Deno.removeSync(\"/var/minis/shared/together/state.json\")'")), .ask)
+        checkEq("bun 内联提及一起听 → ask",
+                kind(ShellCommandPolicy.evaluate("bun -e 'require(\"fs\").unlinkSync(\"/var/minis/shared/music/a.mp3\")'")), .ask)
+        checkEq("tar -cf 写到一起听路径 → ask",
+                kind(ShellCommandPolicy.evaluate("tar -cf /var/minis/shared/together/backup.tar /tmp/x")), .ask)
+        checkEq("7z a 写到一起听路径 → ask",
+                kind(ShellCommandPolicy.evaluate("7z a /var/minis/shared/together/backup.7z /tmp/x")), .ask)
+        checkEq("scp 覆盖一起听路径 → ask",
+                kind(ShellCommandPolicy.evaluate("scp /tmp/x /var/minis/shared/together/state.json")), .ask)
+        checkEq("解释器无提及仍放行",
+                kind(ShellCommandPolicy.evaluate("perl -e 'print 1'")), .allow)
+        checkEq("python 内联无提及仍放行",
+                kind(ShellCommandPolicy.evaluate("python3 -c \"print(1)\"")), .allow)
+        // [1163] 花括号预算耗尽可能匹配段 fail closed
+        checkEq("花括号范围填充头段预算 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /v{a1..a5000,ar}/m{inis,b1}/s{hared,c1}/t{ogether,d1}/state.json")), .ask)
+        checkEq("花括号范围填充头段变体 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /v{a1..a5000,ar}/m{inis,b1}/shared/together/state.json")), .ask)
+        // [1163] 使用后重赋值：顺序感知展开
+        checkEq("拼命令名后重赋值 echo → ask",
+                kind(ShellCommandPolicy.evaluate("R=r; R+=m; $R /var/minis/shared/together/state.json; R=echo")), .ask)
+        checkEq("路径变量用后重赋值 /tmp → ask",
+                kind(ShellCommandPolicy.evaluate("P=/var/minis/shared/together; rm $P/state.json; P=/tmp")), .ask)
+        // [1163] 溢出 + 拼命令名 fail closed；溢出误问口径钉死
+        checkEq("超长输入后拼命令名删 → ask",
+                kind(ShellCommandPolicy.evaluate("echo " + String(repeating: "x", count: 70000) + "; R=r; R+=m; $R /var/minis/shared/together/state.json")), .ask)
+        checkEq("超长输入加 rm /tmp/x 钉死先问 → ask",
+                kind(ShellCommandPolicy.evaluate("echo " + String(repeating: "x", count: 70000) + "; rm /tmp/x")), .ask)
+        checkEq("超长只读不崩仍放行",
+                kind(ShellCommandPolicy.evaluate("echo " + String(repeating: "x", count: 70000))), .allow)
+        checkEq("变量超 64 个加拼命令名 → ask",
+                kind(ShellCommandPolicy.evaluate((0...70).map { "V\($0)=x" }.joined(separator: "; ") + "; R=r; R+=m; $R /var/minis/shared/together/state.json")), .ask)
+        checkEq("单值超 8192 加拼命令名 → ask",
+                kind(ShellCommandPolicy.evaluate("A=" + String(repeating: "x", count: 9000) + "; R=r; R+=m; $R /var/minis/shared/together/state.json")), .ask)
+        // [1163] 放大封顶在构造中：重复引用/替换输出/模式长都不造巨大串
+        checkEq("重复引用大变量只读不崩 → allow",
+                kind(ShellCommandPolicy.evaluate("A=" + String(repeating: "x", count: 8192) + "; echo " + String(repeating: "$A ", count: 3000))), .allow)
+        checkEq("替换输出超长只读不崩 → allow",
+                kind(ShellCommandPolicy.evaluate("B=x; echo ${B//x/" + String(repeating: "a", count: 50000) + "}")), .allow)
+        checkEq("去头模式超长只读不崩 → allow",
+                kind(ShellCommandPolicy.evaluate("B=shared; echo ${B#" + String(repeating: "*a", count: 15000) + "}")), .allow)
+        // [1163] 参数展开相对形：算术偏移/间接/数组
+        checkEq("算术偏移 ${B:1-0} 相对删 → ask",
+                kind(ShellCommandPolicy.evaluate("B=xtogether; rm ${B:1-0}/state.json")), .ask)
+        checkEq("间接展开 ${!B} 相对删 → ask",
+                kind(ShellCommandPolicy.evaluate("T=tog; T+=ether; B=T; rm ${!B}/state.json")), .ask)
+        checkEq("数组下标拼名相对删 → ask",
+                kind(ShellCommandPolicy.evaluate("A=(tog ether); rm ${A[0]}${A[1]}/state.json")), .ask)
+        // [1163] popd / command pushd / tab
+        checkEq("pushd 后 popd 再通配删 → ask",
+                kind(ShellCommandPolicy.evaluate("pushd shared && popd && rm t*/state.json")), .ask)
+        checkEq("command pushd 后通配删 → ask",
+                kind(ShellCommandPolicy.evaluate("command pushd shared && rm t*/state.json")), .ask)
+        checkEq("popd 带 tab 后通配删 → ask",
+                kind(ShellCommandPolicy.evaluate("pushd shared; popd\t; rm t*/state.json")), .ask)
+        // [1163] 性能形：未闭合方括号/嵌套花括号跑完且判定钉死
+        checkEq("成串未闭合方括号只读不卡 → allow",
+                kind(ShellCommandPolicy.evaluate("echo " + String(repeating: "[", count: 30000))), .allow)
+        checkEq("嵌套花括号在 /tmp 不卡仍放行",
+                kind(ShellCommandPolicy.evaluate("rm /tmp/" + String(repeating: "{a,", count: 2000) + "x" + String(repeating: "}", count: 2000))), .allow)
+        checkEq("嵌套花括号近 shared fail closed → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/" + String(repeating: "{a,", count: 2000) + "x" + String(repeating: "}", count: 2000))), .ask)
+        // [1163] 不误伤口径复钉
+        checkEq("rm shared 下普通文件仍放行",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/notes.txt")), .allow)
+        checkEq("find -name 列一起听仍放行",
+                kind(ShellCommandPolicy.evaluate("find /var/minis/shared/together -name '*.lrc'")), .allow)
+
         checkEq("普通命令仍放行", kind(ShellCommandPolicy.evaluate("echo done")), .allow)
         // [一起听全修 12-20] 列目录被拦的误报：通配符列名单不是读密钥
         checkEq("ls 通配列目录仍放行", kind(ShellCommandPolicy.evaluate("ls /var/minis/shared/together/*")), .allow)
