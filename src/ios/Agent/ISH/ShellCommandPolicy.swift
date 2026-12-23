@@ -696,6 +696,16 @@ enum ShellCommandPolicy {
                 }
             }
         }
+        // 命令替换拼名：$(echo tog)ether / `echo tog`ether / $(printf tog)
+        for pattern in [#"\$\(\s*(?:echo|printf)\s+([^)\s]+)\s*\)"#, #"`\s*(?:echo|printf)\s+([^`\s]+)\s*`"#] {
+            if let re = try? NSRegularExpression(pattern: pattern) {
+                s = re.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "$1")
+            }
+        }
+        // 变量默认值拼名：${A:-tog}ether / ${A-tog} / ${A:=tog} / ${A:+tog}
+        if let re = try? NSRegularExpression(pattern: #"\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=+]([^}]*)\}"#) {
+            s = re.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "$1")
+        }
         // 简单变量赋值展开：NAME=value（值不带空白），$NAME / ${NAME} 代回，
         // 迭代几轮认 A=tog B=$Aether 这类链式拼名。
         var vars: [String: String] = [:]
@@ -716,14 +726,24 @@ enum ShellCommandPolicy {
             }
             if !changed { break }
         }
-        // 花括号展开取第一支：tog{ether,x} 先拼回 together，再剥符号
-        if let re = try? NSRegularExpression(pattern: #"\{([^,}]*)[,}][^}]*\}"#) {
-            s = re.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "$1")
-        }
+        // 花括号展开全部支：tog{x,ether} 两支都拼出来逐支认，空格拼接
+        s = Self.braceExpanded(s)
         for ch in ["\\", "'", "\"", "`", "{", "}", "[", "]", ",", "$"] {
             s = s.replacingOccurrences(of: ch, with: "")
         }
         return s
+    }
+
+    /// 花括号全支展开（上限 16 支防爆炸），支间空格拼接供提及判定逐支认。
+    static func braceExpanded(_ s: String) -> String {
+        guard let open = s.firstIndex(of: "{"),
+              let close = s[open...].firstIndex(of: "}") else { return s }
+        let inner = s[s.index(after: open)..<close]
+        guard inner.contains(",") else { return s }
+        let pre = String(s[..<open]), post = String(s[s.index(after: close)...])
+        let branches = inner.split(separator: ",", omittingEmptySubsequences: false)
+            .prefix(16).map { pre + $0 + post }
+        return branches.map { braceExpanded($0) }.joined(separator: " ")
     }
 
     /// 命令里提没提一起听/曲库数据（拼名、通配都算）。会话放行判定也用它：
@@ -738,7 +758,24 @@ enum ShellCommandPolicy {
             #"(t\?gether|to\?ether|tog\?ther|toge\?her|toget\?er|togeth\?r|togethe\?|m\?sic|mu\?ic|mus\?c|musi\?)"#,
             #"(together|music)[?*]"#,
         ]
-        return mentions.contains { firstMatch([$0], in: normalized) != nil }
+        if mentions.contains(where: { firstMatch([$0], in: normalized) != nil }) { return true }
+        // 通配拼名：to*ether / t*her / musi* 这类，字面字母是
+        // together/music 的子序列且带 ?/*，就能匹配到真目录。
+        let segments = normalized.split(whereSeparator: { " /;|&'\"()=<>".contains($0) })
+        for seg in segments where seg.contains("*") || seg.contains("?") {
+            let letters = seg.filter { $0.isLetter }
+            guard letters.count >= 2 else { continue }
+            for target in ["together", "music"] {
+                var rest = Substring(target)
+                var ok = true
+                for ch in letters {
+                    guard let idx = rest.firstIndex(of: ch) else { ok = false; break }
+                    rest = rest[rest.index(after: idx)...]
+                }
+                if ok { return true }
+            }
+        }
+        return false
     }
 
     private static func togetherDataMutationHit(in command: String) -> String? {
@@ -767,7 +804,9 @@ enum ShellCommandPolicy {
             // 转码/压缩输出：ffmpeg 总写输出文件，gzip/bzip2/xz 压完删原文件
             #"\b(ffmpeg|gzip|gunzip|bzip2|bunzip2|xz|unxz|zip)\b"#,
             // 脚本里写/删/改名/复制
-            #"\b(python3?|node|ruby|php)\b.*(write|open\s*\(|writeFile|os\.(remove|unlink|rename|replace|rmdir)|shutil\.(rmtree|copy|copy2|copyfile|move|copymode|copystat)|\.(unlink|rename|replace)\s*\(|rmSync|unlinkSync|renameSync|copyFile|cpSync|FileUtils\.(mv|cp|rm)|File\.(delete|write|rename))"#,
+            #"\b(python3?|node|ruby|php)\b.*(write|open\s*\(|writeFile|os\.(remove|unlink|rename|replace|rmdir)|shutil\.(rmtree|copy|copy2|copyfile|move|copymode|copystat|unpack_archive)|\.(unlink|rename|replace)\s*\(|rmSync|unlinkSync|renameSync|copyFile|cpSync|FileUtils\.(mv|cp|rm)|File\.(delete|write|rename))"#,
+            // 脚本解压覆盖：zipfile/tarfile extractall、unpack_archive
+            #"\b(extractall|unpack_archive)\b"#,
             #"\bchmod\b"#,
             #"\bchown\b"#,
         ]
