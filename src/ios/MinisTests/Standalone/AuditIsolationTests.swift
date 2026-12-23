@@ -763,6 +763,31 @@ struct AuditIsolationTests {
         checkEq("解码喂 shell 先问", kind(ShellCommandPolicy.evaluate("echo cm0= | base64 -d | sh")), .ask)
         checkEq("动态动词删相对先问", kind(ShellCommandPolicy.evaluate("$(echo rm) state.json")), .ask)
         checkEq("动态动词删 /tmp 放行", kind(ShellCommandPolicy.evaluate("$(echo rm) /tmp/x")), .allow)
+        // [1171] 只读/平凡/动态动词放行不能开新口子
+        checkEq("git -C 一起听 status --porcelain 只读放行",
+                kind(ShellCommandPolicy.evaluate("git -C /var/minis/shared/together status --porcelain")), .allow)
+        checkEq("git --git-dir 一起听 status 只读放行",
+                kind(ShellCommandPolicy.evaluate("git --git-dir=/var/minis/shared/together/.git status")), .allow)
+        checkEq("git -C 一起听带 -c 配置钩子 status → ask",
+                kind(ShellCommandPolicy.evaluate("git -C /var/minis/shared/together -c core.pager=cat status")), .ask)
+        checkEq("git -C 一起听 log --output 落盘 → ask",
+                kind(ShellCommandPolicy.evaluate("git -C /var/minis/shared/together log --output=/var/minis/shared/together/x.txt")), .ask)
+        checkEq("git -C 一起听 branch -D 删分支 → ask",
+                kind(ShellCommandPolicy.evaluate("git -C /var/minis/shared/together branch -D feature")), .ask)
+        checkEq("git -C 一起听 checkout 写工作区 → ask",
+                kind(ShellCommandPolicy.evaluate("git -C /var/minis/shared/together checkout -- state.json")), .ask)
+        checkEq("node -p 拼接一起听路径 → ask",
+                kind(ShellCommandPolicy.evaluate("node -p \"require('fs').unlinkSync('/var/minis/shared/tog'+'ether/state.json')\"")), .ask)
+        checkEq("lua heredoc 写 /tmp 仍先问",
+                kind(ShellCommandPolicy.evaluate("lua - <<EOF\nos.remove('/tmp/x')\nEOF")), .ask)
+        checkEq("python 平凡打印后藏删文件 → ask",
+                kind(ShellCommandPolicy.evaluate("python3 -c \"print(1); os.remove('/tmp/x')\"")), .ask)
+        checkEq("动态动词 .. 逃逸回共享 → ask",
+                kind(ShellCommandPolicy.evaluate("$(echo rm) /tmp/../var/minis/shared/together/state.json")), .ask)
+        checkEq("动态动词构造里藏一起听目标 → ask",
+                kind(ShellCommandPolicy.evaluate("$(echo rm /var/minis/shared/together/state.json) /tmp/x")), .ask)
+        checkEq("动态动词第二个目标在共享 → ask",
+                kind(ShellCommandPolicy.evaluate("$(echo rm) /tmp/x /var/minis/shared/together/state.json")), .ask)
         checkEq("重定向动态目标先问", kind(ShellCommandPolicy.evaluate("echo hi > $OUT")), .ask)
         checkEq("重定向 /tmp 放行", kind(ShellCommandPolicy.evaluate("echo hi > /tmp/x")), .allow)
         checkEq("cp 变量源先问", kind(ShellCommandPolicy.evaluate("cp $SRC /tmp/x")), .ask)
