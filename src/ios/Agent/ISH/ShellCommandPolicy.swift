@@ -756,26 +756,41 @@ enum ShellCommandPolicy {
         let mentions: [String] = [
             togetherDataPaths,
             #"(^|[\s'"/=;|&])(together|music)(/|\s|;|&|'|"|`|\)|\]|\}|,|:|$)"#,
-            #"(tog|mus)[a-z]*\*"#,
-            // 通配单字：t?gether / to?ether / … / musi? 任一位置被 ? 顶掉
-            #"(t\?gether|to\?ether|tog\?ther|toge\?her|toget\?er|togeth\?r|togethe\?|m\?sic|mu\?ic|mus\?c|musi\?)"#,
-            #"(together|music)[?*]"#,
         ]
         if mentions.contains(where: { firstMatch([$0], in: normalized) != nil }) { return true }
-        // 通配拼名：to*ether / t*her / musi* 这类，字面字母是
-        // together/music 的子序列且带 ?/*，就能匹配到真目录。
-        let segments = normalized.split(whereSeparator: { " /;|&'\"()=<>".contains($0) })
-        for seg in segments where seg.contains("*") || seg.contains("?") {
-            let letters = seg.filter { $0.isLetter }
-            guard letters.count >= 2 else { continue }
-            for target in ["together", "music"] {
-                var rest = Substring(target)
-                var ok = true
-                for ch in letters {
-                    guard let idx = rest.firstIndex(of: ch) else { ok = false; break }
-                    rest = rest[rest.index(after: idx)...]
+        // 通配拼名：tog* / to*ether / t*her / musi* / t?gether 这类，
+        // 字面字母是 together/music 的子序列且带 ?/*，就能匹配到真目录。
+        // 但要看位置：挨着 shared/minis、或相对路径（当前目录不明，
+        // 可能已 cd 进 shared）才算提到；绝对路径指向别处
+        // （rm /tmp/to*、rm /tmp/tog*）不误伤。
+        let tokens = normalized.split(whereSeparator: { " \t;|&'\"()<>".contains($0) })
+        for rawToken in tokens where rawToken.contains("*") || rawToken.contains("?") {
+            var token = String(rawToken)
+            if token.contains("://") { continue }
+            // NAME=/tmp/to*、--output=/tmp/to*：等号后面才是路径
+            if let eq = token.firstIndex(of: "=") {
+                token = String(token[token.index(after: eq)...])
+            }
+            let parts = token.split(separator: "/", omittingEmptySubsequences: false)
+            for (idx, seg) in parts.enumerated()
+            where seg.contains("*") || seg.contains("?") {
+                let letters = seg.filter { $0.isLetter }
+                guard letters.count >= 2 else { continue }
+                let preceding = parts[..<idx].map(String.init)
+                let nearData = preceding.contains {
+                    ["shared", "minis", "together", "music"].contains($0)
                 }
-                if ok { return true }
+                // 绝对路径（以 / 开头）且前面没有一起听地盘 → 指向别处
+                if token.hasPrefix("/") && !nearData { continue }
+                for target in ["together", "music"] {
+                    var rest = Substring(target)
+                    var ok = true
+                    for ch in letters {
+                        guard let pos = rest.firstIndex(of: ch) else { ok = false; break }
+                        rest = rest[rest.index(after: pos)...]
+                    }
+                    if ok { return true }
+                }
             }
         }
         return false
