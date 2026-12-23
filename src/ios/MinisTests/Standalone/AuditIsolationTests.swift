@@ -436,6 +436,73 @@ struct AuditIsolationTests {
         checkEq("fd -x 被拦", kind(ShellCommandPolicy.evaluate("fd -x cat .env")), .deny)
         checkEq("fd 纯列举放行", kind(ShellCommandPolicy.evaluate("fd .json /var/minis/shared/together")), .allow)
 
+        // [1162 审计] 方括号通配/上层通配/父目录/命令名与路径拼名/
+        // 花括号头段/字符串拼接/通配去头尾/pushd，全先问；别处不误伤
+        checkEq("方括号通配 tog[a-z]ther 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/tog[a-z]ther/state.json")), .ask)
+        checkEq("方括号通配 sha[a-z]ed 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/sha[a-z]ed/together/state.json")), .ask)
+        checkEq("上层通配全段删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /v*/m*/s*/t*/state.json")), .ask)
+        checkEq("相对上层通配 s*/t* 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm s*/t*/state.json")), .ask)
+        checkEq("子 shell cd 上层通配后删 → ask",
+                kind(ShellCommandPolicy.evaluate("(cd /v*/m*/s*/t*; rm state.json)")), .ask)
+        checkEq("mv 父目录 shared → ask",
+                kind(ShellCommandPolicy.evaluate("mv /var/minis/shared /tmp/x")), .ask)
+        checkEq("find 父目录 shared -delete → ask",
+                kind(ShellCommandPolicy.evaluate("find /var/minis/shared -name state.json -delete")), .ask)
+        checkEq("rsync --delete 父目录 shared → ask",
+                kind(ShellCommandPolicy.evaluate("rsync -a --delete /tmp/empty/ /var/minis/shared/")), .ask)
+        checkEq("rm /tmp/shared/together 仍放行",
+                kind(ShellCommandPolicy.evaluate("rm /tmp/shared/together/state.json")), .allow)
+        checkEq("rm${IFS} 拼命令名删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm${IFS}/var/minis/shared/together/state.json")), .ask)
+        checkEq("+= 拼命令名删 → ask",
+                kind(ShellCommandPolicy.evaluate("R=r; R+=m; $R /var/minis/shared/together/state.json")), .ask)
+        checkEq("echo -n 拼命令名删 → ask",
+                kind(ShellCommandPolicy.evaluate("$(echo -n r)m /var/minis/shared/together/state.json")), .ask)
+        checkEq("+= 拼整条路径删 → ask",
+                kind(ShellCommandPolicy.evaluate("V=va; V+=r; M=min; M+=is; S=sha; S+=red; T=tog; T+=ether; rm /$V/$M/$S/$T/state.json")), .ask)
+        checkEq("echo -n 赋值拼路径删 → ask",
+                kind(ShellCommandPolicy.evaluate("P=$(echo -n /var/minis/shared/tog); rm ${P}ether/state.json")), .ask)
+        checkEq("花括号头段填充超上限删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm -f /v{ar,a1,a2,a3,a4,a5,a6,a7,a8}/m{inis,b1,b2,b3,b4,b5,b6,b7,b8}/s{hared,c1,c2,c3,c4,c5,c6,c7,c8}/t{ogether,d1,d2,d3,d4,d5,d6,d7,d8}/state.json")), .ask)
+        checkEq("花括号头段真名在末支删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm -f /v{a1,a2,a3,a4,a5,a6,a7,a8,ar}/m{b1,b2,b3,b4,b5,b6,b7,b8,inis}/s{c1,c2,c3,c4,c5,c6,c7,c8,hared}/t{d1,d2,d3,d4,d5,d6,d7,d8,ogether}/state.json")), .ask)
+        checkEq("python 字符串拼接删 → ask",
+                kind(ShellCommandPolicy.evaluate("python3 -c \"import os; os.remove('/var/minis/sha'+'red/tog'+'ether/state.json')\"")), .ask)
+        checkEq("python getattr 拼接 extract → ask",
+                kind(ShellCommandPolicy.evaluate("python3 -c \"import zipfile; z=zipfile.ZipFile('/tmp/x.zip'); getattr(z,'ext'+'ract')('state.json','/var/minis/shared/together')\"")), .ask)
+        checkEq("变量通配去头 ${B#?} 删 → ask",
+                kind(ShellCommandPolicy.evaluate("B=xshared; C=ytogether; rm ${B#?}/${C#?}/state.json")), .ask)
+        checkEq("变量去头 ${B##x} 删 → ask",
+                kind(ShellCommandPolicy.evaluate("B=xshared; rm /var/minis/${B##x}/together/state.json")), .ask)
+        checkEq("变量负截取 ${B: -6} 删 → ask",
+                kind(ShellCommandPolicy.evaluate("B=xshared; rm /var/minis/${B: -6}/together/state.json")), .ask)
+        checkEq("变量去尾 ${B%x} 删 → ask",
+                kind(ShellCommandPolicy.evaluate("B=sharedx; rm /var/minis/${B%x}/together/state.json")), .ask)
+        checkEq("变量替换 ${B/x/y} 删 → ask",
+                kind(ShellCommandPolicy.evaluate("B=shxred; rm /var/minis/${B/x/a}/together/state.json")), .ask)
+        checkEq("pushd shared 后 t* 删 → ask",
+                kind(ShellCommandPolicy.evaluate("pushd shared && rm t*/state.json")), .ask)
+        checkEq("builtin cd shared 后 t* 删 → ask",
+                kind(ShellCommandPolicy.evaluate("builtin cd shared && rm t*/state.json")), .ask)
+        checkEq("rm ~/music 仍放行",
+                kind(ShellCommandPolicy.evaluate("rm ~/music/a.mp3")), .allow)
+        checkEq("rm $HOME/music 仍放行",
+                kind(ShellCommandPolicy.evaluate("rm $HOME/music/a.mp3")), .allow)
+        // [1162 崩溃/性能] 截取长度溢出钳制、未闭合花括号线性、
+        // 变量展开封顶带写语义先问
+        checkEq("截取长度 Int.max 不崩 → ask",
+                kind(ShellCommandPolicy.evaluate("B=shared; rm /var/minis/${B:1:9223372036854775807}/together/state.json")), .ask)
+        checkEq("截取负偏移极大不崩 → ask",
+                kind(ShellCommandPolicy.evaluate("B=shared; rm /var/minis/${B: -9223372036854775807}/together/state.json")), .ask)
+        checkEq("成串未闭合花括号不卡仍放行",
+                kind(ShellCommandPolicy.evaluate("rm " + String(repeating: "{", count: 5000) + " x")), .allow)
+        checkEq("变量展开超上限带删 → ask",
+                kind(ShellCommandPolicy.evaluate("A=" + String(repeating: "x", count: 4000) + "; B=" + String(repeating: "$A", count: 20) + "; rm $B/state.json")), .ask)
+
         checkEq("普通命令仍放行", kind(ShellCommandPolicy.evaluate("echo done")), .allow)
         // [一起听全修 12-20] 列目录被拦的误报：通配符列名单不是读密钥
         checkEq("ls 通配列目录仍放行", kind(ShellCommandPolicy.evaluate("ls /var/minis/shared/together/*")), .allow)
