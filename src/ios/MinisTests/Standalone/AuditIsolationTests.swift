@@ -292,6 +292,33 @@ struct AuditIsolationTests {
                 kind(ShellCommandPolicy.evaluate("python3 -c \"import shutil; shutil.copy('/tmp/x','/var/minis/shared/music/a.mp3')\"")), .ask)
         checkEq("python shutil.move → ask",
                 kind(ShellCommandPolicy.evaluate("python3 -c \"import shutil; shutil.move('/var/minis/shared/music/a.mp3','/tmp/a.mp3')\"")), .ask)
+        // [审计三轮] 花括号第二支/通配拼名/变量默认值/命令替换/脚本解压
+        checkEq("花括号第二支拼名删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/tog{x,ether}/state.json")), .ask)
+        checkEq("通配 to*ether 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/to*ether/state.json")), .ask)
+        checkEq("通配 t*her 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/t*her/state.json")), .ask)
+        checkEq("通配 musi* 删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/musi*/a.mp3")), .ask)
+        checkEq("变量默认值拼名删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/${A:-tog}ether/state.json")), .ask)
+        checkEq("变量默认值短形删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/${A-tog}ether/state.json")), .ask)
+        checkEq("命令替换拼名删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/$(echo tog)ether/state.json")), .ask)
+        checkEq("反引号拼名删 → ask",
+                kind(ShellCommandPolicy.evaluate("rm /var/minis/shared/`echo tog`ether/state.json")), .ask)
+        checkEq("python zipfile 解压覆盖 → ask",
+                kind(ShellCommandPolicy.evaluate("python3 -c \"import zipfile; zipfile.ZipFile('/tmp/x.zip').extractall('/var/minis/shared/together')\"")), .ask)
+        checkEq("python tarfile 解压覆盖 → ask",
+                kind(ShellCommandPolicy.evaluate("python3 -c \"import tarfile; tarfile.open('/tmp/x.tar').extractall('/var/minis/shared/music')\"")), .ask)
+        checkEq("python unpack_archive 覆盖 → ask",
+                kind(ShellCommandPolicy.evaluate("python3 -c \"import shutil; shutil.unpack_archive('/tmp/x.zip','/var/minis/shared/together')\"")), .ask)
+        checkEq("只读通配拼名仍放行",
+                kind(ShellCommandPolicy.evaluate("ls /var/minis/shared/to*ether/")), .allow)
+        checkEq("只读命令替换拼名仍放行",
+                kind(ShellCommandPolicy.evaluate("cat /var/minis/shared/$(echo tog)ether/state.json")), .allow)
         checkEq("tar 只列目录仍放行",
                 kind(ShellCommandPolicy.evaluate("tar -tf /var/minis/shared/together/backup.tar")), .allow)
         checkEq("只读一起听数据仍放行",
