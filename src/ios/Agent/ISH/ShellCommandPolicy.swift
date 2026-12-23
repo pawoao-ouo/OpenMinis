@@ -2270,6 +2270,290 @@ enum ShellCommandPolicy {
                 || interpreterInline(command)) {
             return "删改一起听数据"
         }
+        // Fail-closed 白名单层：证明不了目标在共享外就先问
+        if let hit = failClosedHit(in: command) { return hit }
+        return nil
+    }
+
+// MARK: - Fail-closed 白名单层（学 Claude Code/Codex/Continue 的口径）
+    //
+    // 不再逐个堵拼法。自动放行只有两种能证明的形态：
+    //   1. 只读动词白名单（ls/cat/grep/find 列举/git status…），且没有写重定向；
+    //   2. 写命令的每个目标都是字面路径，且能证明落在共享目录外
+    //      （/tmp、workspace、offloads、$HOME 下，或无 cd 的相对字面名）。
+    // 变量/替换/通配/花括号/解码/解释器内联/cd 后相对路径/未知动词带动态目标，
+    // 只要证明不了目标在共享外，就先问。通配和花括号若字面前缀已是共享外的
+    // 绝对目录，展开跨不过 `/`，算能证明；`$` 展开能拼出 `../`，不算。
+    private static let readOnlyVerbs: Set<String> = [
+        "ls", "cat", "head", "tail", "grep", "egrep", "fgrep", "rg", "wc",
+        "sort", "uniq", "cut", "tr", "pwd", "echo", "printf", "test", "[",
+        "stat", "file", "du", "df", "which", "type", "date", "whoami",
+        "hostname", "uname", "env", "printenv", "basename", "dirname",
+        "realpath", "readlink", "md5sum", "sha256sum", "shasum", "xxd",
+        "od", "strings", "jq", "yq", "diff", "cmp", "comm", "column",
+        "true", "false", "sleep", "seq", "yes", "tac", "rev", "fold",
+        "expand", "nl", "paste", "join", "look", "id", "groups", "ps",
+        "top", "free", "uptime", "history", "alias", "declare", "local",
+        "export", "readonly", "shift", "set", "shopt", "umask", "jobs",
+        "fg", "bg", "wait", "kill", "trap", "return", "break", "continue",
+        "exit", "exec", "command", "builtin", "hash", "help", "man",
+        "info", "apropos", "whatis", "less", "more", "most", "bat",
+        "tree", "exa", "eza", "fd", "locate", "whereis", "getconf",
+        "locale", "tty", "stty", "tput", "clear", "reset", "cal", "bc",
+        "expr", "factor", "printf", "test",
+    ]
+    private static let mutatingVerbs: Set<String> = [
+        "rm", "rmdir", "mv", "cp", "dd", "install", "ln", "truncate",
+        "tee", "shred", "unlink", "touch", "mkdir", "rsync", "scp",
+        "sftp", "patch", "chmod", "chown", "chgrp", "curl", "wget",
+        "tar", "unzip", "zip", "7z", "ditto", "cpio", "ffmpeg", "gzip",
+        "gunzip", "bzip2", "bunzip2", "xz", "unxz", "sed", "perl",
+        "awk", "gawk", "mawk", "find", "xargs", "git", "openssl",
+        "base64", "base32", "xxd", "split", "csplit", "dd", "mkfifo",
+        "mknod", "rename", "link", "symlink", "fallocate", " fallocate",
+    ]
+    private static let interpreterVerbs: Set<String> = [
+        "python", "python3", "node", "nodejs", "ruby", "perl", "php",
+        "lua", "deno", "bun", "osascript", "sh", "bash", "zsh", "dash",
+        "ksh", "fish", "pwsh", "powershell",
+    ]
+
+    /// token 是不是动态构造（展开后才知道真值）。
+    private static func hasDynamicConstruct(_ t: String) -> Bool {
+        t.contains("$") || t.contains("`") || t.contains("<(")
+            || t.contains(">(") || t.contains("*") || t.contains("?")
+            || t.contains("[") || t.contains("{") || t.contains("~")
+            || t.contains("\\")
+    }
+
+    /// 动态 token 能不能证明落在共享外：字面前缀是共享外的绝对目录，
+    /// 且动态部分只是通配/花括号（跨不过 `/`），或 $HOME/~/ 开头。
+    private static func dynamicProvenOutside(_ t: String) -> Bool {
+        if t.hasPrefix("$HOME/") || t.hasPrefix("~/") || t == "~" {
+            let rest = t.dropFirst(t.hasPrefix("$HOME/") ? 6 : 2)
+            return !rest.contains("$") && !rest.contains("`")
+                && !rest.split(separator: "/").contains("..")
+        }
+        let safePrefixes = ["/tmp/", "/var/tmp/", "/var/minis/workspace/",
+                            "/var/minis/offloads/", "/dev/null"]
+        guard safePrefixes.contains(where: { t.hasPrefix($0) }) else { return false }
+        // $ 与反引号能拼出 ../ 逃逸，不算证明；通配/花括号跨不过 /
+        return !t.contains("$") && !t.contains("`") && !t.contains("<(")
+            && !t.split(separator: "/").contains("..")
+    }
+
+    /// 字面路径能不能证明在共享外。
+    private static func literalProvenOutside(_ t: String, cdSeen: Bool) -> Bool {
+        if t.hasPrefix("/") {
+            if t == "/var/minis/shared" || t.hasPrefix("/var/minis/shared/")
+                || t == "/var/minis" { return false }
+            return !t.split(separator: "/").contains("..")
+        }
+        // 相对字面名：没 cd 过就落在默认工作区；带 .. 或指向
+        // together/music/shared 段就证明不了。
+        if cdSeen { return false }
+        let segs = t.split(separator: "/").map(String.init)
+        if segs.contains("..") { return false }
+        if segs.contains(where: { ["together", "music", "shared", "minis"].contains($0) }) {
+            return false
+        }
+        return true
+    }
+
+    private static func failClosedHit(in command: String) -> String? {
+        // 按 ; && || | & 切段（管道每段单独判，数据流写重定向在段内看）
+        var segments: [String] = []
+        var cur = ""
+        var i = command.startIndex
+        while i < command.endIndex {
+            let ch = command[i]
+            let next = command.index(after: i)
+            if ch == ";" || ch == "|" || ch == "&" || ch == "\n" {
+                segments.append(cur); cur = ""
+                if next < command.endIndex, command[next] == ch {
+                    i = command.index(after: next)
+                } else { i = next }
+                continue
+            }
+            cur.append(ch); i = next
+        }
+        segments.append(cur)
+
+        var cdSeen = false
+        for rawSeg in segments {
+            let seg = rawSeg.trimmingCharacters(in: .whitespaces)
+            guard !seg.isEmpty else { continue }
+            var tokens = seg.split(separator: " ").map(String.init)
+            // 去掉段首括号/花括号/取反
+            while let f = tokens.first, ["(", "{", "!", "time", "nohup", "nice"].contains(f) {
+                tokens.removeFirst()
+            }
+            guard !tokens.isEmpty else { continue }
+            // 纯赋值段不执行东西
+            if tokens.allSatisfy({ $0.contains("=") && !$0.hasPrefix("-")
+                && $0.first?.isLetter == true }) { continue }
+            // 跳过赋值前缀与 sudo/command/builtin/env 包装
+            var idx = 0
+            while idx < tokens.count {
+                let t = tokens[idx]
+                if t.contains("="), t.first?.isLetter == true, !t.hasPrefix("/") { idx += 1; continue }
+                if ["sudo", "command", "builtin", "env", "xargs"].contains(t) { idx += 1; continue }
+                break
+            }
+            guard idx < tokens.count else { continue }
+            let verbToken = tokens[idx]
+            let verb = (verbToken as NSString).lastPathComponent.lowercased()
+            let args = Array(tokens.dropFirst(idx + 1))
+
+            if ["cd", "pushd", "popd", "chdir"].contains(verb) {
+                // cd 到共享外的字面绝对目录，后续相对路径仍可证明
+                if let dest = args.first(where: { !$0.hasPrefix("-") }),
+                   dest.hasPrefix("/"), !dest.hasPrefix("/var/minis/shared"),
+                   !dest.split(separator: "/").contains(".."),
+                   !hasDynamicConstruct(dest) {
+                    cdSeen = false
+                } else {
+                    cdSeen = true
+                }
+                continue
+            }
+
+            let hasWriteRedirect = seg.contains(">") && !seg.contains(">/dev/null")
+                && !seg.contains("> /dev/null") && !seg.contains("2>/dev/null")
+                && !seg.contains("2> /dev/null")
+            // 只读白名单：无写重定向、无 find 删除/执行、sed 无原地写
+            if readOnlyVerbs.contains(verb), !hasWriteRedirect,
+               !hasDynamicConstruct(verbToken) {
+                if verb == "find" || verb == "fd" { /* find 不在只读表，走下面 */ }
+                continue
+            }
+            if verb == "git", !hasWriteRedirect {
+                let sub = args.first(where: { !$0.hasPrefix("-") }) ?? ""
+                if ["status", "log", "diff", "show", "branch", "remote",
+                    "rev-parse", "ls-files", "describe", "tag"].contains(sub) {
+                    continue
+                }
+            }
+            if verb == "tar", args.contains(where: { $0.contains("t") && $0.hasPrefix("-") }),
+               !hasWriteRedirect { continue }
+            if verb == "find" || verb == "fd" {
+                let destructive = args.contains(where: {
+                    ["-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint",
+                     "-fprintf", "-fls", "-x", "-X", "--exec", "--exec-batch"].contains($0)
+                })
+                if !destructive, !hasWriteRedirect { continue }
+            }
+            if verb == "sed", !hasWriteRedirect,
+               !args.contains(where: { $0 == "-i" || $0.hasPrefix("-i") || $0 == "--in-place" }) {
+                // sed 只打印；带 w/e 写命令的已有写语义层处理，这里再查一遍
+                if firstMatch([#"(?:^|\s)(?:[0-9]+(?:,[0-9]+)?|\$)?[we]\s+\S"#], in: seg) == nil {
+                    continue
+                }
+            }
+
+            // 解释器：内联代码/stdin 脚本证明不了就先问；
+            // 纯打印/算术的平凡代码放行，跑字面脚本文件且目标在共享外放行。
+            if interpreterVerbs.contains(verb) {
+                let inlineFlags = ["-c", "-e", "-p", "--eval", "-"]
+                let isInline = args.contains(where: { inlineFlags.contains($0) })
+                    || seg.contains("<<")
+                    || args.contains(where: { $0.hasPrefix("-") && $0.contains("i")
+                        && ["perl", "ruby"].contains(verb) })
+                if isInline {
+                    let code = args.filter { !inlineFlags.contains($0) }
+                        .joined(separator: " ")
+                    let trivial = firstMatch(
+                        [#"^(print|console\.log|echo|printf)\b[^;|&]*$"#], in: code) != nil
+                        && !code.contains("/") && !code.contains("import")
+                        && !code.contains("require") && !code.contains("os.")
+                        && !code.contains("sys") && !code.contains("open")
+                    if trivial { continue }
+                    // 内联代码里出现文件/进程/路径痕迹就先问；
+                    // 完全没有痕迹的纯计算也放行（print(1) 这类已由 trivial 覆盖，
+                    // 其余无痕迹代码按未知处理先问，fail closed）
+                    return "删改一起听数据"
+                }
+                // 跑脚本文件：脚本路径动态或在共享内就先问
+                if let script = args.first(where: { !$0.hasPrefix("-") }) {
+                    if hasDynamicConstruct(script), !dynamicProvenOutside(script) {
+                        return "删改一起听数据"
+                    }
+                    if script.hasPrefix("/var/minis/shared") { return "删改一起听数据" }
+                }
+                continue
+            }
+
+            let isMutating = mutatingVerbs.contains(verb) || hasWriteRedirect
+                || hasMutatingSemantics(seg)
+            let verbDynamic = hasDynamicConstruct(verbToken)
+            // 未知动词：没有动态目标、没有共享痕迹就放行（npm/swift 这类正常干活）；
+            // 带动态目标或共享路径就证明不了，先问。
+            if !isMutating, !verbDynamic {
+                let risky = args.contains { a in
+                    (hasDynamicConstruct(a) && !dynamicProvenOutside(a)
+                        && (a.contains("/") || a.contains("together")
+                            || a.contains("music") || a.contains("shared")))
+                    || a.hasPrefix("/var/minis/shared")
+                }
+                if risky { return "删改一起听数据" }
+                continue
+            }
+
+            // 写命令 / 动态动词：每个目标都要能证明在共享外
+            var targets: [String] = []
+            var skipNext = false
+            for a in args {
+                if skipNext { skipNext = false; continue }
+                if a.hasPrefix("-"), a.count > 1 {
+                    // 带值选项的下一个 token 不是目标（-m 600、-o file 除外：
+                    // -o 的值是落盘目标，要查）
+                    if ["-m", "--mode", "-t", "--target-directory"].contains(a) {
+                        skipNext = a != "-t" && a != "--target-directory"
+                        if !skipNext { continue }
+                    }
+                    continue
+                }
+                targets.append(a)
+            }
+            // 重定向目标单独查
+            if hasWriteRedirect {
+                for (j, t) in tokens.enumerated() where t.contains(">") {
+                    let after = t.split(separator: ">").last.map(String.init) ?? ""
+                    if !after.isEmpty, after != "/dev/null" { targets.append(after) }
+                    else if j + 1 < tokens.count { targets.append(tokens[j + 1]) }
+                }
+            }
+            if verbDynamic {
+                // 动词本身是拼出来的：目标全是共享外字面绝对路径才放行
+                let allOutside = !targets.isEmpty && targets.allSatisfy {
+                    ($0.hasPrefix("/") && literalProvenOutside($0, cdSeen: true))
+                        || dynamicProvenOutside($0)
+                }
+                if !allOutside { return "删改一起听数据" }
+                continue
+            }
+            for t in targets {
+                if t.hasPrefix("http://") || t.hasPrefix("https://") { continue }
+                if hasDynamicConstruct(t) {
+                    if dynamicProvenOutside(t) { continue }
+                    // 相对通配/花括号且没 cd：落在默认工作区，跨不过 /
+                    if !cdSeen, !t.hasPrefix("/"), !t.contains("$"),
+                       !t.contains("`"), !t.contains(".."),
+                       !t.split(separator: "/").contains(where: {
+                           ["together", "music", "shared", "minis"].contains(String($0))
+                       }) { continue }
+                    return "删改一起听数据"
+                }
+                if !literalProvenOutside(t, cdSeen: cdSeen) {
+                    // 字面目标在共享内/相对 together 等：已有 mention 层会问，
+                    // 这里只兜 cd 后相对与 .. 逃逸
+                    if cdSeen || t.split(separator: "/").contains("..")
+                        || t.hasPrefix("/var/minis") {
+                        return "删改一起听数据"
+                    }
+                }
+            }
+        }
         return nil
     }
 
