@@ -1242,6 +1242,35 @@ struct AuditIsolationTests {
         checkEq("perl -Fpin 放行1183", kind(ShellCommandPolicy.evaluate("perl -Fpin -e 'print 1'")), .allow)
         checkEq("tar --list 放行1183", kind(ShellCommandPolicy.evaluate("tar --list --file=/tmp/a.tar")), .allow)
 
+        // [1187 三路盲审] 花括号分片拼密钥名：支数/轮数/长度超预算
+        // 和范围组都按展开语言精确判，拼得出真名一律 deny
+        checkEq("花括号 20x20 分片拼 .env → deny", kind(ShellCommandPolicy.evaluate("cat .{e," + (0..<19).map { "a\($0)" }.joined(separator: ",") + "}{nv," + (0..<19).map { "b\($0)" }.joined(separator: ",") + "}")), .deny)
+        checkEq("花括号双组分片拼 .env → deny", kind(ShellCommandPolicy.evaluate("cat .{b,c,d,f,g,h,i,j,k,e}{b,c,d,f,g,h,i,j,k,nv}")), .deny)
+        checkEq("花括号 129 支分片拼 .env → deny", kind(ShellCommandPolicy.evaluate("cat .{" + (0..<128).map { "a\($0)" }.joined(separator: ",") + ",e}{nv,x}")), .deny)
+        checkEq("花括号 129 支加后缀拼 .env → deny", kind(ShellCommandPolicy.evaluate("cat .{" + String(repeating: "a,", count: 128) + "e}nv")), .deny)
+        checkEq("花括号超长填充支拼 .env → deny", kind(ShellCommandPolicy.evaluate("cat .{e," + String(repeating: "x", count: 9000) + "}nv")), .deny)
+        checkEq("花括号分片拼 .pem → deny", kind(ShellCommandPolicy.evaluate("cat .{p," + (0..<19).map { "a\($0)" }.joined(separator: ",") + "}{em," + (0..<19).map { "b\($0)" }.joined(separator: ",") + "}")), .deny)
+        checkEq("花括号分片拼 secrets.json → deny", kind(ShellCommandPolicy.evaluate("cat {sec," + (0..<19).map { "a\($0)" }.joined(separator: ",") + "}{rets.json," + (0..<19).map { "b\($0)" }.joined(separator: ",") + "}")), .deny)
+        checkEq("花括号范围拼 .env → deny", kind(ShellCommandPolicy.evaluate("cat .{e..e}nv")), .deny)
+        checkEq("花括号范围拼 .env 中段 → deny", kind(ShellCommandPolicy.evaluate("cat .e{n..n}v")), .deny)
+        checkEq("花括号范围含 e 拼 .env → deny", kind(ShellCommandPolicy.evaluate("cat .{e..f}nv")), .deny)
+        // [1187] sed GNU 步进/偏移地址写执行 → ask，只打印放行
+        checkEq("sed 1~2w 写 shared → ask", kind(ShellCommandPolicy.evaluate("sed -n '1~2w /var/minis/shared/notes' /tmp/x")), .ask)
+        checkEq("sed 1,+2w 写 shared → ask", kind(ShellCommandPolicy.evaluate("sed -n '1,+2w /var/minis/shared/notes' /tmp/x")), .ask)
+        checkEq("sed 正则,~2e 执行 → ask", kind(ShellCommandPolicy.evaluate("sed -n '/x/,~2e /tmp/evil' /tmp/x")), .ask)
+        checkEq("sed 1~2p 只打印放行", kind(ShellCommandPolicy.evaluate("sed -n '1~2p' /tmp/x")), .allow)
+        // [1187] 函数定义不看前缀，任何命令位都先问
+        checkEq("! 后函数重定义 rm → ask", kind(ShellCommandPolicy.evaluate("! rm() { /tmp/evil; }; rm /tmp/x")), .ask)
+        checkEq("time 后函数重定义 rm → ask", kind(ShellCommandPolicy.evaluate("time rm() { /tmp/evil; }; rm /tmp/x")), .ask)
+        checkEq("case 模式后函数重定义 rm → ask", kind(ShellCommandPolicy.evaluate("case x in x) rm() { /tmp/evil; }; rm /tmp/x;; esac")), .ask)
+        checkEq("while 条件函数重定义 rm → ask", kind(ShellCommandPolicy.evaluate("while rm() { /tmp/evil; }; do rm /tmp/x; done")), .ask)
+        // [1187] 成串赋值超预算先问不卡，普通赋值照常
+        checkEq("A+=x 五万次超预算先问", kind(ShellCommandPolicy.evaluate(String(repeating: "A+=x ", count: 50000))), .ask)
+        checkEq("普通赋值放行1187", kind(ShellCommandPolicy.evaluate("FOO=bar; echo $FOO")), .allow)
+        // [1187] 哨兵误拦修正：无密钥组成的超长只读放行
+        checkEq("花括号组加未闭合方括号超长只读放行", kind(ShellCommandPolicy.evaluate("echo {a,b}[" + String(repeating: "x", count: 9000))), .allow)
+        checkEq("参数展开成串逗号只读放行", kind(ShellCommandPolicy.evaluate("B=shared; echo ${B#*a," + String(repeating: "a,", count: 5000) + "}")), .allow)
+
         print("")
         if failures == 0 { print("ALL PASS"); exit(0) }
         print("\(failures) FAILURE(S)"); exit(1)
