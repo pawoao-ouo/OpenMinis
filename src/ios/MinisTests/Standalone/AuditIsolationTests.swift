@@ -1271,6 +1271,52 @@ struct AuditIsolationTests {
         checkEq("花括号组加未闭合方括号超长只读放行", kind(ShellCommandPolicy.evaluate("echo {a,b}[" + String(repeating: "x", count: 9000))), .allow)
         checkEq("参数展开成串逗号只读放行", kind(ShellCommandPolicy.evaluate("B=shared; echo ${B#*a," + String(repeating: "a,", count: 5000) + "}")), .allow)
 
+        // [1189 三路盲审] 别名同值第二变量也要登记
+        checkEq("别名同值 b=.env → deny", kind(ShellCommandPolicy.evaluate("a=.env; b=.env; cat $b")), .deny)
+        checkEq("别名同值 B=.env → deny", kind(ShellCommandPolicy.evaluate("A=.env; B=.env; cat $B")), .deny)
+        // [1189] 深嵌花括号走 DP 证明，不枚举截断放行；纯填充深嵌先问不拦
+        var deepEnv = "{e,x}"
+        for _ in 0..<35 { deepEnv = "{\(deepEnv),y}" }
+        checkEq("深嵌花括号拼 .env → deny", kind(ShellCommandPolicy.evaluate("cat ." + deepEnv + "nv")), .deny)
+        var deepEnv40 = "{e,x}"
+        for _ in 0..<40 { deepEnv40 = "{\(deepEnv40),y}" }
+        checkEq("深嵌40层花括号拼 .env → deny", kind(ShellCommandPolicy.evaluate("cat ." + deepEnv40 + "nv")), .deny)
+        checkEq("深嵌纯填充先问不拦", kind(ShellCommandPolicy.evaluate("echo " + String(repeating: "{", count: 33) + "a,b" + String(repeating: "}", count: 33))), .ask)
+        // [1189] 范围步进/端点完整语法
+        checkEq("范围步进0拼 .env → deny", kind(ShellCommandPolicy.evaluate("cat .{e..e..0}nv")), .deny)
+        checkEq("范围步进-1拼 .env → deny", kind(ShellCommandPolicy.evaluate("cat .{e..e..-1}nv")), .deny)
+        checkEq("范围逆序步进-1拼 .env → deny", kind(ShellCommandPolicy.evaluate("cat .{f..e..-1}nv")), .deny)
+        checkEq("范围加号端点拼 id_ed25519 → deny", kind(ShellCommandPolicy.evaluate("cat id_ed{+25519..+25519}")), .deny)
+        checkEq("假范围组证明不了先问", kind(ShellCommandPolicy.evaluate("cat .{e..e..x}nv")), .ask)
+        // [1189] sed s/// 组合旗标
+        checkEq("sed s///gw 写 shared → ask", kind(ShellCommandPolicy.evaluate("sed -n 's/x/y/gw /var/minis/shared/notes' /tmp/x")), .ask)
+        checkEq("sed s///2w 写 shared → ask", kind(ShellCommandPolicy.evaluate("sed -n 's/x/y/2w /var/minis/shared/notes' /tmp/x")), .ask)
+        checkEq("sed s///pw 写 shared → ask", kind(ShellCommandPolicy.evaluate("sed -n 's/x/y/pw /var/minis/shared/notes' /tmp/x")), .ask)
+        checkEq("sed s///ge 执行 → ask", kind(ShellCommandPolicy.evaluate("sed -n 's/x/y/ge' /tmp/x")), .ask)
+        checkEq("sed 只打印放行1189", kind(ShellCommandPolicy.evaluate("sed -n '/x/p' /tmp/x")), .allow)
+        checkEq("sed s///gp 只打印放行", kind(ShellCommandPolicy.evaluate("sed -n 's/x/y/gp' /tmp/x")), .allow)
+        // [1189] DP 多点后缀和大小写
+        checkEq("DP 多点后缀 .env.local.bak → deny", kind(ShellCommandPolicy.evaluate("cat .{env.local.bak," + (0..<128).map { "a\($0)" }.joined(separator: ",") + "}")), .deny)
+        checkEq("DP 范围大小写 .ENV → deny", kind(ShellCommandPolicy.evaluate("cat .{E..E}{NV," + (0..<201).map { "a\($0)" }.joined(separator: ",") + "}")), .deny)
+        checkEq("DP 范围大小写 .Env → deny", kind(ShellCommandPolicy.evaluate("cat .{E..E}{nv," + (0..<128).map { "a\($0)" }.joined(separator: ",") + "}")), .deny)
+        checkEq("DP 方括号类大小写 .env → deny", kind(ShellCommandPolicy.evaluate("cat .{[E]," + (0..<128).map { "a\($0)" }.joined(separator: ",") + "}{nv,x}")), .deny)
+        // [1189] 函数复合体先问，引号内文本不误问
+        checkEq("函数 if 体 → ask", kind(ShellCommandPolicy.evaluate("rm() if true; then echo hi; fi; rm /tmp/x")), .ask)
+        checkEq("function while 体 → ask", kind(ShellCommandPolicy.evaluate("function rm while true; do echo hi; done; rm /tmp/x")), .ask)
+        checkEq("函数 for 体 → ask", kind(ShellCommandPolicy.evaluate("rm() for i in 1; do echo $i; done; rm /tmp/x")), .ask)
+        checkEq("函数 case 体 → ask", kind(ShellCommandPolicy.evaluate("rm() case x in x) echo hi;; esac; rm /tmp/x")), .ask)
+        checkEq("函数 [[ 体 → ask", kind(ShellCommandPolicy.evaluate("rm() [[ -n x ]]; rm /tmp/x")), .ask)
+        checkEq("引号内函数文本 echo 放行", kind(ShellCommandPolicy.evaluate("echo 'rm() { x; }'")), .allow)
+        checkEq("引号内函数文本 grep 放行", kind(ShellCommandPolicy.evaluate("grep 'rm() {' file")), .allow)
+        // [1189] 别名展开/聚合预算超限先问不卡
+        let aliasWork = "A=" + String(repeating: "{a,b}", count: 7) + String(repeating: "x", count: 8000) + "; " + (0..<248).map { "B\($0)=${A}\($0)" }.joined(separator: "; ")
+        checkEq("别名展开工作超预算先问", kind(ShellCommandPolicy.evaluate(aliasWork)), .ask)
+        checkEq("花括号加成串方括号聚合预算先问", kind(ShellCommandPolicy.evaluate("echo {a,b}" + String(repeating: "[", count: 260000))), .ask)
+        let manyBraceTokens = "echo " + (0..<4000).map { "{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}{o,p}z\($0)" }.joined(separator: " ")
+        checkEq("成千不同花括号 token 聚合预算先问", kind(ShellCommandPolicy.evaluate(manyBraceTokens)), .ask)
+        // [1189] 超预算证明不了先问，不冒充证明含密钥拦下
+        checkEq("超长问号通配证明不了先问不拦", kind(ShellCommandPolicy.evaluate("echo {a,b}" + String(repeating: "/??", count: 60000))), .ask)
+
         print("")
         if failures == 0 { print("ALL PASS"); exit(0) }
         print("\(failures) FAILURE(S)"); exit(1)
