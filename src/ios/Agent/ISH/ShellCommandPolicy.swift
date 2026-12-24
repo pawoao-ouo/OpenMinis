@@ -46,12 +46,17 @@ enum ShellCommandPolicy {
         }
 
         // 1. 不许：读密钥
-        if let hit = secretReadHit(in: normalized) {
+        let secretScan = secretReadHit(in: normalized)
+        if let hit = secretScan.hit {
             return .deny(reason: "读取密钥类文件被拦下（\(hit)）。密钥、证书、.env 里的值不许进对话，也不许进日志。要核对某个变量在不在，用 [ -n \"$VAR\" ] 判断，不要打印值。")
         }
         // 2. 不许：fork 炸弹 / 清盘根目录
         if let hit = hardDenyHit(in: normalized) ?? rootWipeHit(in: normalized) {
             return .deny(reason: "这条命令被硬拦下（\(hit)），它会搞崩整个容器或清掉根文件系统，没有商量的余地。")
+        }
+        // 赋值次数/别名判定工作量超预算：证明不了就先问，不硬扫
+        if secretScan.aliasOverBudget {
+            return .ask(reason: "命令赋值过多，先确认再跑")
         }
         // 3. 先问：危险但用户可能真的想做
         if let hit = dangerHit(in: normalized) {
@@ -214,6 +219,12 @@ enum ShellCommandPolicy {
     }
 
     private static func globMatchesSecretNameUncached(_ base: String) -> Bool {
+        // 最短匹配长度都超过最长密钥名就必然对不上，线性判掉，
+        // 不拿上万字的模式逐个名字进 DP（echo {a,b}[xxxx… 靠这步）。
+        let maxNameLength = secretFileNames.map(\.count).max() ?? 0
+        if globMinLength(Array(base), cap: maxNameLength) > maxNameLength {
+            return false
+        }
         // DP 通配匹配，不逐个不同 basename 编译正则
         // （cat *a1..*a20000 这类不同通配成串时编译本身就是瓶颈）。
         for name in secretFileNames where globPatternMatches(base, name) {
@@ -228,9 +239,17 @@ enum ShellCommandPolicy {
     /// 但后面 `$f` 展开出来就是密钥路径。先把这些变量名收齐，
     /// 判段时遇到 `$f` 就当出现密钥名。
     static func secretAliasNames(in command: String) -> Set<String> {
+        secretAliasScan(in: command).names
+    }
+
+    /// 别名扫描带预算：赋值次数或判定工作量超限就停扫并标
+    /// overBudget，上层 fail closed 先问，不让成串赋值平方级扫
+    /// （`A+=x` 重复五万次：每轮拿上万字的值跑十八条密钥正则）。
+    private static func secretAliasScan(in command: String)
+        -> (names: Set<String>, overBudget: Bool) {
         var names = Set<String>()
         guard let re = cachedRegex(
-             #"(?:^|[;&|(\s])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)(\+?)=([^\s;&|)]+)"#) else { return names }
+             #"(?:^|[;&|(\s])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)(\+?)=([^\s;&|)]+)"#) else { return (names, false) }
         // 先把反斜杠转义还原掉再收集别名。
         //
         // `f=\.env; cat $f` 里，值在文本上是 `\.env`，直接判命中不了名字规则，
@@ -246,7 +265,20 @@ enum ShellCommandPolicy {
         // 这里维护一张变量表，赋值时把右边里的变量按当前值展开，
         // 拼出的结果再判是不是密钥名。
         var values: [String: String] = [:]
+        // 每变量「值里可能提到密钥」的累积标记：追加时只看新片段
+        // 和跨界窗口（旧值尾巴+新片段），不每轮整串重扫。
+        // 旧值已带通配/花括号/密钥子串时标记常亮，跨界拼名不漏。
+        var mayMention: [String: Bool] = [:]
+        var checkedValues = Set<String>()
+        var assignmentCount = 0
+        var scanWork = 0
+        var overBudget = false
         for m in re.matches(in: plain, options: [], range: range) {
+            assignmentCount += 1
+            if assignmentCount > 8192 {
+                overBudget = true
+                break
+            }
             guard let nameRange = Range(m.range(at: 1), in: plain),
                   let opRange = Range(m.range(at: 2), in: plain),
                   let valueRange = Range(m.range(at: 3), in: plain) else { continue }
@@ -254,12 +286,47 @@ enum ShellCommandPolicy {
             let isAppend = !plain[opRange].isEmpty
             let rawValue = String(plain[valueRange])
             let fragment = resolveVariables(in: stripBenignTemplates(rawValue), values: values)
+            scanWork += fragment.count
+                + (isAppend ? (values[name]?.count ?? 0) : 0)
+            if scanWork > 4194304 {
+                overBudget = true
+                break
+            }
             // `+=` 是追加：`f=.e; f+=nv` 拼出 `.env`。
             // 只认 `=` 的话，第二条会被当成把 f 重新赋成 `nv`，
             // 于是两条单看都不像密钥名，拼起来的那个真名就漏了。
-            var resolved = isAppend ? ((values[name] ?? "") + fragment) : fragment
+            let oldValue = values[name] ?? ""
+            var resolved: String
+            if isAppend {
+                // 已到封顶长度再追加，截断后的值不变，不重复拼大串
+                resolved = oldValue.count >= 16384
+                    ? oldValue : oldValue + fragment
+            } else {
+                resolved = fragment
+            }
             if resolved.count > 16384 { resolved = String(resolved.prefix(16384)) }
+            let unchanged = values[name] == resolved
             values[name] = resolved
+            if isAppend {
+                let window = String(oldValue.suffix(40)) + fragment
+                mayMention[name] = (mayMention[name] ?? false)
+                    || candidateMayMentionSecret(window)
+            } else {
+                mayMention[name] = candidateMayMentionSecret(fragment)
+            }
+            // 已登记为密钥别名的不再重判（登记不撤销，语义不变）；
+            // 值没变/判过的值不重判；不可能提到密钥的值跳过正则。
+            if names.contains(name) || unchanged
+                || !(mayMention[name] ?? false)
+                || checkedValues.contains(resolved) {
+                continue
+            }
+            checkedValues.insert(resolved)
+            scanWork += resolved.count
+            if scanWork > 4194304 {
+                overBudget = true
+                break
+            }
             if firstMatch(secretNamePatterns, in: resolved) != nil
                 || globMatchesSecretName(resolved)
                 || expandedCandidates(resolved).contains(where: {
@@ -297,7 +364,7 @@ enum ShellCommandPolicy {
                 if hit { names.insert(String(plain[nameRange])) }
             }
         }
-        return names
+        return (names, overBudget)
     }
 
     /// 把 `$name` / `${name} / ${name}x` 按已知值展开。
@@ -594,102 +661,878 @@ enum ShellCommandPolicy {
     ///   · 命令替换拼名字：`cat $(echo .e)nv` → `.env`
     ///   · 分段赋值拼名字：`f=.e; f=${f}nv; cat $f` → `.env`
     /// 前两种在这里还原；第三种走 secretAliasNames 的累积求值。
-    /// token 里有没有真正的花括号展开组 `{a,b}` / `{1..3}`。
-    /// `${B#*a}` 是参数展开、`[[[` 是字面/未闭合方括号，都不是
-    /// 花括号展开，单趟线性扫，不为每个 `{` 重扫到尾。
-    private static func hasBraceGroup(_ token: String) -> Bool {
-        var inGroup = false
-        var sawSeparator = false
-        var prevDot = false
-        for ch in token {
-            switch ch {
-            case "{":
-                if !inGroup { inGroup = true; sawSeparator = false }
-                prevDot = false
-            case ",":
-                if inGroup { sawSeparator = true }
-                prevDot = false
-            case ".":
-                if inGroup && prevDot { sawSeparator = true }
-                prevDot = true
-            case "}":
-                if inGroup && sawSeparator { return true }
-                inGroup = false
-                sawSeparator = false
-                prevDot = false
-            default:
-                prevDot = false
+    // MARK: - 花括号展开（精确判定，不靠片段猜）
+
+    /// 花括号组语言的节点：字面段、通配单元、逗号组、范围组。
+    /// `${...}` 参数展开、`$(...)` 命令替换、反引号是整段不透明字面，
+    /// 里面的逗号和 `*` 不算展开组/通配（`echo ${B#*a,a,...}` 放行靠这条）。
+    private struct BraceRangeSpec {
+        var numeric: Bool
+        var start: Int
+        var end: Int
+        var step: Int
+        var width: Int
+        var overflow: Bool
+    }
+
+    private indirect enum BraceElement {
+        case literal(bytes: [UInt8], text: String)
+        case star
+        case question
+        case globClass(negated: Bool, singles: Set<UInt8>,
+                       ranges: [(UInt8, UInt8)], raw: String)
+        case group([[BraceNode]])
+        case range(BraceRangeSpec)
+    }
+
+    private struct BraceNode {
+        let id: Int
+        let element: BraceElement
+    }
+
+    private final class BraceParser {
+        let bytes: [UInt8]
+        var matchingBrace: [Int: Int] = [:]
+        var opaqueEnd: [Int: Int] = [:]
+        var nextID = 0
+        var depthExceeded = false
+
+        init(_ token: String) {
+            bytes = Array(token.utf8)
+            scan()
+        }
+
+        /// 单趟扫：配对花括号、标出不透明段（${}/$()/反引号），
+        /// 不为每个 `{` 重扫到尾，成串花括号不平方级。
+        private func scan() {
+            var stack: [Int] = []
+            var i = 0
+            while i < bytes.count {
+                let b = bytes[i]
+                if b == 36, i + 1 < bytes.count,
+                   bytes[i + 1] == 123 || bytes[i + 1] == 40 {
+                    let open = bytes[i + 1]
+                    let close: UInt8 = open == 123 ? 125 : 41
+                    var depth = 0
+                    var j = i + 1
+                    while j < bytes.count {
+                        if bytes[j] == open { depth += 1 }
+                        if bytes[j] == close {
+                            depth -= 1
+                            if depth == 0 { j += 1; break }
+                        }
+                        j += 1
+                    }
+                    opaqueEnd[i] = j
+                    i = j
+                    continue
+                }
+                if b == 96 {
+                    var j = i + 1
+                    while j < bytes.count, bytes[j] != 96 { j += 1 }
+                    opaqueEnd[i] = min(j + 1, bytes.count)
+                    i = opaqueEnd[i]!
+                    continue
+                }
+                if b == 123 { stack.append(i) }
+                if b == 125, let open = stack.popLast() {
+                    matchingBrace[open] = i
+                }
+                i += 1
+            }
+        }
+
+        private func makeNode(_ element: BraceElement) -> BraceNode {
+            defer { nextID += 1 }
+            return BraceNode(id: nextID, element: element)
+        }
+
+        func parseSequence(_ range: Range<Int>,
+                                    depth: Int) -> [BraceNode] {
+            var nodes: [BraceNode] = []
+            var literal: [UInt8] = []
+            func flush() {
+                if !literal.isEmpty {
+                    nodes.append(makeNode(.literal(
+                        bytes: literal,
+                        text: String(decoding: literal, as: UTF8.self))))
+                    literal = []
+                }
+            }
+            var i = range.lowerBound
+            while i < range.upperBound {
+                if let end = opaqueEnd[i], end <= range.upperBound {
+                    literal.append(contentsOf: bytes[i..<end])
+                    i = end
+                    continue
+                }
+                let b = bytes[i]
+                if b == 123, let close = matchingBrace[i],
+                   close < range.upperBound {
+                    if depth >= 32 {
+                        depthExceeded = true
+                    } else if let node = parseGroup(open: i, close: close,
+                                                     depth: depth) {
+                        flush()
+                        nodes.append(node)
+                        i = close + 1
+                        continue
+                    }
+                }
+                if b == 42 {
+                    flush(); nodes.append(makeNode(.star)); i += 1; continue
+                }
+                if b == 63 {
+                    flush(); nodes.append(makeNode(.question)); i += 1; continue
+                }
+                if b == 91, let parsed = parseGlobClass(at: i,
+                                                        limit: range.upperBound) {
+                    flush()
+                    nodes.append(makeNode(parsed.element))
+                    i = parsed.end
+                    continue
+                }
+                literal.append(b)
+                i += 1
+            }
+            flush()
+            return nodes
+        }
+
+        private func parseGroup(open: Int, close: Int,
+                                         depth: Int) -> BraceNode? {
+            // 顶层逗号切分（跳过嵌套组和不透明段）
+            var parts: [Range<Int>] = []
+            var partStart = open + 1
+            var j = open + 1
+            while j < close {
+                if let end = opaqueEnd[j] { j = end; continue }
+                if bytes[j] == 123, let nested = matchingBrace[j] {
+                    j = nested + 1
+                    continue
+                }
+                if bytes[j] == 44 {
+                    parts.append(partStart..<j)
+                    partStart = j + 1
+                }
+                j += 1
+            }
+            if !parts.isEmpty {
+                parts.append(partStart..<close)
+                let alternatives = parts.map {
+                    parseSequence($0, depth: depth + 1)
+                }
+                return makeNode(.group(alternatives))
+            }
+            if let spec = parseRange(open + 1..<close) {
+                return makeNode(.range(spec))
+            }
+            return nil
+        }
+
+        private func parseRange(_ range: Range<Int>) -> BraceRangeSpec? {
+            // 按 ".." 切分
+            var parts: [Range<Int>] = []
+            var start = range.lowerBound
+            var i = range.lowerBound
+            while i + 1 < range.upperBound {
+                if bytes[i] == 46, bytes[i + 1] == 46 {
+                    parts.append(start..<i)
+                    i += 2
+                    start = i
+                } else {
+                    i += 1
+                }
+            }
+            parts.append(start..<range.upperBound)
+            guard parts.count == 2 || parts.count == 3 else { return nil }
+            var step = 1
+            if parts.count == 3 {
+                let s = String(decoding: bytes[parts[2]], as: UTF8.self)
+                guard let v = Int(s), v > 0 else { return nil }
+                step = v
+            }
+            func intPart(_ r: Range<Int>) -> (value: Int, width: Int,
+                                               overflow: Bool)? {
+                var idx = r.lowerBound
+                var negative = false
+                if idx < r.upperBound, bytes[idx] == 45 {
+                    negative = true; idx += 1
+                }
+                guard idx < r.upperBound else { return nil }
+                let digits = bytes[idx..<r.upperBound]
+                guard digits.allSatisfy({ $0 >= 48 && $0 <= 57 })
+                else { return nil }
+                let text = String(decoding: bytes[r], as: UTF8.self)
+                let width = (digits.count > 1 && digits.first == 48)
+                    ? digits.count : 0
+                if let v = Int(text) {
+                    return (v, width, false)
+                }
+                _ = negative
+                return (0, width, true)
+            }
+            if let a = intPart(parts[0]), let b = intPart(parts[1]) {
+                return BraceRangeSpec(numeric: true, start: a.value,
+                                      end: b.value, step: step,
+                                      width: max(a.width, b.width),
+                                      overflow: a.overflow || b.overflow)
+            }
+            // 字符范围 {a..z} / {e..e}
+            guard parts[0].count == 1, parts[1].count == 1 else { return nil }
+            let a = bytes[parts[0].lowerBound]
+            let b = bytes[parts[1].lowerBound]
+            func isLetter(_ x: UInt8) -> Bool {
+                (x >= 65 && x <= 90) || (x >= 97 && x <= 122)
+            }
+            guard isLetter(a), isLetter(b) else { return nil }
+            return BraceRangeSpec(numeric: false, start: Int(a),
+                                  end: Int(b), step: step, width: 0,
+                                  overflow: false)
+        }
+
+        private func parseGlobClass(at start: Int, limit: Int)
+            -> (element: BraceElement, end: Int)? {
+            var j = start + 1
+            var negated = false
+            if j < limit, bytes[j] == 33 || bytes[j] == 94 {
+                negated = true; j += 1
+            }
+            var singles = Set<UInt8>()
+            var ranges: [(UInt8, UInt8)] = []
+            var first = true
+            while j < limit, j - start <= 512 {
+                if bytes[j] == 93, !first {
+                    let raw = String(decoding: bytes[start...j],
+                                     as: UTF8.self)
+                    return (.globClass(negated: negated, singles: singles,
+                                       ranges: ranges, raw: raw), j + 1)
+                }
+                // POSIX 类 [:lower:] 等：按字母数字宽松认（宁可多拦）
+                if bytes[j] == 91, j + 1 < limit, bytes[j + 1] == 58 {
+                    var k = j + 2
+                    while k + 1 < limit, k - j <= 16,
+                          !(bytes[k] == 58 && bytes[k + 1] == 93) {
+                        k += 1
+                    }
+                    if k + 1 < limit, bytes[k] == 58, bytes[k + 1] == 93 {
+                        ranges.append((48, 57))
+                        ranges.append((65, 90))
+                        ranges.append((97, 122))
+                        first = false
+                        j = k + 2
+                        continue
+                    }
+                }
+                if j + 2 < limit, bytes[j + 1] == 45, bytes[j + 2] != 93 {
+                    ranges.append((bytes[j], bytes[j + 2]))
+                    first = false
+                    j += 3
+                    continue
+                }
+                singles.insert(bytes[j])
+                first = false
+                j += 1
+            }
+            return nil
+        }
+
+        func containsGroup(_ nodes: [BraceNode]) -> Bool {
+            for node in nodes {
+                switch node.element {
+                case .group, .range:
+                    return true
+                default:
+                    continue
+                }
+            }
+            return false
+        }
+
+        func rangeCount(_ spec: BraceRangeSpec, cap: Int) -> Int {
+            if spec.overflow { return cap + 1 }
+            let (diff, overflowed) =
+                spec.end.subtractingReportingOverflow(spec.start)
+            if overflowed || diff == Int.min { return cap + 1 }
+            let count = abs(diff) / spec.step + 1
+            return min(count, cap + 1)
+        }
+
+        func expansionCount(_ nodes: [BraceNode], cap: Int) -> Int {
+            var total = 1
+            for node in nodes {
+                let factor: Int
+                switch node.element {
+                case .group(let alternatives):
+                    var sum = 0
+                    for alt in alternatives {
+                        sum += expansionCount(alt, cap: cap)
+                        if sum > cap { return cap + 1 }
+                    }
+                    factor = max(sum, 1)
+                case .range(let spec):
+                    factor = rangeCount(spec, cap: cap)
+                default:
+                    factor = 1
+                }
+                total *= factor
+                if total > cap { return cap + 1 }
+            }
+            return total
+        }
+
+        func rangeMembers(_ spec: BraceRangeSpec) -> [String] {
+            var out: [String] = []
+            if spec.numeric {
+                var v = spec.start
+                while out.count <= 128 {
+                    if spec.width > 0 {
+                        let sign = v < 0 ? "-" : ""
+                        var digits = String(abs(v))
+                        while digits.count < spec.width {
+                            digits = "0" + digits
+                        }
+                        out.append(sign + digits)
+                    } else {
+                        out.append(String(v))
+                    }
+                    if v == spec.end { break }
+                    let delta = spec.start <= spec.end
+                        ? spec.step : -spec.step
+                    let (next, overflowed) =
+                        v.addingReportingOverflow(delta)
+                    if overflowed { break }
+                    v = next
+                    if spec.start <= spec.end, v > spec.end { break }
+                    if spec.start > spec.end, v < spec.end { break }
+                }
+            } else {
+                var v = spec.start
+                while out.count <= 128 {
+                    out.append(String(decoding: [UInt8(v)], as: UTF8.self))
+                    if v == spec.end { break }
+                    let delta = spec.start <= spec.end
+                        ? spec.step : -spec.step
+                    let (next, overflowed) =
+                        v.addingReportingOverflow(delta)
+                    if overflowed { break }
+                    v = next
+                    if spec.start <= spec.end, v > spec.end { break }
+                    if spec.start > spec.end, v < spec.end { break }
+                }
+            }
+            return out
+        }
+
+        func enumerate(_ nodes: [BraceNode]) -> [String] {
+            var out = [""]
+            for node in nodes {
+                let pieces: [String]
+                switch node.element {
+                case .literal(_, let text):
+                    pieces = [text]
+                case .star:
+                    pieces = ["*"]
+                case .question:
+                    pieces = ["?"]
+                case .globClass(_, _, _, let raw):
+                    pieces = [raw]
+                case .group(let alternatives):
+                    pieces = alternatives.flatMap { enumerate($0) }
+                case .range(let spec):
+                    pieces = rangeMembers(spec)
+                }
+                var next: [String] = []
+                for prefix in out {
+                    for piece in pieces {
+                        next.append(prefix + piece)
+                        if next.count > 128 { return next }
+                    }
+                }
+                out = next
+            }
+            return out
+        }
+    }
+
+    // MARK: - 花括号语言是否含密钥名（组级 DP 精确判定）
+
+    private enum BraceTargetMode {
+        case basename          // 前缀为空或以 / 结尾，名字后不能再有字
+        case basenameDotSuffix // .env 本身或 .env.<后缀>
+        case anyPrefix         // 任意前缀以该后缀结尾（*.pem 一类）
+        case substring         // 任意位置出现（credentials.json 一类）
+    }
+
+    private struct BraceSecretTarget {
+        let text: String
+        let bytes: [UInt8]
+        let mode: BraceTargetMode
+    }
+
+    private static let braceSecretTargets: [BraceSecretTarget] = {
+        var targets: [BraceSecretTarget] = []
+        for name in secretFileNames {
+            targets.append(BraceSecretTarget(
+                text: name, bytes: Array(name.utf8),
+                mode: name == ".env" ? .basenameDotSuffix : .basename))
+        }
+        for name in ["secret.yml", "secret.yaml", "secret.toml"] {
+            targets.append(BraceSecretTarget(
+                text: name, bytes: Array(name.utf8), mode: .basename))
+        }
+        for suffix in [".pem", ".key", ".p12", ".pfx", ".keystore"] {
+            targets.append(BraceSecretTarget(
+                text: suffix, bytes: Array(suffix.utf8), mode: .anyPrefix))
+        }
+        for sub in ["credentials.json", "mobileprovision",
+                    ".aws/credentials", ".ssh/id_", "etc/shadow",
+                    ".config/gh/hosts.yml", ".config/gh/hosts.yaml",
+                    ".docker/config.json", ".kube/config",
+                    ".git-credentials"] {
+            targets.append(BraceSecretTarget(
+                text: sub, bytes: Array(sub.utf8), mode: .substring))
+        }
+        return targets
+    }()
+
+    private enum BraceDPState: Hashable {
+        case prefixReady
+        case prefixNotReady
+        case target(Int)
+        case complete
+        case suffixAfterDot
+        case suffixWord
+    }
+
+    /// 对单个密钥名做 DP：花括号 token 的展开语言里有没有一个串
+    /// 能（作为文件名/通配）命中这个密钥名。状态是「在目标名的
+    /// 哪个位置」，支数再多也只按状态合并，不枚举展开。
+    private final class BraceDPChecker {
+        let target: BraceSecretTarget
+        var memo: [String: Set<BraceDPState>] = [:]
+        var work = 0
+        var overWork = false
+
+        init(target: BraceSecretTarget) { self.target = target }
+
+        private func lower(_ b: UInt8) -> UInt8 {
+            (b >= 65 && b <= 90) ? b + 32 : b
+        }
+
+        private func isWord(_ b: UInt8) -> Bool {
+            (b >= 48 && b <= 57) || (b >= 65 && b <= 90)
+                || (b >= 97 && b <= 122) || b == 95 || b == 45 || b >= 128
+        }
+
+        func accepts(_ nodes: [BraceNode]) -> Bool {
+            let end = consumeSeq(nodes, .prefixReady)
+            if overWork { return true }
+            return end.contains(.complete)
+                || end.contains(.suffixAfterDot)
+                || end.contains(.suffixWord)
+        }
+
+        private func consumeSeq(_ nodes: [BraceNode],
+                                _ state: BraceDPState) -> Set<BraceDPState> {
+            var states: Set<BraceDPState> = [state]
+            for node in nodes {
+                var next: Set<BraceDPState> = []
+                for s in states {
+                    next.formUnion(consumeNode(node, s))
+                }
+                states = next
+                if states.isEmpty || overWork { break }
+            }
+            return states
+        }
+
+        private func consumeNode(_ node: BraceNode,
+                                 _ state: BraceDPState) -> Set<BraceDPState> {
+            work += 1
+            if work > 400000 {
+                overWork = true
+                return []
+            }
+            let key = "\(node.id)|\(state)"
+            if let cached = memo[key] { return cached }
+            let result: Set<BraceDPState>
+            switch node.element {
+            case .literal(let bytes, let text):
+                result = consumeLiteral(bytes: bytes, text: text,
+                                        state: state)
+            case .star:
+                result = consumeStar(state)
+            case .question:
+                result = consumeSingle(state: state,
+                                       canMatch: { _ in true },
+                                       canSlash: true, canNonSlash: true,
+                                       canDot: true, canWord: true)
+            case .globClass(let negated, let singles, let ranges, _):
+                func canMatch(_ b: UInt8) -> Bool {
+                    let inside = singles.contains(b)
+                        || ranges.contains { b >= $0.0 && b <= $0.1 }
+                    return negated ? !inside : inside
+                }
+                result = consumeSingle(
+                    state: state, canMatch: canMatch,
+                    canSlash: canMatch(47),
+                    canNonSlash: negated || singles.contains { $0 != 47 }
+                        || ranges.contains { $0.1 > 47 || $0.0 < 47 },
+                    canDot: canMatch(46),
+                    canWord: negated
+                        || singles.contains { isWord($0) }
+                        || ranges.contains {
+                            ($0.0 <= 57 && $0.1 >= 48)
+                                || ($0.0 <= 90 && $0.1 >= 65)
+                                || ($0.0 <= 122 && $0.1 >= 97)
+                        })
+            case .group(let alternatives):
+                var union: Set<BraceDPState> = []
+                for alt in alternatives {
+                    union.formUnion(consumeSeq(alt, state))
+                    if overWork { break }
+                }
+                result = union
+            case .range(let spec):
+                result = consumeRange(spec, state)
+            }
+            memo[key] = result
+            return result
+        }
+
+        /// 目标名之后紧跟的后缀按模式分类：空/点后缀/任意。
+        private func suffixState(_ suffix: ArraySlice<UInt8>)
+            -> BraceDPState? {
+            switch target.mode {
+            case .basename, .anyPrefix:
+                return suffix.isEmpty ? .complete : nil
+            case .substring:
+                return .complete
+            case .basenameDotSuffix:
+                if suffix.isEmpty { return .complete }
+                guard suffix.first == 46 else { return nil }
+                let rest = suffix.dropFirst()
+                if rest.isEmpty { return .suffixAfterDot }
+                return rest.allSatisfy { isWord($0) } ? .suffixWord : nil
+            }
+        }
+
+        private func boundaryOK(position: Int, literal: [UInt8],
+                                state: BraceDPState) -> Bool {
+            switch target.mode {
+            case .anyPrefix, .substring:
+                return true
+            case .basename, .basenameDotSuffix:
+                if position == 0 { return state == .prefixReady }
+                return literal[position - 1] == 47
+            }
+        }
+
+        private func consumeLiteral(bytes: [UInt8], text: String,
+                                    state: BraceDPState) -> Set<BraceDPState> {
+            let tb = target.bytes
+            switch state {
+            case .prefixReady, .prefixNotReady:
+                var out: Set<BraceDPState> = []
+                if bytes.isEmpty {
+                    out.insert(state)
+                } else {
+                    out.insert(bytes.last == 47
+                               ? .prefixReady : .prefixNotReady)
+                }
+                // 目标名整段出现在这段字面里
+                if bytes.count >= tb.count {
+                    for p in occurrences(of: tb, in: bytes, text: text)
+                    where boundaryOK(position: p, literal: bytes,
+                                     state: state) {
+                        if let s = suffixState(bytes[(p + tb.count)...]) {
+                            out.insert(s)
+                        }
+                    }
+                }
+                // 目标名前缀落在字面尾部，后面的节点接着拼
+                let maxK = min(tb.count - 1, bytes.count)
+                if maxK >= 1 {
+                    for k in 1...maxK {
+                        let p = bytes.count - k
+                        guard boundaryOK(position: p, literal: bytes,
+                                         state: state) else { continue }
+                        var matches = true
+                        for t in 0..<k
+                        where lower(bytes[p + t]) != lower(tb[t]) {
+                            matches = false
+                            break
+                        }
+                        if matches { out.insert(.target(k)) }
+                    }
+                }
+                return out
+            case .target(let pos):
+                let remaining = tb.count - pos
+                if bytes.count <= remaining {
+                    for t in bytes.indices
+                    where lower(bytes[t]) != lower(tb[pos + t]) {
+                        return []
+                    }
+                    return [bytes.count == remaining
+                            ? .complete : .target(pos + bytes.count)]
+                }
+                for t in 0..<remaining
+                where lower(bytes[t]) != lower(tb[pos + t]) {
+                    return []
+                }
+                if let s = suffixState(bytes[remaining...]) { return [s] }
+                return []
+            case .complete:
+                switch target.mode {
+                case .substring:
+                    return [.complete]
+                case .basename, .anyPrefix:
+                    return bytes.isEmpty ? [.complete] : []
+                case .basenameDotSuffix:
+                    if bytes.isEmpty { return [.complete] }
+                    if let s = suffixState(bytes[...]) { return [s] }
+                    return []
+                }
+            case .suffixAfterDot:
+                if bytes.isEmpty { return [.suffixAfterDot] }
+                return bytes.allSatisfy { isWord($0) } ? [.suffixWord] : []
+            case .suffixWord:
+                return bytes.allSatisfy { isWord($0) } ? [.suffixWord] : []
+            }
+        }
+
+        /// 目标名在字面段里的出现位置（大小写不敏感）。
+        /// ASCII 走 NSString 的 C 搜索；非 ASCII 退回字节扫并计工作量。
+        private func occurrences(of tb: [UInt8], in bytes: [UInt8],
+                                 text: String) -> [Int] {
+            if bytes.allSatisfy({ $0 < 128 }) {
+                let ns = text as NSString
+                var positions: [Int] = []
+                var searchRange = NSRange(location: 0, length: ns.length)
+                while searchRange.location < ns.length {
+                    let found = ns.range(of: target.text,
+                                         options: .caseInsensitive,
+                                         range: searchRange)
+                    if found.location == NSNotFound { break }
+                    positions.append(found.location)
+                    searchRange = NSRange(
+                        location: found.location + 1,
+                        length: ns.length - found.location - 1)
+                }
+                return positions
+            }
+            work += bytes.count / 64 + 1
+            if work > 400000 { overWork = true }
+            var positions: [Int] = []
+            guard bytes.count >= tb.count else { return positions }
+            for p in 0...(bytes.count - tb.count)
+            where lower(bytes[p]) == lower(tb[0]) {
+                var matches = true
+                for t in 1..<tb.count
+                where lower(bytes[p + t]) != lower(tb[t]) {
+                    matches = false
+                    break
+                }
+                if matches { positions.append(p) }
+            }
+            return positions
+        }
+
+        private func consumeStar(_ state: BraceDPState) -> Set<BraceDPState> {
+            let tb = target.bytes
+            switch state {
+            case .prefixReady:
+                var out: Set<BraceDPState> = [.prefixReady, .prefixNotReady,
+                                              .complete]
+                for k in 0..<tb.count { out.insert(.target(k)) }
+                if target.mode == .basenameDotSuffix {
+                    out.insert(.suffixAfterDot)
+                    out.insert(.suffixWord)
+                }
+                return out
+            case .prefixNotReady:
+                switch target.mode {
+                case .basename, .basenameDotSuffix:
+                    // * 不跨 /：只能生成普通字或以 / 收尾回到可起头状态
+                    return [.prefixReady, .prefixNotReady]
+                case .anyPrefix, .substring:
+                    var out: Set<BraceDPState> = [.prefixReady,
+                                                  .prefixNotReady, .complete]
+                    for k in 0..<tb.count { out.insert(.target(k)) }
+                    return out
+                }
+            case .target(let pos):
+                var out: Set<BraceDPState> = [.complete]
+                for k in pos..<tb.count { out.insert(.target(k)) }
+                if target.mode == .basenameDotSuffix {
+                    out.insert(.suffixAfterDot)
+                    out.insert(.suffixWord)
+                }
+                return out
+            case .complete:
+                switch target.mode {
+                case .basenameDotSuffix:
+                    return [.complete, .suffixAfterDot, .suffixWord]
+                case .basename, .anyPrefix, .substring:
+                    return [.complete]
+                }
+            case .suffixAfterDot:
+                return [.suffixAfterDot, .suffixWord]
+            case .suffixWord:
+                return [.suffixWord]
+            }
+        }
+
+        private func consumeSingle(state: BraceDPState,
+                                   canMatch: (UInt8) -> Bool,
+                                   canSlash: Bool, canNonSlash: Bool,
+                                   canDot: Bool,
+                                   canWord: Bool) -> Set<BraceDPState> {
+            let tb = target.bytes
+            func afterFirst() -> BraceDPState {
+                tb.count == 1 ? .complete : .target(1)
+            }
+            switch state {
+            case .prefixReady:
+                var out: Set<BraceDPState> = []
+                if canSlash { out.insert(.prefixReady) }
+                if canNonSlash { out.insert(.prefixNotReady) }
+                if canMatch(tb[0]) { out.insert(afterFirst()) }
+                return out
+            case .prefixNotReady:
+                var out: Set<BraceDPState> = []
+                if canSlash { out.insert(.prefixReady) }
+                if canNonSlash { out.insert(.prefixNotReady) }
+                if target.mode == .anyPrefix || target.mode == .substring,
+                   canMatch(tb[0]) {
+                    out.insert(afterFirst())
+                }
+                return out
+            case .target(let pos):
+                guard canMatch(tb[pos]) else { return [] }
+                return [pos + 1 == tb.count ? .complete : .target(pos + 1)]
+            case .complete:
+                switch target.mode {
+                case .substring:
+                    return [.complete]
+                case .basename, .anyPrefix:
+                    return []
+                case .basenameDotSuffix:
+                    return canDot ? [.suffixAfterDot] : []
+                }
+            case .suffixAfterDot, .suffixWord:
+                return canWord ? [.suffixWord] : []
+            }
+        }
+
+        private func rangeMember(_ spec: BraceRangeSpec,
+                                 _ slice: ArraySlice<UInt8>) -> Bool {
+            if !spec.numeric {
+                guard slice.count == 1, let b = slice.first else {
+                    return false
+                }
+                let v = Int(b)
+                let lo = min(spec.start, spec.end)
+                let hi = max(spec.start, spec.end)
+                return v >= lo && v <= hi
+                    && abs(v - spec.start) % spec.step == 0
+            }
+            var idx = slice.startIndex
+            if idx < slice.endIndex, slice[idx] == 45 { idx += 1 }
+            let digits = slice[idx...]
+            guard !digits.isEmpty,
+                  digits.allSatisfy({ $0 >= 48 && $0 <= 57 })
+            else { return false }
+            if spec.overflow { return digits.count <= 19 }
+            guard let v = Int(String(decoding: slice, as: UTF8.self))
+            else { return false }
+            let lo = min(spec.start, spec.end)
+            let hi = max(spec.start, spec.end)
+            guard v >= lo, v <= hi else { return false }
+            let (diff, overflowed) =
+                v.subtractingReportingOverflow(spec.start)
+            // 差大到溢出时宁可多认（拦侧），不崩不漏
+            if !overflowed, diff != Int.min,
+               abs(diff) % spec.step != 0 { return false }
+            if spec.width > 0 { return digits.count == spec.width }
+            return digits.count == 1 || digits.first != 48
+        }
+
+        private func consumeRange(_ spec: BraceRangeSpec,
+                                  _ state: BraceDPState) -> Set<BraceDPState> {
+            let tb = target.bytes
+            func matchFrom(_ pos: Int) -> Set<BraceDPState> {
+                var out: Set<BraceDPState> = []
+                guard pos < tb.count else { return out }
+                for k in 1...(tb.count - pos)
+                where rangeMember(spec, tb[pos..<(pos + k)]) {
+                    out.insert(pos + k == tb.count
+                               ? .complete : .target(pos + k))
+                }
+                return out
+            }
+            switch state {
+            case .prefixReady:
+                var out = matchFrom(0)
+                out.insert(.prefixNotReady)
+                return out
+            case .prefixNotReady:
+                var out: Set<BraceDPState> = [.prefixNotReady]
+                if target.mode == .anyPrefix || target.mode == .substring {
+                    out.formUnion(matchFrom(0))
+                }
+                return out
+            case .target(let pos):
+                return matchFrom(pos)
+            case .complete:
+                return target.mode == .substring ? [.complete] : []
+            case .suffixAfterDot, .suffixWord:
+                // 范围生成的是数字/字母，都是后缀词字
+                return [.suffixWord]
+            }
+        }
+    }
+
+    /// 展开支数/长度超预算时，靠 DP 精确判这个 token 的展开语言
+    /// 里到底有没有密钥名：纯填充支（{a,a,…×129}）判无、放行；
+    /// 分片拼名（.{e,…}{nv,…}）、范围拼名（.{e..e}nv）判有、拦下。
+    private static func braceMayExpandToSecret(_ nodes: [BraceNode]) -> Bool {
+        for target in braceSecretTargets {
+            if BraceDPChecker(target: target).accepts(nodes) {
+                return true
             }
         }
         return false
     }
 
-    /// 花括号展开预算耗尽时的候选：只有真有展开组、且带密钥
-    /// 片段/通配时，才按「可能展开出密钥名」fail closed 给哨兵
-    /// 候选，绝不因为支数超限把真名那一支丢掉后放行
-    /// （cat .{a,a,…,env}）。没有展开组的超长 token（参数展开
-    /// 模式 ${B#*a…}、成串未闭合 [）拼不出新名字：通配能不能
-    /// 匹配密钥名由 glob DP 精确判、密钥名本身由名字规则判，
-    /// 照原样返回，不把无害只读 echo 误拦成 deny。
-    private static func braceOverflowCandidates(_ token: String) -> [String] {
-        guard hasBraceGroup(token) else { return [token] }
-        let lower = token.lowercased()
-        let fragments = ["env", "pem", "key", "secret", "credential",
-                         "id_", "netrc", "shadow", "npmrc",
-                         "mobileprovision", "config", "hosts.y",
-                         "git-credentials", "p12", "pfx", "keystore"]
-        if fragments.contains(where: { lower.contains($0) })
-            || token.contains("*") || token.contains("?")
-            || token.contains("[") {
-            return [".env"]
-        }
-        return [token]
-    }
-
     static func expandedCandidates(_ token: String) -> [String] {
-        if token.count > 8192 { return braceOverflowCandidates(token) }
-        var out = [token]
-        // 花括号展开：逐个 {} 组替换成每个候选项
-        var changed = true
-        var guardCount = 0
-        while changed && guardCount < 8 {
-            changed = false
-            guardCount += 1
-            for current in out {
-                guard let open = current.firstIndex(of: "{"),
-                      let comma = current[open...].firstIndex(of: ","),
-                      let close = current[open...].firstIndex(of: "}") else { continue }
-                let prefix = String(current[current.startIndex..<open])
-                let suffix = String(current[current.index(after: close)...])
-                let body = String(current[current.index(after: open)..<close])
-                let options = body.split(separator: ",").map(String.init)
-                guard options.count >= 2 else { continue }
-                // 支数封顶：填充支不能把候选表撑爆；超限 fail closed，
-                // 不许把含真名的那一支丢掉后当没事（见哨兵候选）。
-                if out.count + options.count > 128 {
-                    return braceOverflowCandidates(token)
-                }
-                out.removeAll { $0 == current }
-                for option in options {
-                    out.append(prefix + option + suffix)
-                }
-                changed = true
-                break
+        // 命令替换先还原：$(echo .e){nv,x} 还原成 .e{nv,x} 再判展开
+        let substituted = substituteLiteralCommandSubstitutions(token)
+        let effective = substituted.first ?? token
+        guard effective.contains("{") else { return substituted }
+        let parser = BraceParser(effective)
+        let nodes = parser.parseSequence(0..<parser.bytes.count, depth: 0)
+        guard parser.containsGroup(nodes) else { return substituted }
+        if effective.count <= 8192,
+           parser.expansionCount(nodes, cap: 128) <= 128 {
+            var seen = Set<String>()
+            var out: [String] = []
+            for candidate in parser.enumerate(nodes)
+            where seen.insert(candidate).inserted {
+                out.append(candidate)
+            }
+            return out.flatMap {
+                substituteLiteralCommandSubstitutions($0)
             }
         }
-        // 轮数封顶后候选里还留着没展开的花括号组：带密钥片段的
-        // 按可能展开出真名 fail closed，不带片段的不误伤。
-        if out.contains(where: { $0.contains("{") && $0.contains(",") }),
-           braceOverflowCandidates(token) == [".env"] {
+        // 超预算不枚举：DP 精确判展开语言里有没有密钥名，
+        // 有才给哨兵候选拦下，没有就照原样返回不误伤只读命令。
+        if parser.depthExceeded || braceMayExpandToSecret(nodes) {
             return [".env"]
         }
-        // 命令替换：`$(echo .e)` / `` `echo .e` `` 这种「只输出一段字面量」的，
-        // 直接把那段字面量填回去。复杂替换不猜，后面的 ask 兜底。
-        var results: [String] = []
-        for candidate in out {
-            results.append(contentsOf: substituteLiteralCommandSubstitutions(candidate))
-        }
-        return results
+        return [effective]
     }
 
     /// `$(echo X)` → `X`，`` `echo X` `` → `X`。
@@ -740,8 +1583,10 @@ enum ShellCommandPolicy {
         return LiteralSubstitution(range: full, literal: literal)
     }
 
-    private static func secretReadHit(in command: String) -> String? {
-        let aliases = secretAliasNames(in: command)
+    private static func secretReadHit(in command: String)
+        -> (hit: String?, aliasOverBudget: Bool) {
+        let scan = secretAliasScan(in: command)
+        let aliases = scan.names
         for segment in commandSegments(command) {
             // 纯赋值段（`f=.env`）只登记别名，不单独拦——
             // 真正危险的是后面用它的那一段。
@@ -761,11 +1606,11 @@ enum ShellCommandPolicy {
             // 不管它「像不像」在读——`python3 -c "print(open('.env').read())"`
             // 这种以前靠 readCommandPatterns 里那条 open( 特判，太脆。
             if isInterpreterWithCode(segment) {
-                return ref + "（解释器执行）"
+                return (ref + "（解释器执行）", scan.overBudget)
             }
-            return ref
+            return (ref, scan.overBudget)
         }
-        return nil
+        return (nil, scan.overBudget)
     }
 
     /// 这一段是不是「解释器 + 内联代码」（`python3 -c`、`node -e`、`perl -e`）。
@@ -4172,7 +5017,7 @@ enum ShellCommandPolicy {
             // 地址语法含正则地址 /x/、\|x|、范围 1,/x/，不只数字/$。
             for program in programTexts(verb: verb, args: args) {
                 if firstMatch(
-                    [#"(^|[;{}]\s*)(?:/(?:\\.|[^/])*/|\\[^A-Za-z0-9\s](?:\\.|[^\\]){0,128}?[^A-Za-z0-9\s]|[0-9]+|\$)?(?:\s*,\s*(?:/(?:\\.|[^/])*/|\\[^A-Za-z0-9\s](?:\\.|[^\\]){0,128}?[^A-Za-z0-9\s]|[0-9]+|\$))?\s*!?\s*\{?\s*e(\s|/|$)"#,
+                    [#"(^|[;{}]\s*)(?:/(?:\\.|[^/])*/|\\[^A-Za-z0-9\s](?:\\.|[^\\]){0,128}?[^A-Za-z0-9\s]|[0-9]+(?:~[0-9]+)?|\$)?(?:\s*,\s*(?:\+[0-9]+|~[0-9]+|/(?:\\.|[^/])*/|\\[^A-Za-z0-9\s](?:\\.|[^\\]){0,128}?[^A-Za-z0-9\s]|[0-9]+(?:~[0-9]+)?|\$))?\s*!?\s*\{?\s*e(\s|/|$)"#,
                      #"s(.)[^;|&]{0,256}\1[^;|&]{0,256}\1e(\s|/|$)"#],
                     in: program) != nil { return true }
             }
@@ -4573,11 +5418,12 @@ enum ShellCommandPolicy {
 
     /// 函数定义：重定义命令名（rm() { ...; }），后面的 rm 跑的就不是 rm。
     private static func functionDefinitionAsk(in command: String) -> Bool {
-        // then/do/else 后、子 shell 括号里、函数体是子 shell
-        // （rm() ( ... )）都算定义，不只段首花括号形。
+        // 不枚举前缀：! / time / case 模式后 / while 条件里，
+        // 任何命令位的 name() 定义都先问。只排除紧贴词字/$/./-
+        // 的（变量展开、路径、选项里的括号不是定义）。
         firstMatch(
-            [#"(^|[;|&({]\s*|\bthen\s+|\bdo\s+|\belse\s+)(function\s+)?[A-Za-z_][A-Za-z0-9_-]*\s*\(\s*\)\s*(\{|\(|;|$)"#,
-             #"(^|[;|&({]\s*|\bthen\s+|\bdo\s+|\belse\s+)function\s+[A-Za-z_][A-Za-z0-9_-]*\s*(\(\s*\))?\s*(\{|\(|;|$)"#],
+            [#"(?<![A-Za-z0-9_$/.-])(?:function\s+)?[A-Za-z_][A-Za-z0-9_-]*\s*\(\s*\)\s*(?:\{|\(|;|$)"#,
+             #"(?<![A-Za-z0-9_$/.-])function\s+[A-Za-z_][A-Za-z0-9_-]*\s*(?:\(\s*\))?\s*(?:\{|\(|;|$)"#],
             in: command) != nil
     }
 
@@ -4595,8 +5441,10 @@ enum ShellCommandPolicy {
     /// /x/w/文件。地址语法含正则地址和范围，不只数字/$。
     /// e 执行一律先问；w/W 落点证明在共享外才放行。
     private static func sedAddressWriteAsk(in command: String) -> Bool {
-        let addr1 = #"(?:/(?:\\.|[^/])*/|\\(.)(?:\\.|[^\\])*?\1|[0-9]+|\$)"#
-        let addr2 = #"(?:/(?:\\.|[^/])*/|\\(.)(?:\\.|[^\\])*?\2|[0-9]+|\$)"#
+        // GNU 地址全语法：数字、$、/正则/、\%正则%、first~step，
+        // 范围第二址还能是 +N / ~N 偏移。
+        let addr1 = #"(?:/(?:\\.|[^/])*/|\\(.)(?:\\.|[^\\])*?\1|[0-9]+(?:~[0-9]+)?|\$)"#
+        let addr2 = #"(?:\+[0-9]+|~[0-9]+|/(?:\\.|[^/])*/|\\(.)(?:\\.|[^\\])*?\2|[0-9]+(?:~[0-9]+)?|\$)"#
         let pattern = #"(?:^|[\s;{}])"# + addr1
             + #"(?:\s*,\s*"# + addr2 + #")?\s*!?\s*\{?\s*([wWe])(?:\s+(\S+)|/(\S+)|(?=$|[;\s}]))"#
         guard let re = cachedRegex(pattern) else { return false }
@@ -5596,11 +6444,11 @@ enum ShellCommandPolicy {
                 let sedPrograms = programTexts(verb: verb, args: args)
                 let sedWriteProgram = sedPrograms.contains { program in
                     firstMatch(
-                        [#"(^|[;{}]\s*)(?:/(?:\\.|[^/])*/|\\[^A-Za-z0-9\s](?:\\.|[^\\]){0,128}?[^A-Za-z0-9\s]|[0-9]+|\$)?(?:\s*,\s*(?:/(?:\\.|[^/])*/|\\[^A-Za-z0-9\s](?:\\.|[^\\]){0,128}?[^A-Za-z0-9\s]|[0-9]+|\$))?\s*!?\s*\{?\s*[wWe](\s|/|$)"#,
+                        [#"(^|[;{}]\s*)(?:/(?:\\.|[^/])*/|\\[^A-Za-z0-9\s](?:\\.|[^\\]){0,128}?[^A-Za-z0-9\s]|[0-9]+(?:~[0-9]+)?|\$)?(?:\s*,\s*(?:\+[0-9]+|~[0-9]+|/(?:\\.|[^/])*/|\\[^A-Za-z0-9\s](?:\\.|[^\\]){0,128}?[^A-Za-z0-9\s]|[0-9]+(?:~[0-9]+)?|\$))?\s*!?\s*\{?\s*[wWe](\s|/|$)"#,
                          #"s(.)[^;|&]{0,256}\1[^;|&]{0,256}\1[wWe](\s|/|$)"#],
                         in: program) != nil
                 } || firstMatch(
-                    [#"(?:^|\s)(?:/(?:\\.|[^/])*/|\\[^A-Za-z0-9\s](?:\\.|[^\\]){0,128}?[^A-Za-z0-9\s]|[0-9]+|\$)?(?:\s*,\s*(?:/(?:\\.|[^/])*/|\\[^A-Za-z0-9\s](?:\\.|[^\\]){0,128}?[^A-Za-z0-9\s]|[0-9]+|\$))?\s*!?\s*\{?\s*[wW](?:\s+|/)\S"#],
+                    [#"(?:^|\s)(?:/(?:\\.|[^/])*/|\\[^A-Za-z0-9\s](?:\\.|[^\\]){0,128}?[^A-Za-z0-9\s]|[0-9]+(?:~[0-9]+)?|\$)?(?:\s*,\s*(?:\+[0-9]+|~[0-9]+|/(?:\\.|[^/])*/|\\[^A-Za-z0-9\s](?:\\.|[^\\]){0,128}?[^A-Za-z0-9\s]|[0-9]+(?:~[0-9]+)?|\$))?\s*!?\s*\{?\s*[wW](?:\s+|/)\S"#],
                     in: seg) != nil
                 if !sedWriteProgram {
                     continue
@@ -6188,7 +7036,7 @@ enum ShellCommandPolicy {
             #"\bperl\s+-pi"#,
             // sed 写文件/执行命令：w file、e cmd、s/a/b/w file 都算写，
             // sed -n p 只打印不算（-e 的 e 前面是 -，不在这条里）
-            #"\bsed\b[^;|&]{0,256}(?:^|\s)(?:/(?:\\.|[^/])*/|\\[^A-Za-z0-9\s](?:\\.|[^\\]){0,128}?[^A-Za-z0-9\s]|[0-9]+|\$)?(?:\s*,\s*(?:/(?:\\.|[^/])*/|\\[^A-Za-z0-9\s](?:\\.|[^\\]){0,128}?[^A-Za-z0-9\s]|[0-9]+|\$))?\s*!?\s*\{?\s*[wWe]\s+\S"#,
+            #"\bsed\b[^;|&]{0,256}(?:^|\s)(?:/(?:\\.|[^/])*/|\\[^A-Za-z0-9\s](?:\\.|[^\\]){0,128}?[^A-Za-z0-9\s]|[0-9]+(?:~[0-9]+)?|\$)?(?:\s*,\s*(?:\+[0-9]+|~[0-9]+|/(?:\\.|[^/])*/|\\[^A-Za-z0-9\s](?:\\.|[^\\]){0,128}?[^A-Za-z0-9\s]|[0-9]+(?:~[0-9]+)?|\$))?\s*!?\s*\{?\s*[wWe]\s+\S"#,
             #"\bsed\b[^;|&]{0,256}s(.)[^;|&]{0,256}\1[^;|&]{0,256}\1[wWe](?:\b|/)"#,
             // git 全局选项在子命令前面：git -C 目录 clean/reset 也算写，
             // git status/log 只读不算
@@ -6216,7 +7064,7 @@ enum ShellCommandPolicy {
             #"\bchmod\b"#,
             #"\bchown\b"#,
             // sed w/e 紧贴路径：w/路径、e/路径
-            #"\bsed\b[^;|&]{0,256}(?:^|\s)(?:/(?:\\.|[^/])*/|\\[^A-Za-z0-9\s](?:\\.|[^\\]){0,128}?[^A-Za-z0-9\s]|[0-9]+|\$)?(?:\s*,\s*(?:/(?:\\.|[^/])*/|\\[^A-Za-z0-9\s](?:\\.|[^\\]){0,128}?[^A-Za-z0-9\s]|[0-9]+|\$))?\s*!?\s*\{?\s*[wWe]/\S"#,
+            #"\bsed\b[^;|&]{0,256}(?:^|\s)(?:/(?:\\.|[^/])*/|\\[^A-Za-z0-9\s](?:\\.|[^\\]){0,128}?[^A-Za-z0-9\s]|[0-9]+(?:~[0-9]+)?|\$)?(?:\s*,\s*(?:\+[0-9]+|~[0-9]+|/(?:\\.|[^/])*/|\\[^A-Za-z0-9\s](?:\\.|[^\\]){0,128}?[^A-Za-z0-9\s]|[0-9]+(?:~[0-9]+)?|\$))?\s*!?\s*\{?\s*[wWe]/\S"#,
             // 只读动词的写形态：sort -o、yq/jq -i、tree -o
             #"\b(sort|tree)\b[^;|&]{0,256}(\s-[a-zA-Z]*o\b|\s-o\S|--output)"#,
             #"\b(yq|jq)\b[^;|&]{0,256}(\s-[a-zA-Z]*i\b|\s-i\S|--in-?place)"#,
