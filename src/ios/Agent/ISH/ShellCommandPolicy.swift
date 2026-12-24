@@ -262,6 +262,29 @@ enum ShellCommandPolicy {
                 names.insert(name)
             }
         }
+        // for 循环绑定同样是别名：for f in .env; do cat $f; done
+        // 里 $f 就是密钥路径，循环头本身不读、循环体照常判。
+        if let re = cachedRegex(
+            #"(?:^|[;&|(\s])for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\s+([^;]+)"#) {
+            let range = NSRange(plain.startIndex..<plain.endIndex, in: plain)
+            for m in re.matches(in: plain, options: [], range: range) {
+                guard let nameRange = Range(m.range(at: 1), in: plain),
+                      let wordsRange = Range(m.range(at: 2), in: plain)
+                else { continue }
+                let words = String(plain[wordsRange])
+                let hit = words.split(whereSeparator: { " \t|&()<>".contains($0) })
+                    .contains { token in
+                        let t = stripBenignTemplates(String(token))
+                        return firstMatch(secretNamePatterns, in: t) != nil
+                            || globMatchesSecretName(t)
+                            || expandedCandidates(t).contains(where: {
+                                firstMatch(secretNamePatterns, in: $0) != nil
+                                    && $0 != t
+                            })
+                    }
+                if hit { names.insert(String(plain[nameRange])) }
+            }
+        }
         return names
     }
 
@@ -516,7 +539,19 @@ enum ShellCommandPolicy {
 
     /// 这一段是不是「纯清理」——只动文件本身，不读内容。
     private static func isPureCleanup(_ segment: String) -> Bool {
-        let trimmed = segment.trimmingCharacters(in: .whitespaces)
+        var trimmed = segment.trimmingCharacters(in: .whitespaces)
+        // 循环/条件体里的清理：do rm $f、then rm x 仍是纯清理。
+        var strippedKeyword = true
+        while strippedKeyword {
+            strippedKeyword = false
+            for keyword in ["do ", "then ", "else ", "{ "] {
+                if trimmed.hasPrefix(keyword) {
+                    trimmed = String(trimmed.dropFirst(keyword.count))
+                        .trimmingCharacters(in: .whitespaces)
+                    strippedKeyword = true
+                }
+            }
+        }
         guard cleanupPrefixes.contains(where: { trimmed.hasPrefix($0) }) else { return false }
         // 清理命令里带命令替换或管道读，就不算纯清理了。
         if trimmed.contains("$(") || trimmed.contains("`") { return false }
@@ -639,6 +674,10 @@ enum ShellCommandPolicy {
             // 真正危险的是后面用它的那一段。
             let trimmed = segment.trimmingCharacters(in: .whitespaces)
             if isAssignmentOnly(trimmed) { continue }
+            // for 循环头只绑变量、不读内容（通配展开只是列名）：
+            // for f in shared/* 本身不拦，循环体用 $f 时按别名判。
+            // 带命令/进程替换的循环头当场就在跑，不豁免。
+            if isForLoopHeader(trimmed) { continue }
             guard let ref = secretReference(in: segment, aliases: aliases) else { continue }
             if isPureWriteOfSecret(segment) { continue }
             if isPureCleanup(segment) { continue }
@@ -664,6 +703,18 @@ enum ShellCommandPolicy {
         return firstMatch([#"(^|\s)-[A-Za-z]*[ecE](\s|\S)"#,
                            #"\bphp\b[^;|&]{0,256}\s-[A-Za-z]*[RBEF]"#],
                           in: segment) != nil
+    }
+
+    /// 这一段是不是只有 for 循环头（`for f in shared/*`）。
+    private static func isForLoopHeader(_ segment: String) -> Bool {
+        if segment.contains("$(") || segment.contains("`")
+            || segment.contains("<(") || segment.contains(">(")
+            || segment.contains("|") { return false }
+        guard let re = cachedRegex(
+            #"^for\s+[A-Za-z_][A-Za-z0-9_]*(\s+in(\s+\S.*)?)?$"#)
+        else { return false }
+        let range = NSRange(segment.startIndex..<segment.endIndex, in: segment)
+        return re.firstMatch(in: segment, options: [], range: range) != nil
     }
 
     /// 这一段是不是只有赋值（`f=.env`、`export K=.env`）。
@@ -3892,8 +3943,13 @@ enum ShellCommandPolicy {
         default: hooks = []
         }
         if hooks.isEmpty { return false }
+        let safe = knownSafeLongOptions(verb: verb)
         for a in args {
             guard let name = longOptionName(a), name.count >= 3 else { continue }
+            // 精确命中的已知安全选项不是钩子的缩写：GNU getopt_long
+            // 精确匹配优先，tar --list 就是列目录，不是
+            // --listed-incremental 的缩写。精确命中钩子本身仍先问。
+            if !hooks.contains(name), safe?.contains(name) == true { continue }
             if hooks.contains(where: { $0.hasPrefix(name) }) { return true }
         }
         return false
