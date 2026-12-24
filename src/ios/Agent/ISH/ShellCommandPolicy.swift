@@ -185,6 +185,18 @@ enum ShellCommandPolicy {
         // 只看 basename：`/root/.e*` 的 basename 是 `.e*`。
         let base = (token as NSString).lastPathComponent
         guard !base.isEmpty else { return false }
+        regexCacheLock.lock()
+        let cached = globSecretCache[base]
+        regexCacheLock.unlock()
+        if let cached = cached { return cached }
+        let result = globMatchesSecretNameUncached(base)
+        regexCacheLock.lock()
+        if globSecretCache.count < 1024 { globSecretCache[base] = result }
+        regexCacheLock.unlock()
+        return result
+    }
+
+    private static func globMatchesSecretNameUncached(_ base: String) -> Bool {
         var pattern = "^"
         for ch in base {
             switch ch {
@@ -196,7 +208,7 @@ enum ShellCommandPolicy {
             }
         }
         pattern += "$"
-        guard let re = try? NSRegularExpression(pattern: pattern) else { return false }
+        guard let re = cachedRegex(pattern) else { return false }
         for name in secretFileNames {
             let range = NSRange(name.startIndex..<name.endIndex, in: name)
             if re.firstMatch(in: name, options: [], range: range) != nil { return true }
@@ -211,8 +223,8 @@ enum ShellCommandPolicy {
     /// 判段时遇到 `$f` 就当出现密钥名。
     static func secretAliasNames(in command: String) -> Set<String> {
         var names = Set<String>()
-        guard let re = try? NSRegularExpression(
-            pattern: #"(?:^|[;&|(\s])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)(\+?)=([^\s;&|)]+)"#) else { return names }
+        guard let re = cachedRegex(
+             #"(?:^|[;&|(\s])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)(\+?)=([^\s;&|)]+)"#) else { return names }
         // 先把反斜杠转义还原掉再收集别名。
         //
         // `f=\.env; cat $f` 里，值在文本上是 `\.env`，直接判命中不了名字规则，
@@ -258,7 +270,7 @@ enum ShellCommandPolicy {
     static func resolveVariables(in text: String, values: [String: String]) -> String {
         var current = text
         for _ in 0..<3 {
-            guard let re = try? NSRegularExpression(pattern: #"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?"#) else { return current }
+            guard let re = cachedRegex(#"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?"#) else { return current }
             let range = NSRange(current.startIndex..<current.endIndex, in: current)
             let matches = re.matches(in: current, options: [], range: range)
             if matches.isEmpty { return current }
@@ -326,7 +338,7 @@ enum ShellCommandPolicy {
     private static let benignTemplatePattern = #"\.env\.(example|sample|template|dist)(?=$|[\s;|&()<>\]}])"#
 
     private static func stripBenignTemplates(_ text: String) -> String {
-        guard let re = try? NSRegularExpression(pattern: benignTemplatePattern, options: [.caseInsensitive]) else { return text }
+        guard let re = cachedRegex(benignTemplatePattern, options: [.caseInsensitive]) else { return text }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return re.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: " ")
     }
@@ -348,18 +360,31 @@ enum ShellCommandPolicy {
         if let hit = firstMatch(secretNamePatterns, in: text) { return hit }
         // 命令拼接先整段还原：`cat $(echo .e)nv` 里的替换横跨 token 边界，
         // 先切 token 就永远拼不回来。还原后再切。
+        // 同一 token 重复出现只判一次（cat *.txt 两万次），
+        // 不带密钥子串也不带通配的候选直接跳过正则。
+        var tokenMemo: [String: String?] = [:]
         for restored in substituteLiteralCommandSubstitutions(text) {
             for token in restored.split(whereSeparator: { " \t;|&()<>".contains($0) }) {
                 let t = String(token)
-                for candidate in expandedCandidates(t) {
-                    if globMatchesSecretName(candidate) { return candidate }
-                    if firstMatch(secretNamePatterns, in: candidate) != nil { return candidate }
+                if let memo = tokenMemo[t] {
+                    if let hit = memo { return hit }
+                    continue
                 }
+                var hit: String? = nil
+                for candidate in expandedCandidates(t) {
+                    if !candidateMayMentionSecret(candidate) { continue }
+                    if globMatchesSecretName(candidate) { hit = candidate; break }
+                    if firstMatch(secretNamePatterns, in: candidate) != nil {
+                        hit = candidate; break
+                    }
+                }
+                if tokenMemo.count < 8192 { tokenMemo[t] = .some(hit) }
+                if let hit = hit { return hit }
             }
         }
         // 变量间接
         if !aliases.isEmpty {
-            guard let re = try? NSRegularExpression(pattern: #"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?"#) else { return nil }
+            guard let re = cachedRegex(#"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?"#) else { return nil }
             let range = NSRange(segment.startIndex..<segment.endIndex, in: segment)
             for m in re.matches(in: segment, options: [], range: range) {
                 guard let r = Range(m.range(at: 1), in: segment) else { continue }
@@ -368,6 +393,20 @@ enum ShellCommandPolicy {
             }
         }
         return nil
+    }
+
+
+    /// 候选 token 有没有可能提到密钥：带通配、或含密钥名字串才值得跑正则。
+    private static func candidateMayMentionSecret(_ candidate: String) -> Bool {
+        if candidate.contains("*") || candidate.contains("?")
+            || candidate.contains("[") || candidate.contains("{") {
+            return true
+        }
+        let lower = candidate.lowercased()
+        return [".env", ".pem", ".key", ".p12", ".pfx", "keystore", "id_",
+                "netrc", "credential", "secret", "shadow", "mobileprovision",
+                "hosts.y", "config.json", "npmrc", "kube",
+                "git-credentials"].contains(where: { lower.contains($0) })
     }
 
     /// 这一段是不是「纯写」——只往密钥文件里写，不读出来。
@@ -409,14 +448,14 @@ enum ShellCommandPolicy {
         // 选项可以带参数：`install -m 600 .env.example .env` 里 `-m 600` 是
         // 两段。先试「带参数选项」，再试「纯开关选项」，两个都不行就不认。
         let optionAware = #"^(cp|install)\s+(?:(?:-\S+\s+\S+)\s+|(?:-\S+)\s+)*([^-\s]\S*)\s+([^\s]+)$"#
-        guard let re = try? NSRegularExpression(pattern: optionAware) else { return false }
+        guard let re = cachedRegex(optionAware) else { return false }
         let range = NSRange(segment.startIndex..<segment.endIndex, in: segment)
         guard let m = re.firstMatch(in: segment, options: [], range: range),
               let srcRange = Range(m.range(at: 2), in: segment),
               let dstRange = Range(m.range(at: 3), in: segment) else { return false }
         let source = String(segment[srcRange])
         let dest = String(segment[dstRange])
-        guard let benign = try? NSRegularExpression(pattern: benignTemplatePattern, options: [.caseInsensitive]) else { return false }
+        guard let benign = cachedRegex(benignTemplatePattern, options: [.caseInsensitive]) else { return false }
         let sourceRange = NSRange(source.startIndex..<source.endIndex, in: source)
         guard benign.firstMatch(in: source, options: [], range: sourceRange) != nil else { return false }
         return firstMatch(secretNamePatterns, in: dest) != nil || globMatchesSecretName(dest)
@@ -425,7 +464,7 @@ enum ShellCommandPolicy {
     /// 这段的输出目标里，有没有一个就是密钥文件（`> .env`、`>> .env`、`tee .env`）。
     private static func writesIntoTargetFile(_ segment: String) -> Bool {
         // `> x` / `>> x` 的目标
-        if let re = try? NSRegularExpression(pattern: #">>?\s*([^\s;|&<>]+)"#) {
+        if let re = cachedRegex(#">>?\s*([^\s;|&<>]+)"#) {
             let range = NSRange(segment.startIndex..<segment.endIndex, in: segment)
             for m in re.matches(in: segment, options: [], range: range) {
                 guard let r = Range(m.range(at: 1), in: segment) else { continue }
@@ -455,7 +494,7 @@ enum ShellCommandPolicy {
     /// 但 `ls $(cat .env)` 是当场读，不能放。
     private static func isMetadataOnly(_ segment: String) -> Bool {
         let trimmed = segment.trimmingCharacters(in: .whitespaces)
-        guard let re = try? NSRegularExpression(pattern: metadataCommandPattern) else { return false }
+        guard let re = cachedRegex(metadataCommandPattern) else { return false }
         let range = NSRange(trimmed.startIndex..<trimmed.endIndex, in: trimmed)
         guard re.firstMatch(in: trimmed, options: [], range: range) != nil else { return false }
         // 带命令替换/反引号/进程替换/管道 → 不是纯看
@@ -488,7 +527,7 @@ enum ShellCommandPolicy {
     /// 取出一段里所有输入重定向的来源：`< x`、`<.env`、`0< file`。
     /// 跳过 `<(…)` 进程替换（那是另一个检查管的事）和 `2<&1` 这种 fd 复制。
     private static func redirectSources(_ segment: String) -> [String] {
-        guard let re = try? NSRegularExpression(pattern: #"(^|[^0-9&])<\s*([^\s<>&|;(]+)"#) else { return [] }
+        guard let re = cachedRegex(#"(^|[^0-9&])<\s*([^\s<>&|;(]+)"#) else { return [] }
         let range = NSRange(segment.startIndex..<segment.endIndex, in: segment)
         return re.matches(in: segment, options: [], range: range).compactMap { m in
             Range(m.range(at: 2), in: segment).map { String(segment[$0]) }
@@ -575,8 +614,8 @@ enum ShellCommandPolicy {
     }
 
     private static func firstLiteralSubstitution(in text: String) -> LiteralSubstitution? {
-        guard let re = try? NSRegularExpression(
-            pattern: #"\$\(\s*(?:echo|printf)\s+['"]?([^'"')\s]+)['"]?\s*\)|`\s*(?:echo|printf)\s+([^`]+?)\s*`"#) else { return nil }
+        guard let re = cachedRegex(
+             #"\$\(\s*(?:echo|printf)\s+['"]?([^'"')\s]+)['"]?\s*\)|`\s*(?:echo|printf)\s+([^`]+?)\s*`"#) else { return nil }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         guard let m = re.firstMatch(in: text, options: [], range: range),
               let full = Range(m.range, in: text) else { return nil }
@@ -629,8 +668,8 @@ enum ShellCommandPolicy {
 
     /// 这一段是不是只有赋值（`f=.env`、`export K=.env`）。
     private static func isAssignmentOnly(_ segment: String) -> Bool {
-        guard let re = try? NSRegularExpression(
-            pattern: #"^(export\s+)?[A-Za-z_][A-Za-z0-9_]*=\S*$"#) else { return false }
+        guard let re = cachedRegex(
+             #"^(export\s+)?[A-Za-z_][A-Za-z0-9_]*=\S*$"#) else { return false }
         let range = NSRange(segment.startIndex..<segment.endIndex, in: segment)
         return re.firstMatch(in: segment, options: [], range: range) != nil
     }
@@ -650,7 +689,7 @@ enum ShellCommandPolicy {
     private static func rootWipeHit(in command: String) -> String? {
         for segment in command.split(whereSeparator: { $0 == ";" || $0 == "|" }) {
             let part = String(segment)
-            guard let re = try? NSRegularExpression(pattern: #"\brm\s+-[a-zA-Z]+\s+(.+)$"#),
+            guard let re = cachedRegex(#"\brm\s+-[a-zA-Z]+\s+(.+)$"#),
                   let m = re.firstMatch(in: part, options: [],
                                         range: NSRange(part.startIndex..<part.endIndex, in: part)),
                   let r = Range(m.range(at: 1), in: part) else { continue }
@@ -725,49 +764,76 @@ enum ShellCommandPolicy {
             s = String(s.prefix(65536))
             inputOverflow = true
         }
-        // ANSI-C / printf 式转义：\xNN 十六进制、\NNN 八进制
-        if let re = try? NSRegularExpression(pattern: #"\\x([0-9a-fA-F]{2})"#) {
-            for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed() {
-                if let r = Range(m.range, in: s), let vr = Range(m.range(at: 1), in: s),
-                   let v = UInt8(s[vr], radix: 16) {
-                    s.replaceSubrange(r, with: String(UnicodeScalar(v)))
+        // ANSI-C / printf 式转义 + 命令替换拼名，单趟线性拼结果：
+        // 旧写法逐个匹配 replaceSubrange，成串转义/替换直接平方级。
+        // 先一趟解 \xNN 十六进制、\NNN 八进制，
+        // 再一趟把 $(echo tog)ether / `echo tog`ether / $(printf tog)
+        // 还原（echo/printf 的开关 -n/-e 不是输出，printf 格式串也不是：
+        // $(echo -n r)m 拼的是 rm，$(printf %s r) 同理）。
+        if s.contains("\\") {
+            if let re = cachedRegex(#"\\x([0-9a-fA-F]{2})|\\([0-7]{3})"#) {
+                var out = ""
+                out.reserveCapacity(s.count)
+                var cursor = s.startIndex
+                for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)) {
+                    guard let full = Range(m.range, in: s) else { continue }
+                    out += s[cursor..<full.lowerBound]
+                    var decoded: String? = nil
+                    if m.range(at: 1).location != NSNotFound,
+                       let vr = Range(m.range(at: 1), in: s),
+                       let v = UInt8(s[vr], radix: 16) {
+                        decoded = String(UnicodeScalar(v))
+                    } else if m.range(at: 2).location != NSNotFound,
+                              let vr = Range(m.range(at: 2), in: s),
+                              let v = UInt8(s[vr], radix: 8),
+                              v >= 0x20, v < 0x7f {
+                        decoded = String(UnicodeScalar(v))
+                    }
+                    out += decoded ?? String(s[full])
+                    cursor = full.upperBound
                 }
+                out += s[cursor...]
+                s = out
             }
         }
-        if let re = try? NSRegularExpression(pattern: #"\\([0-7]{3})"#) {
-            for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed() {
-                if let r = Range(m.range, in: s), let vr = Range(m.range(at: 1), in: s),
-                   let v = UInt8(s[vr], radix: 8), v >= 0x20, v < 0x7f {
-                    s.replaceSubrange(r, with: String(UnicodeScalar(v)))
+        if s.contains("$(") || s.contains("`") {
+            if let re = cachedRegex(
+                #"\$\(\s*(echo|printf)\s+([^)]*)\)|`\s*(echo|printf)\s+([^`]*)`"#) {
+                var out = ""
+                out.reserveCapacity(s.count)
+                var cursor = s.startIndex
+                for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)) {
+                    guard let full = Range(m.range, in: s) else { continue }
+                    let nameRange = m.range(at: 1).location != NSNotFound
+                        ? Range(m.range(at: 1), in: s)
+                        : Range(m.range(at: 3), in: s)
+                    let innerRange = m.range(at: 2).location != NSNotFound
+                        ? Range(m.range(at: 2), in: s)
+                        : Range(m.range(at: 4), in: s)
+                    guard let nameRange = nameRange,
+                          let innerRange = innerRange else { continue }
+                    out += s[cursor..<full.lowerBound]
+                    var words = s[innerRange].split(separator: " ").map(String.init)
+                        .filter { !$0.hasPrefix("-") }
+                    if s[nameRange] == "printf", let first = words.first,
+                       first.contains("%") {
+                        words = Array(words.dropFirst())
+                    }
+                    out += words.joined(separator: " ")
+                    cursor = full.upperBound
                 }
-            }
-        }
-        // 命令替换拼名：$(echo tog)ether / `echo tog`ether / $(printf tog)
-        // echo/printf 的开关（-n/-e）不是输出，printf 的格式串也不是：
-        // $(echo -n r)m 拼的是 rm，$(printf %s r) 同理，
-        // P=$(echo -n /var/minis/shared/tog) 的值也靠这步先还原。
-        for pattern in [#"\$\(\s*(echo|printf)\s+([^)]*)\)"#, #"`\s*(echo|printf)\s+([^`]*)`"#] {
-            guard let re = try? NSRegularExpression(pattern: pattern) else { continue }
-            for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed() {
-                guard let full = Range(m.range, in: s),
-                      let nameRange = Range(m.range(at: 1), in: s),
-                      let innerRange = Range(m.range(at: 2), in: s) else { continue }
-                var words = s[innerRange].split(separator: " ").map(String.init)
-                    .filter { !$0.hasPrefix("-") }
-                if s[nameRange] == "printf", let first = words.first, first.contains("%") {
-                    words = Array(words.dropFirst())
-                }
-                s.replaceSubrange(full, with: words.joined(separator: " "))
+                out += s[cursor...]
+                s = out
             }
         }
         // ${IFS}/$IFS 是词分隔符：rm${IFS}/var/... 就是 rm /var/...
         s = s.replacingOccurrences(of: "${IFS}", with: " ")
-        if let re = try? NSRegularExpression(pattern: #"\$IFS(?![A-Za-z0-9_])"#) {
+        if let re = cachedRegex(#"\$IFS(?![A-Za-z0-9_])"#) {
             s = re.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s),
                                             withTemplate: " ")
         }
         // 变量默认值拼名：${A:-tog}ether / ${A-tog} / ${A:=tog} / ${A:+tog}
-        if let re = try? NSRegularExpression(pattern: #"\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=+]([^}]*)\}"#) {
+        if let re = cachedRegex(#"\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=+]([^}]*)\}"#) {
             s = re.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s), withTemplate: "$1")
         }
         // 简单变量赋值展开：NAME=value / NAME+=value 按出现顺序累积
@@ -783,7 +849,7 @@ enum ShellCommandPolicy {
         // 单次就能上亿格，重复展开更甚。跨长度/跨展开累计收费
         // （模式长 × 候选长），耗尽就溢出标记 fail closed。
         var globWorkBudget = 4000000
-        if let re = try? NSRegularExpression(pattern: #"(?:^|[;|&\s])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)(\+?)=([^\s;|&]+)"#) {
+        if let re = cachedRegex(#"(?:^|[;|&\s])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)(\+?)=([^\s;|&]+)"#) {
             for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)) {
                 guard let kr = Range(m.range(at: 1), in: s),
                       let opr = Range(m.range(at: 2), in: s),
@@ -947,13 +1013,27 @@ enum ShellCommandPolicy {
                         ("\\$\\{#" + k + "\\}", { _, _ in "\(v.count)" }),
                     ]
                     for (pattern, build) in forms {
-                        guard let re = try? NSRegularExpression(pattern: pattern) else { continue }
-                        for m in re.matches(in: s, range: NSRange(s.startIndex..., in: s)).reversed() {
-                            if let r = Range(m.range, in: s), let out = build(m, s) {
-                                s.replaceSubrange(r, with: out)
+                        guard let re = cachedRegex(pattern) else { continue }
+                        let formMatches = re.matches(
+                            in: s, range: NSRange(s.startIndex..., in: s))
+                        if formMatches.isEmpty { continue }
+                        var built = ""
+                        built.reserveCapacity(min(s.count, 32768))
+                        var cursor = s.startIndex
+                        for m in formMatches {
+                            guard let r = Range(m.range, in: s) else { continue }
+                            built += s[cursor..<r.lowerBound]
+                            if let out = build(m, s) {
+                                built += out
                                 changed = true
+                            } else {
+                                built += s[r]
                             }
+                            cursor = r.upperBound
+                            if built.count > 32768 { break }
                         }
+                        if cursor < s.endIndex { built += s[cursor...] }
+                        s = built
                         if s.count > 32768 { substitutionOverflow = true; break }
                     }
                 }
@@ -968,17 +1048,23 @@ enum ShellCommandPolicy {
                     changed = true
                 }
                 if s.contains("$\(k)"),
-                   let re = try? NSRegularExpression(pattern: "\\$" + k + "(?![A-Za-z0-9_])") {
+                   let re = cachedRegex("\\$" + k + "(?![A-Za-z0-9_])") {
                     let allMatches = re.matches(in: s, range: NSRange(s.startIndex..., in: s))
                     if s.count + allMatches.count * v.count > 32768 {
                         substitutionOverflow = true; break
                     }
-                    for m in allMatches.reversed() {
-                        if let r = Range(m.range, in: s) {
-                            s.replaceSubrange(r, with: v)
-                            changed = true
-                        }
+                    var built = ""
+                    built.reserveCapacity(min(s.count + allMatches.count * v.count, 32768))
+                    var cursor = s.startIndex
+                    for m in allMatches {
+                        guard let r = Range(m.range, in: s) else { continue }
+                        built += s[cursor..<r.lowerBound]
+                        built += v
+                        cursor = r.upperBound
                     }
+                    built += s[cursor...]
+                    s = built
+                    changed = true
                 }
                 if s.count > 32768 { substitutionOverflow = true; break }
             }
@@ -991,7 +1077,7 @@ enum ShellCommandPolicy {
         // 字符串拼接：'sha'+'red'（引号已被 normalize 去掉）拼回 shared，
         // getattr(z,'ext'+'ract') 拼回 extract。赋值 += 上面已处理完，
         // 这里只拼词字符之间的 +。
-        if let re = try? NSRegularExpression(pattern: #"([A-Za-z0-9_/])\s*\+\s*([A-Za-z0-9_/])"#) {
+        if let re = cachedRegex(#"([A-Za-z0-9_/])\s*\+\s*([A-Za-z0-9_/])"#) {
             for _ in 0..<8 {
                 let joined = re.stringByReplacingMatches(in: s, range: NSRange(s.startIndex..., in: s),
                                                          withTemplate: "$1$2")
@@ -1472,8 +1558,8 @@ enum ShellCommandPolicy {
     /// {e..e} / {1..9} / {a..z} 范围组的位置与展开值（封顶生成）。
     private static func braceRange(in segment: String)
         -> (range: Range<String.Index>, values: [String])? {
-        guard let re = try? NSRegularExpression(
-            pattern: #"\{(-?[0-9]+|[A-Za-z])\.\.(-?[0-9]+|[A-Za-z])(?:\.\.-?[0-9]+)?\}"#),
+        guard let re = cachedRegex(
+             #"\{(-?[0-9]+|[A-Za-z])\.\.(-?[0-9]+|[A-Za-z])(?:\.\.-?[0-9]+)?\}"#),
               let m = re.firstMatch(in: segment,
                                     range: NSRange(segment.startIndex..., in: segment)),
               let full = Range(m.range, in: segment),
@@ -1521,21 +1607,26 @@ enum ShellCommandPolicy {
     static func extglobSimplified(_ text: String) -> String {
         var s = text
         for _ in 0..<8 {
-            guard let re = try? NSRegularExpression(
-                pattern: #"([@?!+*])\(([^()]*)\)"#) else { break }
+            guard let re = cachedRegex(#"([@?!+*])\(([^()]*)\)"#) else { break }
             let matches = re.matches(in: s, range: NSRange(s.startIndex..., in: s))
             if matches.isEmpty { break }
-            for m in matches.reversed() {
+            var out = ""
+            out.reserveCapacity(s.count)
+            var cursor = s.startIndex
+            for m in matches {
                 guard let full = Range(m.range, in: s),
                       let opr = Range(m.range(at: 1), in: s),
                       let inner = Range(m.range(at: 2), in: s) else { continue }
+                out += s[cursor..<full.lowerBound]
                 if s[opr] == "!" {
-                    s.replaceSubrange(full, with: "*")
+                    out += "*"
                 } else {
-                    let first = s[inner].split(separator: "|").first.map(String.init) ?? ""
-                    s.replaceSubrange(full, with: first)
+                    out += s[inner].split(separator: "|").first.map(String.init) ?? ""
                 }
+                cursor = full.upperBound
             }
+            out += s[cursor...]
+            s = out
         }
         return s
     }
@@ -1809,8 +1900,8 @@ enum ShellCommandPolicy {
     /// 构造中封顶的各处与这里同一口径，耗尽时 fail closed。
     private static func overflowSuspected(_ command: String) -> Bool {
         if command.count > 65536 { return true }
-        guard let re = try? NSRegularExpression(
-            pattern: #"(?:^|[;|&\s])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)(\+?)=([^\s;|&]+)"#)
+        guard let re = cachedRegex(
+             #"(?:^|[;|&\s])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)(\+?)=([^\s;|&]+)"#)
         else { return false }
         let matches = re.matches(in: command, range: NSRange(command.startIndex..., in: command))
         if matches.count > 64 { return true }
@@ -2436,7 +2527,7 @@ enum ShellCommandPolicy {
             while pos < chars.count {
                 let ch = chars[pos]
                 if ch == "x" || ch == "X" { return true }
-                if ["e", "t", "d", "E", "S", "j"].contains(ch) {
+                if ["e", "t", "d", "E", "S", "j", "o"].contains(ch) {
                     if pos == chars.count - 1 { i += 1 }
                     break
                 }
@@ -2447,18 +2538,35 @@ enum ShellCommandPolicy {
     }
 
     /// fd 执行开关之前的搜索位置参数（第一个是模式，第二个起是路径）。
+    /// --search-path / --base-directory 的值就是搜索根目录，
+    /// 必须算进路径里，不能被模式位吞掉（fd --search-path 共享 -x rm）。
     private static func fdSearchPaths(_ args: [String]) -> [String] {
-        var out: [String] = []
+        var positionals: [String] = []
+        var roots: [String] = []
+        let valueLong: Set<String> = [
+            "extension", "type", "max-depth", "min-depth", "exact-depth",
+            "exclude", "size", "threads", "changed-within",
+            "changed-before", "owner", "format", "color", "path-separator",
+            "max-results", "search-path", "base-directory", "ignore-file",
+        ]
         var i = 0
         while i < args.count {
             let a = args[i]; i += 1
             if a == "--exec" || a == "--exec-batch"
                 || a.hasPrefix("--exec=") || a.hasPrefix("--exec-batch=") { break }
-            if a.hasPrefix("--") {
-                if !a.contains("="),
-                   ["--extension", "--type", "--max-depth", "--exclude",
-                    "--size", "--threads", "--changed-within",
-                    "--changed-before", "--owner"].contains(a) { i += 1 }
+            if let name = longOptionName(a) {
+                if valueLong.contains(name) {
+                    var value: String? = nil
+                    if let eq = a.firstIndex(of: "=") {
+                        value = String(a[a.index(after: eq)...])
+                    } else if i < args.count {
+                        value = args[i]; i += 1
+                    }
+                    if ["search-path", "base-directory"].contains(name),
+                       let value = value {
+                        roots.append(value)
+                    }
+                }
                 continue
             }
             if a.hasPrefix("-"), a.count > 1 {
@@ -2468,7 +2576,7 @@ enum ShellCommandPolicy {
                 while pos < chars.count {
                     let ch = chars[pos]
                     if ch == "x" || ch == "X" { stop = true; break }
-                    if ["e", "t", "d", "E", "S", "j"].contains(ch) {
+                    if ["e", "t", "d", "E", "S", "j", "o"].contains(ch) {
                         if pos == chars.count - 1 { i += 1 }
                         break
                     }
@@ -2477,9 +2585,12 @@ enum ShellCommandPolicy {
                 if stop { break }
                 continue
             }
-            out.append(a)
+            positionals.append(a)
         }
-        return out
+        if positionals.isEmpty && roots.isEmpty { return [] }
+        // 第一个位置是模式（没有模式时占位），根目录和其余位置都是路径
+        return [positionals.first ?? ""] + roots
+            + Array(positionals.dropFirst())
     }
 
     /// fd/find 执行开关后面真正跑的命令参数（不含命令本身和 {} 占位）：
@@ -2489,6 +2600,15 @@ enum ShellCommandPolicy {
         while i < args.count {
             let a = args[i]; i += 1
             var command: String? = nil
+            if verb == "fd", let name = longOptionName(a),
+               ["extension", "type", "max-depth", "min-depth", "exact-depth",
+                "exclude", "size", "threads", "changed-within",
+                "changed-before", "owner", "format", "color",
+                "path-separator", "max-results", "search-path",
+                "base-directory", "ignore-file"].contains(name) {
+                if !a.contains("=") { i += 1 }
+                continue
+            }
             if verb == "fd" {
                 if a == "--exec" || a == "--exec-batch" {
                     if i < args.count { command = args[i]; i += 1 }
@@ -2509,7 +2629,7 @@ enum ShellCommandPolicy {
                             } else { command = rest }
                             break
                         }
-                        if ["e", "t", "d", "E", "S", "j"].contains(ch) {
+                        if ["e", "t", "d", "E", "S", "j", "o"].contains(ch) {
                             if pos == chars.count - 1 { i += 1 }
                             break
                         }
@@ -2532,24 +2652,9 @@ enum ShellCommandPolicy {
         return []
     }
 
-    /// 只读动词的执行钩子形态：rg --pre、man -P、sort --compress-program、
-    /// awk system()。跑的是外部程序，目标在共享外也证明不了，先问。
+    /// 执行钩子形态（旧入口，统一走 hookFormAsk 类规则）。
     private static func execHookForm(verb: String, args: [String]) -> Bool {
-        switch verb {
-        case "rg":
-            return args.contains { $0 == "--pre" || $0.hasPrefix("--pre=") }
-        case "man":
-            return shortFlagPresent(args, flags: ["P"], valueLetters: ["M", "S", "s"])
-                || args.contains { $0 == "--pager" || $0.hasPrefix("--pager=") }
-        case "sort":
-            return args.contains {
-                $0 == "--compress-program" || $0.hasPrefix("--compress-program=")
-            }
-        case "awk", "gawk", "mawk":
-            return args.contains { $0.contains("system(") || $0.contains("getline") }
-        default:
-            return false
-        }
+        hookFormAsk(verb: verb, args: args)
     }
 
     /// 字面路径归一：`//var/minis/./shared` 和 `/var/minis/shared` 是同一个
@@ -2878,14 +2983,26 @@ enum ShellCommandPolicy {
                 || positionalArgs(args, valueLetters: ["l", "s", "c", "g", "o"],
                                   valueLongOptions: []).count >= 2
         case "history":
+            // -wa 组合：w/a 是开关，文件是后面的位置参数（extractTargets 收集）
             return shortFlagPresent(args, flags: ["w", "a"],
-                                    valueLetters: ["r", "n"])
+                                    valueLetters: ["r", "n", "d", "s"])
         case "less", "more", "most":
             return shortFlagPresent(args, flags: ["o", "O"],
-                                    valueLetters: ["p", "x", "j", "z", "y", "b", "h"])
+                                    valueLetters: ["p", "x", "j", "z", "y", "b", "h", "k"])
                 || args.contains {
                     $0 == "--log-file" || $0.hasPrefix("--log-file=")
                 }
+        case "info":
+            return shortFlagPresent(args, flags: ["o"],
+                                    valueLetters: ["d", "f", "n"])
+                || args.contains {
+                    $0 == "--output" || $0.hasPrefix("--output=")
+                }
+        case "file":
+            // -C/--compile 把 magic 编译结果写进当前目录
+            return shortFlagPresent(args, flags: ["C"],
+                                    valueLetters: ["m", "e", "f", "F", "P", "S"])
+                || args.contains("--compile")
         default:
             return false
         }
@@ -2912,10 +3029,19 @@ enum ShellCommandPolicy {
         if verb == "tree" { skipValueOptions.formUnion(["-L", "-P", "-I"]) }
         if verb == "history" {
             targetValueOptions.formUnion(["-w", "-a"])
-            skipValueOptions.formUnion(["-r", "-n"])
+            skipValueOptions.formUnion(["-r", "-n", "-d", "-s"])
         }
         if ["less", "more", "most"].contains(verb) {
-            skipValueOptions.formUnion(["-p", "-x", "-j", "-z", "-y", "-b", "-h"])
+            skipValueOptions.formUnion(["-p", "-x", "-j", "-z", "-y", "-b", "-h", "-k"])
+        }
+        if verb == "info" {
+            skipValueOptions.formUnion(["-d", "-f", "-n"])
+        }
+        if verb == "file" {
+            skipValueOptions.formUnion(["-m", "-e", "-f", "-F", "-P", "-S"])
+        }
+        if verb == "man" || verb == "bat" {
+            skipValueOptions.formUnion(["-M", "-m", "-S", "-s", "-L", "-e"])
         }
         if verb == "xxd" {
             // xxd 的 -o 是偏移量不是输出文件，输出是第二个位置参数。
@@ -2932,10 +3058,78 @@ enum ShellCommandPolicy {
             skipValueOptions.formUnion(["-F", "--field-separator", "-v", "--assign"])
         }
         if ["install", "mkdir"].contains(verb) {
-            skipValueOptions.formUnion(["-m", "--mode"])
+            skipValueOptions.formUnion(["-m", "--mode", "-o", "-g", "-S",
+                                        "--owner", "--group", "--suffix",
+                                        "--strip-program"])
+            if verb == "install" {
+                // install -o 是属主不是输出文件
+                targetValueOptions.remove("-o")
+            }
         }
         if verb == "git" { skipValueOptions.formUnion(["-m", "--message"]) }
-        if verb == "curl" { skipValueOptions.formUnion(["-m", "--max-time"]) }
+        if verb == "curl" {
+            // curl 的写文件选项都是落盘目标；-C/-t 是偏移/选项值不是目录
+            targetValueOptions.remove("-C")
+            targetValueOptions.remove("-t")
+            targetValueOptions.formUnion([
+                "-D", "-c", "--dump-header", "--cookie-jar", "--trace",
+                "--trace-ascii", "--libcurl", "--etag-save", "--alt-svc",
+                "--hsts", "--output-dir",
+            ])
+            skipValueOptions.formUnion([
+                "-m", "--max-time", "-K", "--config", "-b", "--cookie",
+                "-E", "--cert", "--key", "--cacert", "-x", "--proxy",
+                "-F", "--form", "-T", "--upload-file", "-C",
+                "--continue-at", "-w", "--write-out", "-y", "-Y", "-z",
+                "--time-cond", "-t", "--telnet-option",
+            ])
+        }
+        if verb == "wget" {
+            targetValueOptions.remove("-C")
+            targetValueOptions.remove("-t")
+            targetValueOptions.formUnion([
+                "-P", "--directory-prefix", "-a", "--append-output",
+                "--save-cookies", "--output-file",
+            ])
+            skipValueOptions.formUnion([
+                "-i", "--input-file", "-U", "--user-agent", "-T",
+                "--timeout", "-t", "--tries", "-w", "--wait", "-l",
+                "--level", "-A", "--accept", "-R", "--reject", "-D",
+                "--domains", "-X", "--exclude-directories", "-I",
+                "--include-directories", "-B", "--base", "-e", "--execute",
+                "--header", "--post-data", "--post-file", "--user",
+                "--password", "--referer", "--load-cookies",
+            ])
+        }
+        if verb == "scp" || verb == "ssh" || verb == "sftp" {
+            skipValueOptions.formUnion(["-o", "-P", "-i", "-l", "-c", "-F",
+                                        "-S", "-J"])
+        }
+        if verb == "rsync" {
+            skipValueOptions.formUnion(["-e", "--rsh", "-f", "--filter",
+                                        "--exclude", "--include", "--timeout",
+                                        "--bwlimit", "--out-format",
+                                        "--rsync-path", "-B", "-T",
+                                        "--block-size", "--temp-dir"])
+            targetValueOptions.formUnion(["--log-file"])
+        }
+        if verb == "split" || verb == "csplit" {
+            skipValueOptions.formUnion(["-b", "-l", "-n", "-a", "--bytes",
+                                        "--lines", "--number",
+                                        "--suffix-length",
+                                        "--additional-suffix", "--filter"])
+        }
+        if verb == "zip" {
+            targetValueOptions.insert("-b")
+            skipValueOptions.formUnion(["-x", "-P", "--exclude",
+                                        "--password", "--test-command"])
+        }
+        if verb == "unzip" {
+            skipValueOptions.formUnion(["-x", "-P"])
+        }
+        if ["gzip", "gunzip", "bzip2", "bunzip2", "xz", "unxz"].contains(verb) {
+            skipValueOptions.formUnion(["-S", "--suffix"])
+        }
         if verb == "head" || verb == "tail" {
             skipValueOptions.formUnion(["-n", "--lines"])
         }
@@ -3015,7 +3209,14 @@ enum ShellCommandPolicy {
                                       "--target-directory", "--file",
                                       "--directory", "--target", "--prefix",
                                       "--root", "--log-file",
-                                      "--temporary-directory"]
+                                      "--temporary-directory",
+                                      "--dump-header", "--cookie-jar",
+                                      "--trace", "--trace-ascii",
+                                      "--libcurl", "--etag-save",
+                                      "--alt-svc", "--hsts", "--output-dir",
+                                      "--directory-prefix",
+                                      "--append-output", "--save-cookies",
+                                      "--output-file", "--output-document"]
                     if !value.isEmpty,
                        value.contains("/") || value.contains("$")
                         || value.contains("`") || value.hasPrefix("~")
@@ -3097,8 +3298,11 @@ enum ShellCommandPolicy {
         // find 的目标是谓词前的搜索路径，fd 的是模式后面的路径，
         // 两者执行开关后面跑的命令参数也算目标。
         switch verb {
-        case "sort", "tree", "history", "less", "more", "most",
-             "awk", "gawk", "mawk":
+        case "history":
+            // -wa 组合时文件在位置参数里，紧贴的 a 只是另一个开关
+            targets.append(contentsOf: positionals)
+        case "sort", "tree", "less", "more", "most",
+             "awk", "gawk", "mawk", "info", "file", "man", "bat":
             break
         case "uniq", "xxd":
             targets.append(contentsOf: positionals.dropFirst())
@@ -3125,6 +3329,1037 @@ enum ShellCommandPolicy {
             targets.append(t)
         }
         return targets
+    }
+
+    // MARK: - 钩子 / 配置文件 / 未知长选项（类规则，不逐个堵拼法）
+
+    /// 长选项的名字部分：--output=/x → output，--output → output。
+    private static func longOptionName(_ a: String) -> String? {
+        guard a.hasPrefix("--"), a.count > 2 else { return nil }
+        let body = a.dropFirst(2)
+        if let eq = body.firstIndex(of: "=") {
+            return String(body[..<eq])
+        }
+        return String(body)
+    }
+
+    /// 各动词短选项里带值的字母（值紧贴或占下一个 token）。
+    /// 未知长选项扫描靠它跳过值，不把值当选项误判。
+    private static func shortValueLetters(verb: String) -> Set<Character> {
+        switch verb {
+        case "grep", "egrep", "fgrep": return ["e", "f", "m", "A", "B", "C", "d", "D"]
+        case "rg": return ["e", "g", "t", "T", "m", "A", "B", "C", "j", "r"]
+        case "sort": return ["k", "t", "S", "o", "T"]
+        case "head", "tail": return ["n", "c"]
+        case "cut": return ["d", "f", "b", "c"]
+        case "uniq": return ["f", "s", "w"]
+        case "stat": return ["c"]
+        case "file": return ["m", "e", "f", "F", "P", "S"]
+        case "du": return ["d", "B"]
+        case "df": return ["t", "x", "B"]
+        case "jq": return ["L", "f"]
+        case "yq": return ["p", "o", "f", "L"]
+        case "diff", "cmp": return ["U", "W", "n"]
+        case "tree": return ["L", "P", "I", "o"]
+        case "less", "more", "most": return ["p", "x", "j", "z", "y", "b", "h", "k", "o", "O"]
+        case "man": return ["M", "m", "S", "s", "L", "P", "H", "e"]
+        case "info": return ["d", "f", "n", "o"]
+        case "bat": return []
+        case "fd": return ["e", "t", "d", "E", "S", "j", "o", "x", "X"]
+        case "sed": return ["e", "f", "l"]
+        case "awk", "gawk", "mawk": return ["F", "v", "f"]
+        case "tar": return ["f", "C", "T", "b", "L", "V", "K", "N", "g", "I", "F", "X"]
+        case "history": return ["r", "n", "d", "s"]
+        case "ls", "exa", "eza": return ["w", "T", "I"]
+        case "date": return ["d", "r", "f"]
+        case "od": return ["A", "t", "j", "N", "S", "w"]
+        case "strings": return ["n", "e", "t", "s"]
+        case "column": return ["c", "s", "o"]
+        case "nl": return ["b", "f", "h", "i", "l", "n", "s", "v", "w", "d"]
+        case "paste": return ["d"]
+        case "join": return ["e", "o", "t", "1", "2", "a", "v"]
+        case "look": return ["t"]
+        case "ps": return ["o", "p", "u", "g", "t", "G", "U", "s"]
+        case "top": return ["d", "n", "p", "u", "w"]
+        case "free": return ["c", "s"]
+        case "locate": return ["d", "l"]
+        case "kill": return ["s", "l"]
+        case "basename": return ["s", "a"]
+        case "tac": return ["s"]
+        case "fold": return ["w"]
+        case "expand": return ["t"]
+        case "seq": return ["f", "s"]
+        case "tr": return []
+        default: return []
+        }
+    }
+
+    /// 只读动词的已知安全长选项（精确匹配才算安全）。
+    /// GNU getopt_long 认缩写：sort --out=/共享 就是 --output，
+    /// 所以不在名单里的长选项（未知或缩写）一律先问，不逐个堵。
+    /// 返回 nil 表示这个动词不在未知长选项规则范围内（写动词另有钩子规则）。
+    private static func knownSafeLongOptions(verb: String) -> Set<String>? {
+        let generic: Set<String> = ["help", "version", "verbose", "quiet",
+                                    "silent", "color", "colour", "no-color",
+                                    "no-colour"]
+        var extra: Set<String>
+        switch verb {
+        case "ls", "exa", "eza":
+            extra = ["all", "almost-all", "author", "escape", "block-size",
+                     "ignore-backups", "directory", "dired", "classify",
+                     "file-type", "format", "full-time", "group-directories-first",
+                     "no-group", "human-readable", "si", "inode", "ignore",
+                     "hide", "indicator-style", "dereference", "literal",
+                     "numeric-uid-gid", "quote-name", "quoting-style", "reverse",
+                     "recursive", "size", "sort", "time", "time-style", "tabsize",
+                     "width", "context", "one-file-system", "long", "tree",
+                     "icons", "git", "header", "modified", "created", "accessed",
+                     "changed", "extension", "name", "group", "links", "blocks",
+                     "binary", "bytes", "decimal", "level", "only-dirs",
+                     "ignore-glob", "git-ignore", "no-icons", "no-permissions",
+                     "no-filesize", "no-user", "no-time", "octal-permissions",
+                     "smart-group", "stdin", "total-size", "dereference-links",
+                     "classify-symlinks", "show-symlinks", "follow-symlinks",
+                     "only-files", "recurse", "absolute", "oneline"]
+        case "cat":
+            extra = ["show-all", "number-nonblank", "ends", "number",
+                     "squeeze-blank", "show-tabs", "show-nonprinting"]
+        case "head", "tail":
+            extra = ["lines", "bytes", "zero-terminated", "follow", "retry",
+                     "pid", "max-unchanged-stats", "sleep-interval"]
+        case "grep", "egrep", "fgrep":
+            extra = ["extended-regexp", "fixed-strings", "basic-regexp",
+                     "perl-regexp", "regexp", "file", "ignore-case",
+                     "no-ignore-case", "word-regexp", "line-regexp", "null-data",
+                     "no-messages", "invert-match", "max-count", "byte-offset",
+                     "line-number", "line-buffered", "with-filename",
+                     "no-filename", "label", "only-matching", "binary-files",
+                     "text", "directories", "devices", "recursive",
+                     "dereference-recursive", "include", "exclude",
+                     "exclude-from", "exclude-dir", "files-without-match",
+                     "files-with-matches", "count", "initial-tab", "context",
+                     "before-context", "after-context", "group-separator",
+                     "no-group-separator", "null"]
+        case "rg":
+            extra = ["ignore-case", "smart-case", "fixed-strings",
+                     "word-regexp", "line-regexp", "multiline",
+                     "multiline-dotall", "null", "null-data", "invert-match",
+                     "count", "count-matches", "files", "files-with-matches",
+                     "files-without-match", "only-matching", "replace",
+                     "max-count", "max-depth", "max-filesize", "glob", "iglob",
+                     "type", "type-not", "type-list", "hidden", "no-ignore",
+                     "follow", "one-file-system", "threads", "context",
+                     "before-context", "after-context", "line-number",
+                     "column", "with-filename", "no-filename", "heading",
+                     "no-heading", "trim", "stats", "json", "sort", "sortr",
+                     "path-separator", "field-match-separator",
+                     "field-context-separator", "context-separator",
+                     "max-columns", "max-columns-preview", "binary", "text",
+                     "search-zip", "encoding", "engine", "pcre2", "unicode",
+                     "no-unicode", "crlf", "no-crlf", "mmap", "no-mmap",
+                     "ignore-file", "ignore-file-case-insensitive",
+                     "no-ignore-vcs", "no-ignore-dot", "no-ignore-global",
+                     "no-ignore-parent", "no-ignore-messages", "no-messages",
+                     "passthru", "vimgrep", "regexp", "file", "case-sensitive",
+                     "no-case-sensitive", "no-fixed-strings", "no-line-number",
+                     "no-column", "no-context", "no-stats", "no-json",
+                     "no-hidden", "no-follow", "no-text", "no-binary",
+                     "no-search-zip", "no-pcre2", "no-multiline", "no-trim",
+                     "no-heading", "no-with-filename", "no-ignore-file",
+                     "no-max-columns", "no-max-count", "no-max-depth",
+                     "no-max-filesize", "type-add", "type-clear", "files-with-matches"]
+        case "wc":
+            extra = ["bytes", "chars", "lines", "words", "max-line-length"]
+        case "sort":
+            extra = ["reverse", "numeric-sort", "human-numeric-sort",
+                     "month-sort", "general-numeric-sort", "version-sort",
+                     "random-sort", "key", "field-separator", "zero-terminated",
+                     "unique", "stable", "merge", "check", "debug", "parallel",
+                     "buffer-size", "batch-size", "ignore-leading-blanks",
+                     "dictionary-order", "ignore-case", "ignore-nonprinting"]
+        case "uniq":
+            extra = ["count", "repeated", "all-repeated", "unique",
+                     "skip-fields", "skip-chars", "check-chars",
+                     "zero-terminated", "group"]
+        case "cut":
+            extra = ["bytes", "characters", "fields", "delimiter",
+                     "only-delimited", "complement", "output-delimiter",
+                     "zero-terminated", "whitespace"]
+        case "tr":
+            extra = ["complement", "delete", "squeeze-repeats", "truncate-set1"]
+        case "pwd":
+            extra = ["logical", "physical"]
+        case "echo", "printf", "test", "[", "true", "false", "sleep", "yes",
+             "whoami", "groups", "tty", "expr", "factor", "history", "alias",
+             "declare", "local", "export", "readonly", "typeset", "shift",
+             "set", "shopt", "umask", "jobs", "fg", "bg", "wait", "return",
+             "break", "continue", "exit", "command", "builtin", "hash",
+             "help", "most", "getconf", "clear", "reset", "rev":
+            extra = ["null"]
+        case "stat":
+            extra = ["dereference", "file-system", "format", "printf", "terse"]
+        case "file":
+            extra = ["brief", "mime", "mime-type", "mime-encoding",
+                     "keep-going", "list", "null", "raw", "special-files",
+                     "uncompress", "magic-file", "files-from", "exclude",
+                     "exclude-quiet", "separator", "bytes", "apple",
+                     "extension", "no-pad", "preserve-date",
+                     "checking-printout", "debug", "parameter", "no-sandbox",
+                     "no-buffer", "dereference", "no-dereference"]
+        case "du":
+            extra = ["all", "apparent-size", "block-size", "bytes",
+                     "count-links", "dereference", "dereference-args",
+                     "human-readable", "si", "inode", "max-depth", "null",
+                     "separate-dirs", "summarize", "total", "threshold",
+                     "time", "time-style", "exclude", "exclude-from",
+                     "one-file-system", "no-dereference"]
+        case "df":
+            extra = ["all", "block-size", "human-readable", "si", "inodes",
+                     "local", "no-sync", "output", "portable", "sync",
+                     "total", "type", "print-type", "exclude-type"]
+        case "which", "type":
+            extra = ["all", "skip-alias", "skip-dot", "skip-tilde",
+                     "show-dot", "show-tilde", "read-alias", "read-functions"]
+        case "date":
+            extra = ["date", "iso-8601", "rfc-email", "rfc-3339", "reference",
+                     "utc", "universal", "debug", "resolution"]
+        case "hostname":
+            extra = ["fqdn", "short", "domain", "ip-address",
+                     "all-ip-addresses", "alias", "boot", "all-fqdns"]
+        case "uname":
+            extra = ["all", "kernel-name", "nodename", "kernel-release",
+                     "kernel-version", "machine", "processor",
+                     "hardware-platform", "operating-system"]
+        case "env", "printenv":
+            extra = ["ignore-environment", "null", "unset"]
+        case "basename":
+            extra = ["multiple", "suffix", "zero"]
+        case "dirname":
+            extra = ["zero"]
+        case "realpath", "readlink":
+            extra = ["canonicalize-existing", "canonicalize-missing",
+                     "logical", "physical", "no-newline", "quiet",
+                     "relative-to", "relative-base", "strip", "zero",
+                     "canonicalize", "no-symlinks"]
+        case "md5sum", "sha256sum", "shasum":
+            extra = ["binary", "text", "check", "ignore-missing", "status",
+                     "strict", "tag", "warn", "zero", "algorithm", "portable"]
+        case "xxd":
+            extra = ["bits", "cols", "groupsize", "len", "seek", "plain",
+                     "uppercase", "little-endian", "include", "postscript",
+                     "ebcdic", "autoskip"]
+        case "od":
+            extra = ["address-radix", "format", "output-duplicates",
+                     "read-bytes", "skip-bytes", "strings", "width",
+                     "traditional", "endian"]
+        case "strings":
+            extra = ["all", "bytes", "encoding", "format", "radix",
+                     "output-separator", "print-file-name", "data",
+                     "include-all-whitespace", "unicode"]
+        case "jq":
+            extra = ["compact-output", "null-input", "raw-input",
+                     "raw-output", "ascii-output", "sort-keys", "color-output",
+                     "monochrome-output", "tab", "indent", "stream",
+                     "stream-errors", "seq", "unbuffered", "exit-status",
+                     "arg", "argjson", "slurp", "rawfile", "slurpfile",
+                     "args", "jsonargs"]
+        case "yq":
+            extra = ["input-format", "output-format", "pretty-print",
+                     "indent", "colors", "no-colors", "unwrap-scalar",
+                     "null-input", "exit-status", "verbose", "expression",
+                     "front-matter", "header-preprocess",
+                     "xml-attribute-prefix", "xml-content-name",
+                     "xml-directive-name", "xml-proc-inst-prefix",
+                     "xml-skip-directives", "xml-skip-proc-inst",
+                     "xml-strict-mode", "xml-keep-namespace", "inplace",
+                     "in-place"]
+        case "diff":
+            extra = ["unified", "context", "brief", "report-identical-files",
+                     "recursive", "new-file", "minimal", "speed-large-files",
+                     "side-by-side", "width", "left-column",
+                     "suppress-common-lines", "expand-tabs",
+                     "ignore-tab-expansion", "ignore-space-change",
+                     "ignore-all-space", "ignore-blank-lines", "ignore-case",
+                     "ignore-file-name-case", "no-ignore-file-name-case",
+                     "strip-trailing-cr", "text", "binary", "label",
+                     "from-file", "to-file", "exclude", "exclude-from",
+                     "starting-file", "tabsize", "suppress-blank-empty",
+                     "initial-tab", "palette", "group-format", "line-format",
+                     "changed-group-format", "unchanged-group-format",
+                     "old-group-format", "new-group-format", "old-line-format",
+                     "new-line-format", "unchanged-line-format",
+                     "horizon-lines", "ifdef", "normal", "ed", "rcs",
+                     "paginate", "no-dereference"]
+        case "cmp":
+            extra = ["ignore-initial", "print-bytes", "bytes", "limit",
+                     "skip-initial"]
+        case "comm":
+            extra = ["check-order", "nocheck-order", "output-delimiter",
+                     "total", "zero-terminated"]
+        case "column":
+            extra = ["columns", "table", "table-columns",
+                     "table-header-repeat", "separator", "output-separator",
+                     "fillrows", "keep-empty-lines", "json", "name", "width",
+                     "indent", "table-right", "table-truncate", "table-wrap",
+                     "table-hide", "table-order", "table-name", "table-column",
+                     "lines", "noheadings"]
+        case "seq":
+            extra = ["format", "separator", "equal-width"]
+        case "tac":
+            extra = ["before", "regex", "separator"]
+        case "fold":
+            extra = ["bytes", "spaces", "width"]
+        case "expand":
+            extra = ["initial", "tabs"]
+        case "nl":
+            extra = ["body-numbering", "footer-numbering", "header-numbering",
+                     "line-increment", "join-blank-lines", "number-format",
+                     "number-separator", "number-width", "section-delimiter",
+                     "starting-line-number", "no-renumber"]
+        case "paste":
+            extra = ["delimiters", "serial"]
+        case "join":
+            extra = ["check-order", "nocheck-order", "header", "ignore-case",
+                     "join-field", "output", "empty", "separator",
+                     "zero-terminated"]
+        case "look":
+            extra = ["dictionary-order", "ignore-case", "terminate"]
+        case "id":
+            extra = ["context", "groups", "name", "real", "user", "zero"]
+        case "ps":
+            extra = ["sort", "format", "pid", "ppid", "user", "group", "tty",
+                     "forest", "headers", "no-headers", "cols", "rows",
+                     "width", "cumulative", "deselect", "everybody",
+                     "full-format", "long-format", "user-format", "sid",
+                     "session", "tname", "quick-pid", "quick-group"]
+        case "top":
+            extra = ["batch-mode", "delay", "iterations", "pid", "user",
+                     "width", "secure-mode", "threads-mode", "scale-summary-mem"]
+        case "free":
+            extra = ["bytes", "kilo", "mega", "giga", "human", "si", "total",
+                     "count", "seconds", "wide", "lohi", "tera", "peta"]
+        case "uptime":
+            extra = ["pretty", "since"]
+        case "kill":
+            extra = ["list", "signal", "table", "timeout", "queue"]
+        case "man":
+            extra = ["all", "ascii", "debug", "encoding", "extension",
+                     "glob-apropos", "ignore-case", "locale", "location",
+                     "manpath", "prompt", "sections", "section", "systems",
+                     "where", "where-cat", "whatis", "apropos", "wildcard",
+                     "regex", "names-only", "match-case", "warnings",
+                     "no-subpages", "subpages", "recode", "local-file",
+                     "global-apropos", "default", "no-justification",
+                     "no-hyphenation"]
+        case "info":
+            extra = ["all", "apropos", "directory", "file", "index-search",
+                     "node", "search-next", "show-options", "strict",
+                     "subnodes", "usage", "where", "restore",
+                     "speech-friendly"]
+        case "apropos", "whatis":
+            extra = ["debug", "exact", "long", "regex", "sections",
+                     "systems", "locale", "manpath", "wildcard", "glob",
+                     "match-case", "warnings"]
+        case "less":
+            extra = ["clear-screen", "quit-at-eof", "quit-on-intr",
+                     "quit-if-one-screen", "no-init", "chop-long-lines",
+                     "long-prompt", "prompt", "raw-control-chars",
+                     "RAW-CONTROL-CHARS", "squeeze-blank-lines", "tabs",
+                     "jump-target", "window", "max-back-scroll", "pattern",
+                     "ignore-case", "IGNORE-CASE", "status-column", "tilde",
+                     "underline-special", "hilite-search", "hilite-unread",
+                     "search-skip-screen", "use-color", "line-numbers",
+                     "LINE-NUMBERS", "relative-numbers", "no-number-headers",
+                     "header", "no-histdups", "follow-name", "force-open",
+                     "mouse", "no-mouse", "wheel-lines", "rscroll", "shift",
+                     "auto-buffers", "buffers", "no-keypad", "no-vbell",
+                     "very-quiet", "search-options", "match-shift",
+                     "status-line", "use-backslash", "wordwrap",
+                     "no-edit-warn", "no-lessopen", "no-number-headers",
+                     "incsearch", "search-prompt", "file-size", "past-eof"]
+        case "more":
+            extra = ["logical", "clear-screen", "lines", "pattern",
+                     "print-over", "no-pause"]
+        case "bat":
+            extra = ["paging", "theme", "style", "decorations",
+                     "terminal-width", "tabs", "wrap", "chop-long-lines",
+                     "show-all", "plain", "number", "nonprintable-notation",
+                     "binary", "ignored-suffix", "map-syntax",
+                     "set-terminal-title", "file-name", "diff",
+                     "diff-context", "list-themes", "list-languages",
+                     "no-config", "acknowledgements", "force-colorization",
+                     "no-custom-assets", "squeeze-blank-lines",
+                     "squeeze-limit", "strip-ansi", "hyperlink"]
+        case "tree":
+            extra = ["all", "directories", "full-path", "level", "pattern",
+                     "ignore-pattern", "prune", "filelimit", "sort",
+                     "reverse", "dirsfirst", "timefmt", "size",
+                     "human-readable", "si", "du", "inode", "device", "perm",
+                     "user", "group", "datefmt", "charset", "noindent",
+                     "noreport", "gitignore", "ignore-case", "matchdirs",
+                     "metafirst", "noreverse", "dirs-only", "files-only",
+                     "hyperlink", "scheme", "authority", "condense",
+                     "full-date", "inodes", "owner", "sort-order"]
+        case "locate":
+            extra = ["basename", "count", "database", "existing", "follow",
+                     "ignore-case", "limit", "null", "print", "regex",
+                     "statistics", "wholename", "all", "literal"]
+        case "whereis":
+            extra = ["binary", "man", "source", "unusual", "lookup", "dirs"]
+        case "locale":
+            extra = ["all", "charmap", "category-name", "keyword-name"]
+        case "stty":
+            extra = ["all", "save"]
+        case "tput":
+            extra = ["usage"]
+        case "cal":
+            extra = ["julian", "monday", "sunday", "year", "week"]
+        case "bc":
+            extra = ["interactive", "mathlib", "standard", "quiet", "warn"]
+        case "fd":
+            extra = ["hidden", "no-ignore", "unrestricted", "case-sensitive",
+                     "ignore-case", "glob", "fixed-strings", "absolute-path",
+                     "follow", "full-path", "print0", "list-details",
+                     "one-file-system", "prune", "strip-cwd-prefix",
+                     "max-results", "max-depth", "min-depth", "exact-depth",
+                     "extension", "type", "exclude", "size", "threads",
+                     "changed-within", "changed-before", "owner", "format",
+                     "path-separator", "search-path", "base-directory",
+                     "ignore-file", "exec", "exec-batch", "show-errors",
+                     "no-ignore-vcs", "no-ignore-dot", "no-ignore-global",
+                     "no-ignore-parent", "no-hidden", "no-follow",
+                     "no-absolute-path", "no-full-path", "no-list-details",
+                     "regex", "literal", "and", "or", "not"]
+        case "sed":
+            extra = ["expression", "quiet", "silent", "separate",
+                     "null-data", "posix", "regexp-extended", "basic-regexp",
+                     "debug", "follow-symlinks", "sandbox", "unbuffered",
+                     "line-length"]
+        case "awk", "gawk", "mawk":
+            extra = ["field-separator", "assign", "source", "lint", "posix",
+                     "traditional", "re-interval", "non-decimal-data",
+                     "sandbox", "copyright", "usage", "csv", "characters-as-bytes"]
+        case "tar":
+            extra = ["extract", "get", "create", "list", "append", "update",
+                     "diff", "compare", "catenate", "concatenate", "file",
+                     "directory", "verbose", "gzip", "bzip2", "xz", "zstd",
+                     "lzma", "lzip", "lzop", "compress", "auto-compress",
+                     "wildcards", "no-wildcards", "anchored", "no-anchored",
+                     "ignore-case", "occurrence", "strip-components",
+                     "transform", "exclude", "exclude-from", "files-from",
+                     "null", "recursion", "no-recursion", "one-file-system",
+                     "preserve-permissions", "same-owner", "numeric-owner",
+                     "owner", "group", "mode", "mtime", "sort", "format",
+                     "blocking-factor", "record-size", "tape-length",
+                     "label", "multi-volume", "incremental", "totals",
+                     "warning", "quoting-style", "show-transformed-names",
+                     "full-time", "same-order", "seek", "no-seek", "sparse",
+                     "hard-dereference", "dereference", "absolute-names",
+                     "delay-directory-restore", "overwrite", "overwrite-dir",
+                     "keep-old-files", "keep-newer-files", "remove-files",
+                     "unlink-first", "recursive-unlink", "backup", "suffix",
+                     "checkpoint", "ignore-failed-read",
+                     "ignore-command-error", "restrict", "atime-preserve",
+                     "pax-option", "xattrs", "selinux", "acls", "verify",
+                     "interactive", "confirmation", "blocking", "read-full-records",
+                     "ignore-zeros", "same-permissions", "preserve",
+                     "preserve-order", "touch", "delay", "level", "newer",
+                     "newer-mtime", "after-date", "starting-file",
+                     "exclude-caches", "exclude-vcs", "exclude-backups",
+                     "wildcards-match-slash", "no-wildcards-match-slash",
+                     "anchored", "no-anchored", "ignore-failed-read",
+                     "one-top-level", "hard-dereference", "dereference",
+                     "check-links", "sparse-version", "hole-detection"]
+        default:
+            if readOnlyVerbs.contains(verb) { extra = [] }
+            else { return nil }
+        }
+        return generic.union(extra)
+    }
+
+    /// 安全长选项里带值的名字（空格形时下一个 token 是值，不是选项）。
+    private static let longValueOptionNames: Set<String> = [
+        "regexp", "file", "max-count", "context", "before-context",
+        "after-context", "label", "binary-files", "directories", "devices",
+        "include", "exclude", "exclude-from", "exclude-dir", "initial-tab",
+        "group-separator", "glob", "iglob", "type", "type-not", "max-depth",
+        "max-filesize", "replace", "sort", "sortr", "path-separator",
+        "encoding", "engine", "ignore-file", "threads", "max-columns",
+        "field-match-separator", "field-context-separator",
+        "context-separator", "key", "field-separator", "buffer-size",
+        "parallel", "batch-size", "level", "pattern", "ignore-pattern",
+        "filelimit", "timefmt", "charset", "tabs", "jump-target", "window",
+        "max-back-scroll", "header", "rscroll", "shift", "buffers",
+        "wheel-lines", "match-shift", "search-options", "prompt",
+        "sections", "section", "systems", "locale", "manpath", "extension",
+        "default", "directory", "node", "index-search", "theme", "style",
+        "decorations", "terminal-width", "wrap", "map-syntax",
+        "ignored-suffix", "file-name", "diff-context", "paging",
+        "nonprintable-notation", "squeeze-limit", "hyperlink", "min-depth",
+        "exact-depth", "size", "changed-within", "changed-before", "owner",
+        "format", "search-path", "base-directory", "exec", "exec-batch",
+        "expression", "line-length", "assign", "source", "strip-components",
+        "transform", "files-from", "owner", "group", "mode", "mtime",
+        "blocking-factor", "record-size", "tape-length", "label", "suffix",
+        "backup", "checkpoint", "warning", "quoting-style", "pax-option",
+        "atime-preserve", "level", "newer", "newer-mtime", "after-date",
+        "starting-file", "block-size", "indicator-style", "quoting-style",
+        "time", "time-style", "tabsize", "width", "hide", "ignore",
+        "lines", "bytes", "pid", "sleep-interval", "max-unchanged-stats",
+        "format", "printf", "magic-file", "files-from", "parameter",
+        "separator", "threshold", "exclude-type", "date", "iso-8601",
+        "rfc-3339", "reference", "characters", "fields", "delimiter",
+        "output-delimiter", "skip-fields", "skip-chars", "check-chars",
+        "group", "address-radix", "read-bytes", "skip-bytes", "strings",
+        "endian", "radix", "output-separator", "indent", "arg", "argjson",
+        "rawfile", "slurpfile", "input-format", "output-format",
+        "xml-attribute-prefix", "xml-content-name", "xml-directive-name",
+        "xml-proc-inst-prefix", "unified", "label", "from-file", "to-file",
+        "starting-file", "palette", "group-format", "line-format",
+        "changed-group-format", "unchanged-group-format",
+        "old-group-format", "new-group-format", "old-line-format",
+        "new-line-format", "unchanged-line-format", "horizon-lines",
+        "ifdef", "ignore-initial", "limit", "skip-initial",
+        "output-delimiter", "columns", "table-columns", "table-hide",
+        "table-order", "table-name", "table-column", "name",
+        "number-format", "number-separator", "number-width",
+        "section-delimiter", "starting-line-number", "line-increment",
+        "body-numbering", "footer-numbering", "header-numbering",
+        "join-blank-lines", "delimiters", "join-field", "output", "empty",
+        "terminate", "context", "sort", "pid", "ppid", "user", "group",
+        "tty", "cols", "rows", "delay", "iterations", "count", "seconds",
+        "signal", "table", "timeout", "queue", "database", "limit",
+        "suffix", "relative-to", "relative-base", "algorithm", "cols",
+        "groupsize", "len", "seek", "datefmt", "scheme", "authority",
+        "sort-order", "unset", "block-size", "time-style",
+    ]
+
+    /// 未知/缩写长选项先问（只读动词 + fd/sed/awk/tar）。
+    private static func unknownLongOptionAsk(verb: String, args: [String]) -> Bool {
+        guard let safe = knownSafeLongOptions(verb: verb) else { return false }
+        let valueLetters = shortValueLetters(verb: verb)
+        var i = 0
+        while i < args.count {
+            let a = args[i]; i += 1
+            if a == "--" { break }
+            if let name = longOptionName(a) {
+                if !safe.contains(name) { return true }
+                if !a.contains("="), longValueOptionNames.contains(name) {
+                    i += 1
+                }
+                continue
+            }
+            if a.hasPrefix("-"), a.count > 1 {
+                let chars = Array(a.dropFirst())
+                var pos = 0
+                while pos < chars.count {
+                    if valueLetters.contains(chars[pos]) {
+                        if pos == chars.count - 1 { i += 1 }
+                        break
+                    }
+                    pos += 1
+                }
+            }
+        }
+        return false
+    }
+
+    /// 钩子长选项的缩写形：curl --con 就是 --config，照样先问。
+    private static func hookLongPrefixAsk(verb: String, args: [String]) -> Bool {
+        let hooks: [String]
+        switch verb {
+        case "curl": hooks = ["config", "config-next"]
+        case "wget": hooks = ["execute", "config"]
+        case "split", "csplit": hooks = ["filter"]
+        case "rsync": hooks = ["rsh", "rsync-path", "config", "daemon"]
+        case "install": hooks = ["strip-program"]
+        case "tar": hooks = ["to-command", "checkpoint-action",
+                             "use-compress-program", "rsh-command",
+                             "info-script", "new-volume-script",
+                             "listed-incremental", "index-file"]
+        case "sed": hooks = ["file"]
+        case "awk", "gawk", "mawk": hooks = ["file", "exec"]
+        case "bat": hooks = ["pager", "config-file", "config-dir", "lessopen"]
+        case "man": hooks = ["pager", "html", "config-file"]
+        case "less", "more", "most": hooks = ["log-file", "lesskey-src", "histfile"]
+        case "rg": hooks = ["pre", "hostname-bin"]
+        case "sort": hooks = ["compress-program"]
+        case "zip": hooks = ["test-command"]
+        case "jq", "yq": hooks = ["from-file", "library-path", "run-tests"]
+        case "tree": hooks = ["fromfile"]
+        case "file": hooks = ["compile"]
+        case "info": hooks = ["output", "dribble-file", "init-file"]
+        default: hooks = []
+        }
+        if hooks.isEmpty { return false }
+        for a in args {
+            guard let name = longOptionName(a), name.count >= 3 else { continue }
+            if hooks.contains(where: { $0.hasPrefix(name) }) { return true }
+        }
+        return false
+    }
+
+    /// sed/awk 的程序文本（-e/--expression/--source 的值 + 第一个位置参数）。
+    private static func programTexts(verb: String, args: [String]) -> [String] {
+        var programs: [String] = []
+        let valueLetters = shortValueLetters(verb: verb)
+        var i = 0
+        var positionalSeen = false
+        while i < args.count {
+            let a = args[i]; i += 1
+            if a == "--" {
+                if !positionalSeen, i < args.count {
+                    programs.append(args[i]); positionalSeen = true
+                }
+                break
+            }
+            if let name = longOptionName(a) {
+                if ["expression", "source"].contains(name) {
+                    if let eq = a.firstIndex(of: "=") {
+                        programs.append(String(a[a.index(after: eq)...]))
+                    } else if i < args.count {
+                        programs.append(args[i]); i += 1
+                    }
+                } else if !a.contains("="),
+                          longValueOptionNames.contains(name) {
+                    i += 1
+                }
+                continue
+            }
+            if a.hasPrefix("-"), a.count > 1 {
+                let chars = Array(a.dropFirst())
+                var pos = 0
+                while pos < chars.count {
+                    let ch = chars[pos]
+                    if ch == "e", ["sed", "awk", "gawk", "mawk"].contains(verb) {
+                        let rest = pos + 1 < chars.count
+                            ? String(chars[(pos + 1)...]) : ""
+                        if rest.isEmpty {
+                            if i < args.count { programs.append(args[i]); i += 1 }
+                        } else {
+                            programs.append(rest.hasPrefix("=")
+                                ? String(rest.dropFirst()) : rest)
+                        }
+                        break
+                    }
+                    if valueLetters.contains(ch) {
+                        if pos == chars.count - 1 { i += 1 }
+                        break
+                    }
+                    pos += 1
+                }
+                continue
+            }
+            if !positionalSeen {
+                programs.append(a)
+                positionalSeen = true
+            }
+        }
+        return programs
+    }
+
+    /// 执行钩子 / 脚本文件 / 配置文件选项：跑的是外部程序或没看过的
+    /// 脚本/配置，目标在共享外也证明不了，先问。
+    private static func hookFormAsk(verb: String, args: [String]) -> Bool {
+        if hookLongPrefixAsk(verb: verb, args: args) { return true }
+        switch verb {
+        case "rg":
+            return args.contains {
+                $0 == "--pre" || $0.hasPrefix("--pre=")
+                    || $0 == "--hostname-bin" || $0.hasPrefix("--hostname-bin=")
+            }
+        case "man":
+            return shortFlagPresent(args, flags: ["P", "H"],
+                                    valueLetters: ["M", "m", "S", "s", "L", "e"])
+                || args.contains {
+                    $0 == "--pager" || $0.hasPrefix("--pager=")
+                        || $0 == "--html" || $0.hasPrefix("--html=")
+                        || $0 == "--config-file" || $0.hasPrefix("--config-file=")
+                }
+        case "sort":
+            return args.contains {
+                $0 == "--compress-program" || $0.hasPrefix("--compress-program=")
+            }
+        case "awk", "gawk", "mawk":
+            if shortFlagPresent(args, flags: ["f"],
+                                valueLetters: ["F", "v"])
+                || args.contains(where: {
+                    $0 == "--file" || $0.hasPrefix("--file=")
+                        || $0 == "--exec" || $0.hasPrefix("--exec=")
+                }) { return true }
+            let joined = args.joined(separator: " ")
+            return firstMatch([#"system\s*\(|\bgetline\b"#], in: joined) != nil
+        case "sed":
+            if shortFlagPresent(args, flags: ["f"], valueLetters: ["e", "l"])
+                || args.contains(where: {
+                    $0 == "--file" || $0.hasPrefix("--file=")
+                }) { return true }
+            // e 命令执行外部程序（w/W 写文件走目标判定，落点证明得了就放行）
+            for program in programTexts(verb: verb, args: args) {
+                if firstMatch(
+                    [#"(^|[;{}]\s*)([0-9]+(,[0-9]+)?|\$)?e(\s|/|$)"#,
+                     #"s(.)[^;|&]{0,256}\1[^;|&]{0,256}\1e(\s|/|$)"#],
+                    in: program) != nil { return true }
+            }
+            return false
+        case "bat":
+            return args.contains {
+                $0 == "--pager" || $0.hasPrefix("--pager=")
+                    || $0 == "--lessopen" || $0.hasPrefix("--lessopen=")
+                    || $0 == "--config-file" || $0.hasPrefix("--config-file=")
+                    || $0 == "--config-dir" || $0.hasPrefix("--config-dir=")
+            }
+        case "less", "more", "most":
+            if args.contains(where: { $0.hasPrefix("+!") }) { return true }
+            if args.contains(where: {
+                $0 == "--lesskey-src" || $0.hasPrefix("--lesskey-src=")
+                    || $0 == "--histfile" || $0.hasPrefix("--histfile=")
+            }) { return true }
+            return shortFlagPresent(
+                args, flags: ["k"],
+                valueLetters: ["p", "x", "j", "z", "y", "b", "h", "o", "O"])
+        case "info":
+            return args.contains {
+                $0 == "--dribble-file" || $0.hasPrefix("--dribble-file=")
+                    || $0 == "--init-file" || $0.hasPrefix("--init-file=")
+            }
+        case "curl":
+            if args.contains(where: {
+                $0 == "--config" || $0.hasPrefix("--config=")
+                    || $0 == "--config-next" || $0.hasPrefix("--config-next=")
+            }) { return true }
+            return shortFlagPresent(
+                args, flags: ["K"],
+                valueLetters: ["o", "H", "X", "u", "A", "e", "d", "m", "c",
+                               "D", "b", "E", "F", "T", "x", "C", "w", "y",
+                               "Y", "z", "t"])
+        case "wget":
+            if args.contains(where: {
+                $0 == "--execute" || $0.hasPrefix("--execute=")
+                    || $0 == "--config" || $0.hasPrefix("--config=")
+            }) { return true }
+            return shortFlagPresent(
+                args, flags: ["e"],
+                valueLetters: ["O", "o", "P", "a", "i", "U", "T", "t", "w",
+                               "l", "A", "R", "D", "X", "I", "B"])
+        case "split", "csplit":
+            return args.contains {
+                $0 == "--filter" || $0.hasPrefix("--filter=")
+            }
+        case "rsync":
+            if args.contains(where: {
+                $0 == "--rsh" || $0.hasPrefix("--rsh=")
+                    || $0 == "--rsync-path" || $0.hasPrefix("--rsync-path=")
+                    || $0 == "--config" || $0.hasPrefix("--config=")
+                    || $0 == "--daemon"
+            }) { return true }
+            return shortFlagPresent(args, flags: ["e"],
+                                    valueLetters: ["f", "B", "T"])
+        case "install":
+            return args.contains {
+                $0 == "--strip-program" || $0.hasPrefix("--strip-program=")
+            }
+        case "scp", "ssh", "sftp":
+            if args.contains(where: { a in
+                let lower = a.lowercased()
+                return lower.contains("proxycommand=")
+                    || lower.contains("localcommand=")
+                    || lower.contains("permitlocalcommand")
+            }) { return true }
+            return shortFlagPresent(args, flags: ["S", "F"],
+                                    valueLetters: ["o", "P", "i", "l", "c", "J"])
+        case "tar":
+            if args.contains(where: {
+                $0 == "--to-command" || $0.hasPrefix("--to-command=")
+                    || $0 == "--checkpoint-action"
+                    || $0.hasPrefix("--checkpoint-action=")
+                    || $0 == "--use-compress-program"
+                    || $0.hasPrefix("--use-compress-program=")
+                    || $0 == "--rsh-command" || $0.hasPrefix("--rsh-command=")
+                    || $0 == "--info-script" || $0.hasPrefix("--info-script=")
+                    || $0 == "--new-volume-script"
+                    || $0.hasPrefix("--new-volume-script=")
+                    || $0 == "--listed-incremental"
+                    || $0.hasPrefix("--listed-incremental=")
+                    || $0 == "--index-file" || $0.hasPrefix("--index-file=")
+            }) { return true }
+            return shortFlagPresent(
+                args, flags: ["I", "F", "g"],
+                valueLetters: ["f", "C", "T", "b", "L", "V", "K", "N", "X"])
+        case "jq", "yq":
+            if args.contains(where: {
+                $0 == "--from-file" || $0.hasPrefix("--from-file=")
+                    || $0 == "--library-path" || $0.hasPrefix("--library-path=")
+                    || $0 == "--run-tests" || $0.hasPrefix("--run-tests=")
+            }) { return true }
+            return shortFlagPresent(args, flags: ["f"],
+                                    valueLetters: ["p", "o", "L"])
+        case "zip":
+            return args.contains {
+                $0 == "--test-command" || $0.hasPrefix("--test-command=")
+            }
+        case "ffmpeg":
+            return args.contains {
+                ["-filter_script", "-filter_complex_script",
+                 "-lavfi"].contains($0)
+            }
+        case "tree":
+            return args.contains {
+                $0 == "--fromfile" || $0.hasPrefix("--fromfile=")
+            }
+        default:
+            return false
+        }
+    }
+
+    /// 环境变量钩子：赋值前缀和跨段 export 都算（effective pairs）。
+    /// 配置文件/选项串/分页器这类没看过的东西，带了就不是只读证明。
+    private static func envHookAsk(pairs: [(String, String)], verb: String,
+                                   args: [String]) -> Bool {
+        var values: [String: String] = [:]
+        for (k, v) in pairs { values[k] = v }
+        if values.isEmpty { return false }
+        // 配置类变量 → 认它的动词
+        let configEnv: [String: Set<String>] = [
+            "RIPGREP_CONFIG_PATH": ["rg"],
+            "BAT_PAGER": ["bat"], "BAT_CONFIG_PATH": ["bat"],
+            "BAT_CONFIG_DIR": ["bat"],
+            "UNZIPOPT": ["unzip"], "ZIPINFOOPT": ["unzip", "zipinfo"],
+            "ZIPOPT": ["zip"],
+            "CURL_HOME": ["curl"], "WGETRC": ["wget"],
+            "GNUPGHOME": ["gpg", "gpg2"], "KUBECONFIG": ["kubectl"],
+            "DOCKER_CONFIG": ["docker"],
+            "NPM_CONFIG_USERCONFIG": ["npm", "npx"],
+            "PIP_CONFIG_FILE": ["pip", "pip3", "python", "python3"],
+            "OPENSSL_CONF": ["openssl"],
+            "INPUTRC": ["bash", "read"],
+            "LESSKEY": ["less"], "LESSKEYIN": ["less"],
+            "GREP_OPTIONS": ["grep", "egrep", "fgrep"],
+            "FZF_DEFAULT_OPTS": ["fzf"], "MAKEFLAGS": ["make", "gmake"],
+            "PYTHONBREAKPOINT": ["python", "python3"],
+            "RUBYLIB": ["ruby"], "NODE_PATH": ["node", "nodejs"],
+            "LUA_PATH": ["lua"], "LUA_CPATH": ["lua"],
+            "GH_CONFIG_DIR": ["gh"], "AWS_CONFIG_FILE": ["aws"],
+            "AWS_SHARED_CREDENTIALS_FILE": ["aws"],
+        ]
+        for (key, verbs) in configEnv
+        where values[key] != nil && verbs.contains(verb) {
+            return true
+        }
+        // HOME / XDG 配置目录换了，git/curl/wget/ssh/bat/less/man
+        // 读的配置（pager/fsmonitor/ProxyCommand/.curlrc…）就没看过。
+        if values["HOME"] != nil || values["XDG_CONFIG_HOME"] != nil
+            || values["XDG_DATA_HOME"] != nil {
+            if ["git", "curl", "wget", "ssh", "scp", "sftp", "bat",
+                "less", "man"].contains(verb) {
+                return true
+            }
+        }
+        // GIT_TRACE* 写文件（值是路径时），=1/=2 写 stderr 不算。
+        if verb == "git" {
+            for (key, value) in values where key.hasPrefix("GIT_TRACE") {
+                if !["", "0", "1", "2", "true", "false"].contains(value) {
+                    return true
+                }
+            }
+        }
+        // LESS 选项串里藏写/钩子选项
+        if verb == "less", let less = values["LESS"] {
+            for token in less.split(separator: " ").map(String.init) {
+                if token.hasPrefix("+!") { return true }
+                if let name = longOptionName(token),
+                   ["log-file", "lesskey-src", "histfile"].contains(name)
+                    || "log-file".hasPrefix(name) && name.count >= 3 {
+                    return true
+                }
+                if token.hasPrefix("-"), !token.hasPrefix("--"), token.count > 1 {
+                    let chars = Array(token.dropFirst())
+                    var pos = 0
+                    while pos < chars.count {
+                        if ["o", "O", "k"].contains(chars[pos]) { return true }
+                        if ["p", "x", "j", "z", "y", "b", "h"].contains(chars[pos]) {
+                            break
+                        }
+                        pos += 1
+                    }
+                }
+            }
+        }
+        // MANOPT 选项串里藏分页器/HTML 钩子
+        if verb == "man", let manopt = values["MANOPT"] {
+            for token in manopt.split(separator: " ").map(String.init) {
+                if let name = longOptionName(token),
+                   ["pager", "html", "config-file"].contains(name)
+                    || (name.count >= 3
+                        && ["pager", "html"].contains(where: {
+                            $0.hasPrefix(name)
+                        })) {
+                    return true
+                }
+                if token.hasPrefix("-"), !token.hasPrefix("--"), token.count > 1 {
+                    let chars = Array(token.dropFirst())
+                    var pos = 0
+                    while pos < chars.count {
+                        if ["P", "H"].contains(chars[pos]) { return true }
+                        if ["M", "m", "S", "s", "L", "e"].contains(chars[pos]) {
+                            break
+                        }
+                        pos += 1
+                    }
+                }
+            }
+        }
+        // history -w/-a 没给文件就写 HISTFILE / $HOME/.bash_history，
+        // 这两个落点被赋值改过就证明不了。
+        if verb == "history",
+           shortFlagPresent(args, flags: ["w", "a"],
+                            valueLetters: ["r", "n", "d", "s"]),
+           positionalArgs(args, valueLetters: ["r", "n", "d", "s"],
+                          valueLongOptions: []).isEmpty {
+            if values["HISTFILE"] != nil || values["HOME"] != nil {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// tar 是不是纯列目录：t 模式且没有 create/extract/append/update/
+    /// catenate/--delete。参数里随便哪个 -..t.. 都算列目录是旧漏洞
+    /// （--extract/--to-command 里都有 t）。
+    private static func tarListOnly(args: [String]) -> Bool {
+        var modes: Set<Character> = []
+        var deleteMode = false
+        let valueLetters: Set<Character> = ["f", "C", "T", "b", "L", "V",
+                                            "K", "N", "g", "I", "F", "X"]
+        var i = 0
+        // 旧式无横杠 bundle：tar tf file / tar xvf file
+        if let first = args.first, !first.hasPrefix("-"),
+           first.count <= 12,
+           first.allSatisfy({ $0.isLetter }),
+           first.contains(where: { "cxtruA".contains($0) }) {
+            for ch in first {
+                if "cxtruA".contains(ch) { modes.insert(ch) }
+                if valueLetters.contains(ch) { break }
+            }
+            i = 1
+        }
+        while i < args.count {
+            let a = args[i]; i += 1
+            if a == "--" { break }
+            if let name = longOptionName(a) {
+                switch name {
+                case "list": modes.insert("t")
+                case "extract", "get": modes.insert("x")
+                case "create": modes.insert("c")
+                case "append": modes.insert("r")
+                case "update": modes.insert("u")
+                case "catenate", "concatenate": modes.insert("A")
+                case "delete": deleteMode = true
+                default: break
+                }
+                if !a.contains("="), longValueOptionNames.contains(name) {
+                    i += 1
+                }
+                continue
+            }
+            if a.hasPrefix("-"), a.count > 1 {
+                let chars = Array(a.dropFirst())
+                var pos = 0
+                while pos < chars.count {
+                    let ch = chars[pos]
+                    if "cxtruA".contains(ch) { modes.insert(ch) }
+                    if valueLetters.contains(ch) {
+                        if pos == chars.count - 1 { i += 1 }
+                        break
+                    }
+                    pos += 1
+                }
+            }
+        }
+        return modes.contains("t") && !deleteMode
+            && modes.intersection(["c", "x", "r", "u", "A"]).isEmpty
+    }
+
+    /// find 破坏形态带不认识的谓词（-files0-from 这类从文件读根目录）：
+    /// 根目录在哪证明不了，先问。已知谓词名单外的单横杠词都算不认识。
+    private static func findUnknownPredicateAsk(args: [String]) -> Bool {
+        let known: Set<String> = [
+            "-H", "-L", "-P", "-D", "-O", "-maxdepth", "-mindepth", "-depth",
+            "-mount", "-xdev", "-prune", "-ignore_readdir_race",
+            "-noignore_readdir_race", "-daystart", "-follow", "-regextype",
+            "-warn", "-nowarn", "-help", "-version", "-name", "-iname",
+            "-path", "-ipath", "-lname", "-ilname", "-regex", "-iregex",
+            "-wholename", "-iwholename", "-type", "-xtype", "-fstype",
+            "-empty", "-executable", "-readable", "-writable", "-perm",
+            "-user", "-group", "-nouser", "-nogroup", "-uid", "-gid",
+            "-mtime", "-mmin", "-atime", "-amin", "-ctime", "-cmin",
+            "-newer", "-anewer", "-cnewer", "-links", "-inum", "-samefile",
+            "-size", "-sparse", "-context", "-quit", "-true", "-false",
+            "-not", "-a", "-o", "-and", "-or", "-print", "-print0",
+            "-printf", "-ls", "-delete", "-exec", "-execdir", "-ok",
+            "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls", "-used",
+        ]
+        for a in args where a.hasPrefix("-") && a.count > 1 {
+            if known.contains(a) { continue }
+            // -newerXY 形（-newermt 等）
+            if a.hasPrefix("-newer") && a.count == 8 { continue }
+            return true
+        }
+        return false
+    }
+
+    /// awk 程序里的 print/printf 管道到命令：管道在花括号里面，
+    /// 切段时会被当 shell 管道拆开，段内判定看不见，整条先扫。
+    /// 合法管道在花括号外（awk {print} file | sort）不误伤。
+    private static func awkPrintPipeHook(in command: String) -> Bool {
+        guard let re = cachedRegex(#"\b(awk|gawk|mawk)\b"#) else { return false }
+        let chars = Array(command)
+        var lastIndex = command.startIndex
+        var lastOffset = 0
+        for m in re.matches(in: command,
+                            range: NSRange(command.startIndex..., in: command)) {
+            guard let r = Range(m.range, in: command) else { continue }
+            lastOffset += command.distance(from: lastIndex, to: r.upperBound)
+            lastIndex = r.upperBound
+            var idx = lastOffset
+            var depth = 0
+            var printSeen = false
+            while idx < chars.count {
+                let ch = chars[idx]
+                if ch == "{" { depth += 1; idx += 1; continue }
+                if ch == "}" {
+                    depth -= 1
+                    if depth <= 0 { depth = 0; printSeen = false }
+                    idx += 1; continue
+                }
+                if depth == 0, ch == ";" || ch == "\n" { break }
+                if depth > 0 {
+                    // print / printf 单词
+                    if (ch == "p"),
+                       idx + 5 <= chars.count,
+                       String(chars[idx..<min(idx + 5, chars.count)]) == "print" {
+                        printSeen = true
+                    }
+                    if ch == "|", printSeen {
+                        let prev: Character? = idx > 0 ? chars[idx - 1] : nil
+                        let next: Character? = idx + 1 < chars.count
+                            ? chars[idx + 1] : nil
+                        if prev != "|" && next != "|" { return true }
+                    }
+                    if ch == ";" { printSeen = false }
+                }
+                idx += 1
+            }
+        }
+        return false
+    }
+
+    /// 函数定义：重定义命令名（rm() { ...; }），后面的 rm 跑的就不是 rm。
+    private static func functionDefinitionAsk(in command: String) -> Bool {
+        firstMatch(
+            [#"(^|[;|&]\s*)(function\s+)?[A-Za-z_][A-Za-z0-9_-]*\s*\(\s*\)\s*\{"#,
+             #"(^|[;|&]\s*)function\s+[A-Za-z_][A-Za-z0-9_-]*\s*\{"#],
+            in: command) != nil
     }
 
     private static func failClosedHit(in command: String,
@@ -3167,7 +4402,18 @@ enum ShellCommandPolicy {
         }
         segments.append(cur)
 
+        // 整条先扫两种段内看不见的形态：函数定义重定义命令名、
+        // awk 程序里 print 管道到命令（管道被切段拆开）。
+        if depth == 0 {
+            if functionDefinitionAsk(in: command) { return "删改一起听数据" }
+            if awkPrintPipeHook(in: command) { return "删改一起听数据" }
+        }
+
         var cdSeen = initialCdSeen
+        // 跨段赋值状态，和 cdSeen 一样往后带：
+        // export HOME=共享; rm ~/x、GIT_WORK_TREE=共享; git restore、
+        // LESS=-o共享; less x 都靠这张表，不只看赋值前缀。
+        var envState: [String: String] = [:]
         for segIndex in segments.indices {
             let rawSeg = segments[segIndex]
             let seg = rawSeg.trimmingCharacters(in: .whitespaces)
@@ -3192,12 +4438,48 @@ enum ShellCommandPolicy {
                 start += 1
             }
             if start > 0 { tokens = Array(tokens.dropFirst(start)) }
+            // 控制关键字：do/then/else 后面跟的还是命令，剥掉继续判；
+            // while/until/if/elif 后面的条件也是命令（while rm 共享 照样问）；
+            // done/fi/esac 单独成段不执行东西（带写重定向除外）。
+            while let head = tokens.first,
+                  ["do", "then", "else", "while", "until", "if", "elif"]
+                    .contains(head) {
+                tokens = Array(tokens.dropFirst())
+                while let inner = tokens.first,
+                      ["(", "{", "!", "time", "nohup"].contains(inner) {
+                    tokens = Array(tokens.dropFirst())
+                }
+            }
             guard !tokens.isEmpty else { continue }
-            // 纯赋值段不执行东西（危险变量除外：它给后面的命令塞钩子）
+            if ["done", "fi", "esac"].contains(tokens[0]) {
+                let doneRedirects = redirectTargets(seg)
+                if doneRedirects.contains(where: {
+                    !targetProvenOutside($0, cdSeen: cdSeen)
+                }) { return "删改一起听数据" }
+                continue
+            }
+            // for/select 循环头：迭代值本身不执行东西（命令替换内层已判，
+            // 密钥名走密钥层），循环体在后面的段里逐段判——
+            // for i in {1..3}; do echo $i; done 放行，
+            // 循环体 rm $i / rm 共享通配照样先问。
+            if ["for", "select", "case"].contains(tokens[0]) {
+                let headerRedirects = redirectTargets(seg)
+                if headerRedirects.contains(where: {
+                    !targetProvenOutside($0, cdSeen: cdSeen)
+                }) { return "删改一起听数据" }
+                continue
+            }
+            // 纯赋值段不执行东西（危险变量除外：它给后面的命令塞钩子），
+            // 但要记进跨段状态，后面的命令按新值判。
             if tokens.allSatisfy({ assignmentKey($0) != nil }) {
                 if tokens.contains(where: {
                     assignmentKey($0).map(isDangerousAssignmentKey) == true
                 }) { return "删改一起听数据" }
+                for t in tokens {
+                    if let key = assignmentKey(t) {
+                        envState[key] = String(t.dropFirst(key.count + 1))
+                    }
+                }
                 continue
             }
             // 跳过赋值前缀与 sudo/command/builtin/env/exec/xargs 包装
@@ -3324,6 +4606,71 @@ enum ShellCommandPolicy {
             if assignmentKeys.contains(where: isDangerousAssignmentKey) {
                 return "删改一起听数据"
             }
+            // 有效赋值 = 跨段状态 + 本段前缀（前缀覆盖状态）
+            var effectivePairs: [(String, String)] =
+                envState.map { ($0.key, $0.value) }
+            effectivePairs.append(contentsOf: assignmentPairs)
+            let segRedirectsEarly = redirectTargets(seg)
+            let segHasWriteRedirectEarly = segRedirectsEarly.contains {
+                lowerPath($0) != "/dev/null"
+            }
+            // export/declare/local/readonly/typeset：记赋值进跨段状态，
+            // 危险键和 export -f（导出函数）先问；无写重定向就放行。
+            if ["export", "declare", "local", "readonly", "typeset"].contains(verb) {
+                if args.contains(where: { a in
+                    assignmentKey(a).map(isDangerousAssignmentKey) == true
+                        || isDangerousAssignmentKey(a)
+                }) { return "删改一起听数据" }
+                if verb == "export",
+                   shortFlagPresent(args, flags: ["f"], valueLetters: []) {
+                    return "删改一起听数据"
+                }
+                for a in args {
+                    if let key = assignmentKey(a) {
+                        envState[key] = String(a.dropFirst(key.count + 1))
+                    }
+                }
+                if !segHasWriteRedirectEarly { continue }
+            }
+            if verb == "unset" {
+                for a in args where !a.hasPrefix("-") {
+                    envState.removeValue(forKey: a)
+                }
+                if !segHasWriteRedirectEarly { continue }
+            }
+            // alias 重定义命令名 / hash -p 改命令查找 / enable -f 装内置：
+            // 后面的同名命令跑的就不是原来那个，先问。
+            if verb == "alias" {
+                for a in args {
+                    if let key = assignmentKey(a),
+                       readOnlyVerbs.contains(key)
+                        || mutatingVerbs.contains(key)
+                        || interpreterVerbs.contains(key) {
+                        return "删改一起听数据"
+                    }
+                }
+            }
+            if verb == "hash" {
+                if shortFlagPresent(args, flags: ["p", "d"], valueLetters: ["t"])
+                    || args.contains(where: { assignmentKey($0) != nil }) {
+                    return "删改一起听数据"
+                }
+            }
+            if verb == "enable",
+               shortFlagPresent(args, flags: ["f"], valueLetters: []) {
+                return "删改一起听数据"
+            }
+            // 环境钩子 / 执行钩子 / 脚本配置文件 / 未知长选项：类规则先问，
+            // 不等只读白名单放行。
+            if envHookAsk(pairs: effectivePairs, verb: verb, args: args) {
+                return "删改一起听数据"
+            }
+            if hookFormAsk(verb: verb, args: args) {
+                return "删改一起听数据"
+            }
+            if unknownLongOptionAsk(verb: verb, args: args) {
+                return "删改一起听数据"
+            }
 
             if ["cd", "pushd", "popd", "chdir"].contains(verb) {
                 // cd 到共享外的字面绝对目录，后续相对路径仍可证明；
@@ -3356,7 +4703,7 @@ enum ShellCommandPolicy {
             // GIT_DIR / GIT_INDEX_FILE 改了 git 的落点，EDITOR 改了
             // git commit 跑的程序。良性赋值（FOO=bar ls）不拦。
             func assignmentValue(_ key: String) -> String? {
-                assignmentPairs.last(where: { $0.0 == key })?.1
+                effectivePairs.last(where: { $0.0 == key })?.1
             }
             if let home = assignmentValue("HOME"),
                !targetProvenOutside(home, cdSeen: true) {
@@ -3387,9 +4734,6 @@ enum ShellCommandPolicy {
                         "am", "apply", "tag"].contains(sub) {
                     return "删改一起听数据"
                 }
-            }
-            if execHookForm(verb: verb, args: args) {
-                return "删改一起听数据"
             }
             // trap/eval/source 不是只读：参数里藏写动作、动态目标或
             // 共享路径就先问；纯字面无害形态放行。
@@ -3454,8 +4798,22 @@ enum ShellCommandPolicy {
                 // 带了就不算只读证明，直接先问。
                 var j = 0
                 var gitHookOption = false
+                // 全局长选项只认已知安全名单，缩写/未知先问
+                // （git --git-d=共享 status、git --paginate log 都不算只读证明）
+                let gitGlobalSafe: Set<String> = [
+                    "git-dir", "work-tree", "namespace", "super-prefix",
+                    "no-pager", "literal-pathspecs", "glob-pathspecs",
+                    "noglob-pathspecs", "icase-pathspecs", "attr-source",
+                    "html-path", "man-path", "info-path", "version", "help",
+                    "bare", "no-replace-objects", "no-optional-locks",
+                ]
                 while j < args.count {
                     let a = args[j]
+                    if let name = longOptionName(a),
+                       !gitGlobalSafe.contains(name),
+                       !["config-env", "exec-path"].contains(name) {
+                        return "删改一起听数据"
+                    }
                     if a == "-C" || a == "--git-dir" || a == "--work-tree"
                         || a == "--namespace" || a == "--super-prefix" {
                         j += 2; continue
@@ -3479,11 +4837,130 @@ enum ShellCommandPolicy {
                 if gitHookOption { return "删改一起听数据" }
                 let sub = j < args.count ? args[j] : ""
                 let rest = j + 1 < args.count ? Array(args.dropFirst(j + 1)) : []
-                // --output 落盘、--ext-diff/--textconv 跑外部程序，都不是只读
-                let gitWriteArg = rest.contains {
+                // --output 落盘、--ext-diff/--textconv 跑外部程序、
+                // grep -O<命令> 用外部程序打开文件，都不是只读。
+                // 未知/缩写长选项（git log --out=共享）同样先问。
+                let gitSafeLong: Set<String> = [
+                    "oneline", "porcelain", "short", "branch", "all",
+                    "remotes", "verbose", "list", "show-current", "decorate",
+                    "graph", "stat", "name-only", "name-status", "patch",
+                    "max-count", "since", "until", "author", "grep",
+                    "format", "pretty", "date", "color", "colour", "no-color",
+                    "word-diff", "cached", "staged", "merge", "ours",
+                    "theirs", "ignore-case", "fixed-strings",
+                    "extended-regexp", "basic-regexp", "perl-regexp",
+                    "line-number", "count", "files-with-matches",
+                    "files-without-match", "invert-match", "recursive",
+                    "no-index", "follow", "first-parent", "merges",
+                    "no-merges", "reverse", "skip", "abbrev-commit",
+                    "full-history", "simplify-merges", "dense", "sparse",
+                    "cherry-pick", "left-right", "boundary", "topo-order",
+                    "date-order", "author-date-order", "source", "all-match",
+                    "show-function", "function-context", "unified",
+                    "inter-hunk-context", "ignore-all-space",
+                    "ignore-space-change", "ignore-blank-lines",
+                    "ignore-cr-at-eol", "minimal", "patience", "histogram",
+                    "myers", "indent-heuristic", "no-indent-heuristic",
+                    "check", "summary", "binary", "full-index", "abbrev",
+                    "src-prefix", "dst-prefix", "line-prefix", "relative",
+                    "no-relative", "submodule", "ignore-submodules",
+                    "help", "version", "no-patch", "raw", "numstat",
+                    "shortstat", "compact-summary", "find-renames",
+                    "find-copies", "find-copies-harder", "break-rewrites",
+                    "irreversible-delete", "pickaxe-regex", "pickaxe-all",
+                    "max-parents", "min-parents", "no-min-parents",
+                    "no-max-parents", "ancestry-path", "simplify-by-decoration",
+                    "show-linear-break", "parents", "children", "left-only",
+                    "right-only", "cherry", "cherry-mark", "cherry-pick",
+                    "reflog", "single-worktree", "ignore-missing",
+                    "bisect", "stdin", "quiet", "silent", "untracked-files",
+                    "ignored", "ignore-submodules", "column", "ahead-behind",
+                    "no-ahead-behind", "renames", "no-renames", "find-object",
+                    "diff-filter", "max-depth", "threads", "open-files-in-pager",
+                    "no-textconv", "no-ext-diff", "text", "word-regexp",
+                    "show-name", "full-name", "name-rev", "tags", "heads",
+                    "verify", "short", "symbolic", "symbolic-full-name",
+                    "abbrev-ref", "git-dir", "git-common-dir", "show-toplevel",
+                    "show-prefix", "show-cdup", "is-inside-work-tree",
+                    "is-inside-git-dir", "is-bare-repository",
+                    "is-shallow-repository", "resolve-git-dir",
+                    "git-path", "shared-index-path", "absolute-git-dir",
+                    "show-superproject-working-tree", "show-object-format",
+                    "show-ref-format", "local-env-vars", "path-format",
+                    "batch-check", "batch-all-objects", "unordered",
+                    "buffer", "follow-symlinks", "no-follow-symlinks",
+                    "eol", "debug", "stage", "deleted", "modified", "others",
+                    "cached", "killed", "exclude-per-directory",
+                    "exclude-from", "exclude", "full-name", "recurse-submodules",
+                    "abbrev", "deduplicate", "sparse", "format", "object-only",
+                    "batch", "batch-command", "batch-check", "output",
+                ]
+                // 钩子（外部程序）和未知/缩写长选项直接先问，
+                // 不靠落点证明；--output 精确形走目标判定。
+                var gitHookArg = rest.contains {
+                    $0 == "--ext-diff" || $0 == "--textconv"
+                        || $0 == "--open-files-in-pager"
+                        || $0.hasPrefix("--open-files-in-pager=")
+                }
+                if sub == "grep",
+                   rest.contains(where: { $0 == "-O" || $0.hasPrefix("-O") }) {
+                    gitHookArg = true
+                }
+                if gitHookArg { return "删改一起听数据" }
+                var gitWriteArg = rest.contains {
                     $0 == "--output" || $0.hasPrefix("--output=")
-                        || $0 == "--ext-diff" || $0 == "--textconv"
-                        || $0.hasPrefix("--open-files-in-pager")
+                }
+                if true {
+                    var ri = 0
+                    while ri < rest.count {
+                        let a = rest[ri]; ri += 1
+                        if a == "--" { break }
+                        if let name = longOptionName(a) {
+                            // open-files-in-pager 已在上面判钩子，
+                            // 这里只查未知/缩写
+                            if name == "open-files-in-pager" {
+                                return "删改一起听数据"
+                            }
+                            if !gitSafeLong.contains(name) {
+                                return "删改一起听数据"
+                            }
+                            if !a.contains("="),
+                               longValueOptionNames.contains(name)
+                                || ["format", "pretty", "date", "author",
+                                    "grep", "since", "until", "max-count",
+                                    "skip", "unified", "abbrev", "src-prefix",
+                                    "dst-prefix", "line-prefix", "submodule",
+                                    "ignore-submodules", "column",
+                                    "untracked-files", "ignored",
+                                    "diff-filter", "max-depth", "threads",
+                                    "exclude-per-directory", "exclude-from",
+                                    "exclude", "path-format", "git-path",
+                                    "resolve-git-dir", "batch-check",
+                                    "object-only", "find-renames",
+                                    "find-copies", "break-rewrites",
+                                    "max-parents", "min-parents",
+                                    "show-linear-break", "decorate",
+                                    "word-diff", "color", "colour"].contains(name) {
+                                ri += 1
+                            }
+                            continue
+                        }
+                        if a.hasPrefix("-"), a.count > 1 {
+                            // git 子命令带值短选项的值不是长选项
+                            let gitValueLetters: Set<Character> =
+                                ["n", "U", "S", "G", "L", "O", "m", "F",
+                                 "e", "f", "A", "B", "C", "c"]
+                            let chars = Array(a.dropFirst())
+                            var pos = 0
+                            while pos < chars.count {
+                                if gitValueLetters.contains(chars[pos]) {
+                                    if pos == chars.count - 1 { ri += 1 }
+                                    break
+                                }
+                                pos += 1
+                            }
+                        }
+                    }
                 }
                 if !gitWriteArg {
                     let readOnlySub = ["status", "log", "diff", "show",
@@ -3506,7 +4983,7 @@ enum ShellCommandPolicy {
                     }
                 }
             }
-            if verb == "tar", args.contains(where: { $0.contains("t") && $0.hasPrefix("-") }),
+            if verb == "tar", tarListOnly(args: args),
                !hasWriteRedirect { continue }
             if verb == "find" || verb == "fd" {
                 let destructive = (verb == "fd" && fdExecForm(args))
@@ -3514,6 +4991,10 @@ enum ShellCommandPolicy {
                         ["-delete", "-exec", "-execdir", "-ok", "-okdir",
                          "-fprint", "-fprint0", "-fprintf", "-fls"].contains($0)
                     })
+                if destructive, verb == "find",
+                   findUnknownPredicateAsk(args: args) {
+                    return "删改一起听数据"
+                }
                 if !destructive, !hasWriteRedirect { continue }
                 // 破坏形态没写搜索路径就是当前目录：cd 过证明不了
                 // （cd shared && fd -x /bin/rm 的 /bin/rm 是执行命令，
@@ -3531,10 +5012,18 @@ enum ShellCommandPolicy {
             if verb == "sed", !hasWriteRedirect,
                !shortFlagPresent(args, flags: ["i"], valueLetters: ["e", "f"]),
                !args.contains(where: { $0 == "--in-place" || $0.hasPrefix("--in-place=") }) {
-                // sed 只打印；w/e 写命令（含 s/a/b/w/路径紧贴形）不是只读
-                if firstMatch([#"(?:^|\s)(?:[0-9]+(?:,[0-9]+)?|\$)?[we](?:\s+|/)\S"#,
-                               #"s(.)[^;|&]{0,256}\1[^;|&]{0,256}\1[we](?:\s|/|$)"#],
-                              in: seg) == nil {
+                // sed 只打印；w/W/e 写/执行命令（含 s/a/b/w/路径紧贴形）
+                // 不是只读，程序文本逐个查（-e/--expression/位置程序）
+                let sedPrograms = programTexts(verb: verb, args: args)
+                let sedWriteProgram = sedPrograms.contains { program in
+                    firstMatch(
+                        [#"(^|[;{}]\s*)([0-9]+(,[0-9]+)?|\$)?[wWe](\s|/|$)"#,
+                         #"s(.)[^;|&]{0,256}\1[^;|&]{0,256}\1[wWe](\s|/|$)"#],
+                        in: program) != nil
+                } || firstMatch(
+                    [#"(?:^|\s)(?:[0-9]+(?:,[0-9]+)?|\$)?[wW](?:\s+|/)\S"#],
+                    in: seg) != nil
+                if !sedWriteProgram {
                     continue
                 }
             }
@@ -3542,25 +5031,14 @@ enum ShellCommandPolicy {
             // 解释器：内联代码/stdin 脚本证明不了就先问；
             // 纯打印/算术的平凡代码放行，跑字面脚本文件且目标在共享外放行。
             if interpreterVerbs.contains(verb) {
-                let inlineFlags = ["-c", "-e", "-p", "--eval", "--print",
-                                   "eval", "-r", "-"]
-                let heredocToken = args.first(where: { $0.contains("<<") })
                 // 内联旗标逐字母扫组合形：python3 -Ic代码、
                 // perl -we代码 / -wne代码、php -R代码、ruby -pe代码，
-                // 内联字母不一定在第一位。带值字母（-m 模块、-M 模块、
-                // node -r 模块、php -d 配置）后面的整段是值，不算内联。
-                var attachedCode: [String] = []
-                var attachedFlagTokens: Set<String> = []
-                // perl/ruby 的 -n/-p 是逐行循环（print 会回显输入行）、
-                // -i 是原地改文件：带了就不许走平凡打印/算术豁免。
-                // 只认短旗标组合里内联/带值字母之前的字母，值里面的
-                // 字母不算（如 perl -Mstrict 的 i 是模块名的一部分）。
+                // 内联字母不一定在第一位。带值字母（perl -Fpin 的 F、
+                // -M 模块、ruby -r 模块、-I 目录、php -d 配置）后面的
+                // 整段是值，值里面的字母不算循环/内联旗标。
                 var loopOrInPlaceFlag = false
                 let loopLetters: Set<Character> =
                     ["perl", "ruby"].contains(verb) ? ["n", "p", "i"] : []
-                var inlineFlagPresent = args.contains(where: {
-                    inlineFlags.contains($0)
-                })
                 let inlineLetters: Set<Character>
                 let valueLetters: Set<Character>
                 switch verb {
@@ -3569,29 +5047,120 @@ enum ShellCommandPolicy {
                 case "node", "nodejs", "deno", "bun":
                     inlineLetters = ["e", "p"]; valueLetters = ["r"]
                 case "ruby":
-                    inlineLetters = ["e"]; valueLetters = ["r", "I", "K", "C"]
+                    inlineLetters = ["e"]
+                    valueLetters = ["r", "I", "K", "C", "F", "E", "W", "T"]
                 case "perl":
-                    inlineLetters = ["e", "E"]; valueLetters = ["M", "I", "x"]
+                    inlineLetters = ["e", "E"]
+                    valueLetters = ["M", "m", "I", "x", "F"]
                 case "php":
                     inlineLetters = ["r", "R", "B", "E", "F"]
                     valueLetters = ["d", "c", "f", "z"]
-                case "lua":
-                    inlineLetters = ["e"]; valueLetters = ["l"]
-                case "osascript":
+                case "lua", "osascript":
                     inlineLetters = ["e"]; valueLetters = ["l"]
                 default:
                     inlineLetters = ["c"]; valueLetters = ["o"]
                 }
-                for a in args {
-                    if a.hasPrefix("--eval=") {
-                        attachedCode.append(String(a.dropFirst("--eval=".count)))
-                        attachedFlagTokens.insert(a)
-                        inlineFlagPresent = true
-                    } else if a.hasPrefix("--print=") {
-                        attachedCode.append(String(a.dropFirst("--print=".count)))
-                        attachedFlagTokens.insert(a)
-                        inlineFlagPresent = true
-                    } else if a.hasPrefix("-"), !a.hasPrefix("--"), a.count > 1 {
+                var inlineFlagPresent = false
+                var codeParts: [String] = []
+                var positionals: [String] = []
+                var heredocToken: String? = nil
+                var heredocDelimiter = ""
+                var preloadOrConfigHook = false
+                var unknownLongHook = false
+                var chdirUnproven = false
+                let longValueNames: Set<String> = [
+                    "require", "import", "loader", "experimental-loader",
+                    "input-type", "conditions", "config", "import-map",
+                    "lock", "seed", "preload", "disable", "enable",
+                    "external-encoding", "internal-encoding",
+                    "check-hash-based-pycs", "php-ini", "define", "file",
+                    "language", "rcfile", "init-file", "cwd",
+                    "max-old-space-size", "outfile", "outdir", "output",
+                    "target", "format", "minify", "sourcemap", "external",
+                    "define", "env", "port", "hostname",
+                ]
+                let longSafeNames: Set<String> = [
+                    "help", "version", "verbose", "quiet", "isolated",
+                    "ignore-environment", "no-user-site",
+                    "dont-write-bytecode", "check-hash-based-pycs",
+                    "eval", "print", "require", "import", "loader",
+                    "experimental-loader", "input-type", "conditions",
+                    "enable-source-maps", "trace-warnings", "no-warnings",
+                    "max-old-space-size", "config", "import-map", "lock",
+                    "allow-all", "allow-read", "allow-write", "allow-net",
+                    "allow-env", "allow-run", "allow-sys", "allow-ffi",
+                    "allow-hrtime", "unstable", "check", "no-check",
+                    "reload", "cached-only", "vendor", "node-modules-dir",
+                    "seed", "coverage", "preload", "smol", "debug",
+                    "warnings", "disable", "enable", "disable-gems",
+                    "enable-gems", "frozen-string-literal",
+                    "external-encoding", "internal-encoding", "copyright",
+                    "taint", "syntax-check", "interactive", "modules",
+                    "info", "php-ini", "define", "file", "run", "language",
+                    "login", "restricted", "xtrace", "errexit", "nounset",
+                    "pipefail", "rcfile", "init-file", "norc", "noprofile",
+                    "posix", "cwd", "outfile", "outdir", "output", "target",
+                    "format", "minify", "sourcemap", "external", "env",
+                    "port", "hostname", "watch", "hot", "inspect",
+                    "inspect-brk", "preserve-symlinks", "experimental-vm-modules",
+                ]
+                var ai = 0
+                while ai < args.count {
+                    let a = args[ai]; ai += 1
+                    if a.contains("<<") {
+                        heredocToken = a
+                        if a == "<<" || a == "<<-" {
+                            if ai < args.count {
+                                heredocDelimiter = args[ai]; ai += 1
+                            }
+                        } else if let range = a.range(of: "<<") {
+                            heredocDelimiter = String(a[range.upperBound...])
+                            if heredocDelimiter.hasPrefix("-") {
+                                heredocDelimiter = String(
+                                    heredocDelimiter.dropFirst())
+                            }
+                        }
+                        continue
+                    }
+                    if a == "--" {
+                        while ai < args.count {
+                            positionals.append(args[ai])
+                            codeParts.append(args[ai])
+                            ai += 1
+                        }
+                        break
+                    }
+                    if let name = longOptionName(a) {
+                        var value: String? = nil
+                        if let eq = a.firstIndex(of: "=") {
+                            value = String(a[a.index(after: eq)...])
+                        } else if longValueNames.contains(name), ai < args.count {
+                            value = args[ai]; ai += 1
+                        }
+                        if ["eval", "print", "run"].contains(name),
+                           verb != "deno" && verb != "bun" || name != "run" {
+                            inlineFlagPresent = true
+                            if let value = value { codeParts.append(value) }
+                        }
+                        if ["require", "import", "loader",
+                            "experimental-loader", "preload"].contains(name),
+                           let value = value, value.contains("/") {
+                            preloadOrConfigHook = true
+                        }
+                        if ["php-ini", "config", "rcfile",
+                            "init-file"].contains(name) {
+                            preloadOrConfigHook = true
+                        }
+                        if name == "cwd", let value = value,
+                           !targetProvenOutside(value, cdSeen: true) {
+                            chdirUnproven = true
+                        }
+                        if !longSafeNames.contains(name) {
+                            unknownLongHook = true
+                        }
+                        continue
+                    }
+                    if a.hasPrefix("-"), a.count > 1 {
                         let chars = Array(a.dropFirst())
                         var pos = 0
                         while pos < chars.count {
@@ -3601,52 +5170,84 @@ enum ShellCommandPolicy {
                             }
                             if inlineLetters.contains(ch) {
                                 inlineFlagPresent = true
-                                attachedFlagTokens.insert(a)
                                 let rest = pos + 1 < chars.count
                                     ? String(chars[(pos + 1)...]) : ""
-                                if !rest.isEmpty {
-                                    attachedCode.append(rest)
+                                if rest.isEmpty {
+                                    if ai < args.count {
+                                        codeParts.append(args[ai]); ai += 1
+                                    }
+                                } else {
+                                    codeParts.append(rest)
                                 }
                                 break
                             }
-                            if valueLetters.contains(ch) { break }
+                            if valueLetters.contains(ch) {
+                                var value = pos + 1 < chars.count
+                                    ? String(chars[(pos + 1)...]) : ""
+                                if value.hasPrefix("=") {
+                                    value = String(value.dropFirst())
+                                }
+                                if value.isEmpty, ai < args.count {
+                                    value = args[ai]; ai += 1
+                                }
+                                // 预加载模块带路径 / php 配置文件：
+                                // 平凡打印后面藏着没看过的代码，先问。
+                                // -Mstrict / -rjson / -Ilib 这类简单名放行。
+                                if ["M", "m", "r", "l"].contains(ch),
+                                   verb != "php", value.contains("/") {
+                                    preloadOrConfigHook = true
+                                }
+                                if verb == "php", ch == "c" {
+                                    preloadOrConfigHook = true
+                                }
+                                if verb == "php", ch == "f" {
+                                    positionals.append(value)
+                                }
+                                if (verb == "ruby" && ch == "C")
+                                    || (verb == "perl" && ch == "x") {
+                                    if !targetProvenOutside(value, cdSeen: true) {
+                                        chdirUnproven = true
+                                    }
+                                }
+                                break
+                            }
                             pos += 1
                         }
+                        continue
                     }
+                    if a == "-" {
+                        inlineFlagPresent = true
+                        continue
+                    }
+                    if (verb == "deno" || verb == "bun"), a == "eval",
+                       positionals.isEmpty {
+                        inlineFlagPresent = true
+                        if ai < args.count {
+                            codeParts.append(args[ai]); ai += 1
+                        }
+                        continue
+                    }
+                    positionals.append(a)
+                    codeParts.append(a)
                 }
                 let isInline = inlineFlagPresent
-                    || !attachedCode.isEmpty
                     || heredocToken != nil
-                    || args.contains(where: { $0.hasPrefix("-") && $0.contains("i")
-                        && ["perl", "ruby"].contains(verb) })
+                    || (["perl", "ruby"].contains(verb)
+                        && args.contains(where: { $0.hasPrefix("-i") }))
+                if preloadOrConfigHook {
+                    return "删改一起听数据"
+                }
                 if isInline {
-                    var codeParts = attachedCode + args.filter { a in
-                        !inlineFlags.contains(a) && !a.contains("<<")
-                            && !attachedFlagTokens.contains(a)
-                            && !(a.hasPrefix("-") && a.count > 1
-                                && a.dropFirst().allSatisfy { $0.isLetter })
-                    }
+                    if unknownLongHook { return "删改一起听数据" }
                     // heredoc 正文在后续段里（换行已被规范化成 ;）：
                     // 把定界符之前的段拼回来一起判，正文里藏写动作
                     // 或一起听提及就不是平凡代码。
-                    if let heredocToken = heredocToken {
-                        var delimiter = ""
-                        if heredocToken == "<<" || heredocToken == "<<-" {
-                            if let pos = args.firstIndex(of: heredocToken),
-                               pos + 1 < args.count {
-                                delimiter = args[pos + 1]
-                                codeParts.removeAll { $0 == delimiter }
-                            }
-                        } else if let range = heredocToken.range(of: "<<") {
-                            delimiter = String(heredocToken[range.upperBound...])
-                            if delimiter.hasPrefix("-") {
-                                delimiter = String(delimiter.dropFirst())
-                            }
-                        }
+                    if heredocToken != nil {
                         var body: [String] = []
                         for later in segments.dropFirst(segIndex + 1) {
                             let piece = later.trimmingCharacters(in: .whitespaces)
-                            if !delimiter.isEmpty, piece == delimiter { break }
+                            if !heredocDelimiter.isEmpty,
+                               piece == heredocDelimiter { break }
                             body.append(piece)
                         }
                         if !body.isEmpty {
@@ -3681,21 +5282,47 @@ enum ShellCommandPolicy {
                     // 都证明不了目标在共享外，先问（fail closed）。
                     return "删改一起听数据"
                 }
-                // -m 模块执行：pip install --target 共享、venv 共享
-                // 这类落点走目标判定；zipfile -l 只列目录放行。
+                // -m 模块执行：组合旗标也认（python3 -Im/-um/-Bm pip），
+                // m 是带值字母，模块名紧贴或占下一个 token。
+                // pip install --target 共享、venv 共享这类落点走目标判定；
+                // zipfile -l 只列目录放行。
                 var moduleName: String? = nil
                 var moduleRest: [String] = []
-                for (pos, a) in args.enumerated() {
-                    if a == "-m", pos + 1 < args.count {
-                        moduleName = args[pos + 1]
-                        moduleRest = Array(args.dropFirst(pos + 2))
-                        break
-                    }
-                    if a.hasPrefix("-m"), a.count > 2,
-                       ["python", "python3"].contains(verb) {
-                        moduleName = String(a.dropFirst(2))
-                        moduleRest = Array(args.dropFirst(pos + 1))
-                        break
+                if ["python", "python3"].contains(verb) {
+                    var mi = 0
+                    while mi < args.count {
+                        let a = args[mi]; mi += 1
+                        if a == "--" { break }
+                        guard a.hasPrefix("-"), !a.hasPrefix("--"),
+                              a.count > 1 else { continue }
+                        let chars = Array(a.dropFirst())
+                        var pos = 0
+                        var found = false
+                        while pos < chars.count {
+                            let ch = chars[pos]
+                            if ch == "m" {
+                                let rest = pos + 1 < chars.count
+                                    ? String(chars[(pos + 1)...]) : ""
+                                if rest.isEmpty {
+                                    if mi < args.count {
+                                        moduleName = args[mi]
+                                        moduleRest = Array(args.dropFirst(mi + 1))
+                                    }
+                                } else {
+                                    moduleName = rest
+                                    moduleRest = Array(args.dropFirst(mi))
+                                }
+                                found = true
+                                break
+                            }
+                            if ["W", "X"].contains(ch) {
+                                if pos == chars.count - 1 { mi += 1 }
+                                break
+                            }
+                            if ch == "c" { break }
+                            pos += 1
+                        }
+                        if found { break }
                     }
                 }
                 if let moduleName = moduleName {
@@ -3716,13 +5343,39 @@ enum ShellCommandPolicy {
                     continue
                 }
                 if xargsSeen { return "删改一起听数据" }
-                // 跑脚本文件：脚本路径动态、在共享内、或 cd 后相对路径就先问
-                var scriptArgs = args
-                if (verb == "deno" || verb == "bun"),
-                   scriptArgs.first == "run" {
-                    scriptArgs = Array(scriptArgs.dropFirst())
+                // deno compile / bun build 的输出文件落点也要证明
+                var oi = 0
+                while oi < args.count {
+                    let a = args[oi]; oi += 1
+                    if let name = longOptionName(a),
+                       ["outfile", "outdir", "output"].contains(name) {
+                        var value: String? = nil
+                        if let eq = a.firstIndex(of: "=") {
+                            value = String(a[a.index(after: eq)...])
+                        } else if oi < args.count {
+                            value = args[oi]; oi += 1
+                        }
+                        if let value = value,
+                           !targetProvenOutside(value, cdSeen: cdSeen) {
+                            return "删改一起听数据"
+                        }
+                    }
                 }
-                if let script = scriptArgs.first(where: { !$0.hasPrefix("-") }) {
+                // 跑脚本文件：脚本路径动态、在共享内、或 cd 后相对路径就先问。
+                // 位置参数已跳过带值选项的值（perl -I lib script.pl）。
+                var scriptPositionals = positionals
+                if (verb == "deno" || verb == "bun"),
+                   let first = scriptPositionals.first,
+                   ["run", "test", "check", "compile", "bundle", "task",
+                    "build"].contains(first) {
+                    scriptPositionals = Array(scriptPositionals.dropFirst())
+                }
+                for t in redirects where lowerPath(t) != "/dev/null" {
+                    if !targetProvenOutside(t, cdSeen: cdSeen) {
+                        return "删改一起听数据"
+                    }
+                }
+                if let script = scriptPositionals.first {
                     if hasDynamicConstruct(script), !dynamicProvenOutside(script) {
                         return "删改一起听数据"
                     }
@@ -3735,7 +5388,9 @@ enum ShellCommandPolicy {
                     if script.split(separator: "/").contains(where: {
                         isProtectedSegment(String($0))
                     }) { return "删改一起听数据" }
-                    if cdSeen, !script.hasPrefix("/") { return "删改一起听数据" }
+                    if (cdSeen || chdirUnproven), !script.hasPrefix("/") {
+                        return "删改一起听数据"
+                    }
                 }
                 continue
             }
@@ -3798,24 +5453,57 @@ enum ShellCommandPolicy {
                        $0 == "-O" || $0.hasPrefix("-O")
                            || $0 == "--output-document"
                            || $0.hasPrefix("--output-document=")
+                           || $0 == "-P" || $0.hasPrefix("-P")
+                           || $0 == "--directory-prefix"
+                           || $0.hasPrefix("--directory-prefix=")
                    }) { return "删改一起听数据" }
                 if verb == "curl",
-                   shortFlagPresent(args, flags: ["O"],
-                                    valueLetters: ["o", "H", "X", "u", "A", "e", "d", "m"])
-                    || args.contains("--remote-name") {
+                   shortFlagPresent(
+                       args, flags: ["O", "J"],
+                       valueLetters: ["o", "H", "X", "u", "A", "e", "d",
+                                      "m", "K", "c", "D", "b", "E", "F",
+                                      "T", "x", "C", "w", "y", "Y", "z", "t"])
+                    || args.contains(where: {
+                        ["--remote-name", "--remote-name-all",
+                         "--remote-header-name"].contains($0)
+                    }) {
                     return "删改一起听数据"
                 }
                 if verb == "unzip",
-                   !shortFlagPresent(args, flags: ["d"], valueLetters: []) {
+                   !shortFlagPresent(args, flags: ["d"], valueLetters: ["x", "P"]) {
                     return "删改一起听数据"
                 }
                 if verb == "tar",
-                   shortFlagPresent(args, flags: ["x"], valueLetters: ["f", "C", "T"])
-                    || args.contains("--extract"),
-                   !shortFlagPresent(args, flags: ["C"], valueLetters: ["f", "T"]),
+                   shortFlagPresent(
+                       args, flags: ["x"],
+                       valueLetters: ["f", "C", "T", "b", "L", "V", "K",
+                                      "N", "g", "I", "F", "X"])
+                    || args.contains("--extract") || args.contains("--get"),
+                   !shortFlagPresent(
+                       args, flags: ["C"],
+                       valueLetters: ["f", "T", "b", "L", "V", "K", "N",
+                                      "g", "I", "F", "X"]),
                    !args.contains(where: {
                        $0 == "--directory" || $0.hasPrefix("--directory=")
                    }) { return "删改一起听数据" }
+                // file -C 把编译好的 magic 写进当前目录
+                if verb == "file",
+                   shortFlagPresent(args, flags: ["C"],
+                                    valueLetters: ["m", "e", "f", "F", "P", "S"])
+                    || args.contains("--compile") {
+                    return "删改一起听数据"
+                }
+                // split 没给输出前缀就写当前目录的 xaa/xab…
+                if verb == "split" || verb == "csplit" {
+                    let splitPositionals = positionalArgs(
+                        args, valueLetters: ["b", "l", "n", "a"],
+                        valueLongOptions: ["--bytes", "--lines", "--number",
+                                           "--suffix-length",
+                                           "--additional-suffix", "--filter"])
+                    if splitPositionals.count < 2 {
+                        return "删改一起听数据"
+                    }
+                }
             }
             let targets = extractTargets(verb: verb, args: args,
                                          redirectTargets: redirects)
@@ -3917,8 +5605,8 @@ enum ShellCommandPolicy {
             #"\bperl\s+-pi"#,
             // sed 写文件/执行命令：w file、e cmd、s/a/b/w file 都算写，
             // sed -n p 只打印不算（-e 的 e 前面是 -，不在这条里）
-            #"\bsed\b[^;|&]{0,256}(?:^|\s)(?:[0-9]+(?:,[0-9]+)?|\$)?[we]\s+\S"#,
-            #"\bsed\b[^;|&]{0,256}s(.)[^;|&]{0,256}\1[^;|&]{0,256}\1[we](?:\b|/)"#,
+            #"\bsed\b[^;|&]{0,256}(?:^|\s)(?:[0-9]+(?:,[0-9]+)?|\$)?[wWe]\s+\S"#,
+            #"\bsed\b[^;|&]{0,256}s(.)[^;|&]{0,256}\1[^;|&]{0,256}\1[wWe](?:\b|/)"#,
             // git 全局选项在子命令前面：git -C 目录 clean/reset 也算写，
             // git status/log 只读不算
             #"\bgit\b(?:\s+-[Cc]\s+\S+|\s+--git-dir(?:=\S+|\s+\S+)|\s+--work-tree(?:=\S+|\s+\S+)|\s+-[a-zA-Z]+){0,16}\s+(?:(?:clean|reset|checkout|restore|rm|mv)\b|stash\s+(?:pop|apply|drop|clear|push)\b)"#,
@@ -3945,7 +5633,7 @@ enum ShellCommandPolicy {
             #"\bchmod\b"#,
             #"\bchown\b"#,
             // sed w/e 紧贴路径：w/路径、e/路径
-            #"\bsed\b[^;|&]{0,256}(?:^|\s)(?:[0-9]+(?:,[0-9]+)?|\$)?[we]/\S"#,
+            #"\bsed\b[^;|&]{0,256}(?:^|\s)(?:[0-9]+(?:,[0-9]+)?|\$)?[wWe]/\S"#,
             // 只读动词的写形态：sort -o、yq/jq -i、tree -o
             #"\b(sort|tree)\b[^;|&]{0,256}(\s-[a-zA-Z]*o\b|\s-o\S|--output)"#,
             #"\b(yq|jq)\b[^;|&]{0,256}(\s-[a-zA-Z]*i\b|\s-i\S|--in-?place)"#,
@@ -3953,7 +5641,7 @@ enum ShellCommandPolicy {
     /// 写语义正则只编译一次：每段重编二十来条是纯浪费。
     private static let mutatingRegexes: [NSRegularExpression] =
         mutatingPatterns.compactMap {
-            try? NSRegularExpression(pattern: $0, options: [.caseInsensitive])
+            cachedRegex($0, options: [.caseInsensitive])
         }
 
     private static func hasMutatingSemantics(_ command: String) -> Bool {
@@ -3980,7 +5668,7 @@ enum ShellCommandPolicy {
 
     /// `rm -r*` 删的每一个路径都在允许的临时目录里，就放行。
     private static func isScopedDelete(_ command: String) -> Bool {
-        guard let re = try? NSRegularExpression(pattern: #"\brm\s+-[a-zA-Z]+\s+(.+)$"#) else { return false }
+        guard let re = cachedRegex(#"\brm\s+-[a-zA-Z]+\s+(.+)$"#) else { return false }
         let range = NSRange(command.startIndex..<command.endIndex, in: command)
         guard let m = re.firstMatch(in: command, options: [], range: range),
               let r = Range(m.range(at: 1), in: command) else { return false }
@@ -4024,11 +5712,40 @@ enum ShellCommandPolicy {
         return s
     }
 
+
+    // MARK: - 正则缓存
+
+    /// 编译好的正则按 pattern+options 缓存：firstMatch 以前每调一次
+    /// 编译一次，成千上万 token 时编译本身就是平方级浪费。
+    /// 缓存封顶，动态拼出来的 pattern 超了就不存，不无界涨。
+    private static var regexCache: [String: NSRegularExpression] = [:]
+    private static let regexCacheLock = NSLock()
+
+    private static func cachedRegex(_ pattern: String,
+                                    options: NSRegularExpression.Options = [])
+        -> NSRegularExpression? {
+        let key = pattern + "\u{1}" + String(options.rawValue)
+        regexCacheLock.lock()
+        let hit = regexCache[key]
+        regexCacheLock.unlock()
+        if let hit = hit { return hit }
+        guard let re = try? NSRegularExpression(pattern: pattern, options: options)
+        else { return nil }
+        regexCacheLock.lock()
+        if regexCache.count < 1024 { regexCache[key] = re }
+        regexCacheLock.unlock()
+        return re
+    }
+
+    /// glob 是否能匹配密钥名的结果按 basename 缓存：
+    /// `cat *.txt` 重复两万次只算一次，不逐 token 编译+扫 25 个名字。
+    private static var globSecretCache: [String: Bool] = [:]
+
     // MARK: - 正则小工具
 
     private static func firstMatch(_ patterns: [String], in text: String) -> String? {
         for p in patterns {
-            guard let re = try? NSRegularExpression(pattern: p, options: [.caseInsensitive]) else { continue }
+            guard let re = cachedRegex(p, options: [.caseInsensitive]) else { continue }
             let range = NSRange(text.startIndex..<text.endIndex, in: text)
             if let m = re.firstMatch(in: text, options: [], range: range),
                let r = Range(m.range, in: text) {
@@ -4039,7 +5756,7 @@ enum ShellCommandPolicy {
     }
 
     private static func replaceAll(_ pattern: String, in text: String, template: String) -> String {
-        guard let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else { return text }
+        guard let re = cachedRegex(pattern, options: [.caseInsensitive]) else { return text }
         let range = NSRange(text.startIndex..<text.endIndex, in: text)
         return re.stringByReplacingMatches(in: text, options: [], range: range, withTemplate: template)
     }
