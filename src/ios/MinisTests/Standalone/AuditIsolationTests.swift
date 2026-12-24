@@ -1221,6 +1221,13 @@ struct AuditIsolationTests {
         checkEq("STRIP install -s → ask", kind(ShellCommandPolicy.evaluate("STRIP=/tmp/evil install -s /tmp/x /tmp/y")), .ask)
         // [1183] 性能形：预算超限 fail closed 先问/拦，不卡不放行
         checkEq("花括号 129 支藏 .env → deny", kind(ShellCommandPolicy.evaluate("cat .{" + String(repeating: "a,", count: 128) + "env}")), .deny)
+        // [1186] 超预算哨兵只认真展开组：无展开组的超长只读不误拦，
+        // 展开组藏通配仍 deny，纯填充支和精确通配判定不误伤
+        checkEq("花括号 129 支藏通配 .e* → deny", kind(ShellCommandPolicy.evaluate("cat .{e*," + String(repeating: "a,", count: 127) + "a}")), .deny)
+        checkEq("花括号 129 支纯填充放行", kind(ShellCommandPolicy.evaluate("cat .{" + String(repeating: "a,", count: 128) + "a}")), .allow)
+        checkEq("超长花括号组无密钥片段只读放行", kind(ShellCommandPolicy.evaluate("echo {a,b}" + String(repeating: "x", count: 9000))), .allow)
+        checkEq("成串星号通配能匹配密钥名 → deny", kind(ShellCommandPolicy.evaluate("cat " + String(repeating: "*", count: 30000))), .deny)
+        checkEq("方括号前闭后不闭只读不卡放行", kind(ShellCommandPolicy.evaluate("echo " + String(repeating: "[", count: 15000) + "]" + String(repeating: "[", count: 15000))), .allow)
         checkEq("awk 成串不卡先问", kind(ShellCommandPolicy.evaluate(String(repeating: "awk {", count: 20000))), .ask)
         checkEq("ls 成串段数超预算先问", kind(ShellCommandPolicy.evaluate(String(repeating: "ls /tmp;", count: 20000))), .ask)
         checkEq("ls 百段预算内放行", kind(ShellCommandPolicy.evaluate(String(repeating: "ls /tmp;", count: 100))), .allow)

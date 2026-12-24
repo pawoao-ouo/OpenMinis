@@ -594,11 +594,45 @@ enum ShellCommandPolicy {
     ///   · 命令替换拼名字：`cat $(echo .e)nv` → `.env`
     ///   · 分段赋值拼名字：`f=.e; f=${f}nv; cat $f` → `.env`
     /// 前两种在这里还原；第三种走 secretAliasNames 的累积求值。
-    /// 花括号展开预算耗尽时的候选：token 里带密钥片段/通配就
-    /// 按「可能展开出密钥名」fail closed 给哨兵候选，绝不因为
-    /// 支数超限把真名那一支丢掉后放行（cat .{a,a,…,env}）。
-    /// 不带片段的超大展开拼不出密钥名，照原样返回不误伤。
+    /// token 里有没有真正的花括号展开组 `{a,b}` / `{1..3}`。
+    /// `${B#*a}` 是参数展开、`[[[` 是字面/未闭合方括号，都不是
+    /// 花括号展开，单趟线性扫，不为每个 `{` 重扫到尾。
+    private static func hasBraceGroup(_ token: String) -> Bool {
+        var inGroup = false
+        var sawSeparator = false
+        var prevDot = false
+        for ch in token {
+            switch ch {
+            case "{":
+                if !inGroup { inGroup = true; sawSeparator = false }
+                prevDot = false
+            case ",":
+                if inGroup { sawSeparator = true }
+                prevDot = false
+            case ".":
+                if inGroup && prevDot { sawSeparator = true }
+                prevDot = true
+            case "}":
+                if inGroup && sawSeparator { return true }
+                inGroup = false
+                sawSeparator = false
+                prevDot = false
+            default:
+                prevDot = false
+            }
+        }
+        return false
+    }
+
+    /// 花括号展开预算耗尽时的候选：只有真有展开组、且带密钥
+    /// 片段/通配时，才按「可能展开出密钥名」fail closed 给哨兵
+    /// 候选，绝不因为支数超限把真名那一支丢掉后放行
+    /// （cat .{a,a,…,env}）。没有展开组的超长 token（参数展开
+    /// 模式 ${B#*a…}、成串未闭合 [）拼不出新名字：通配能不能
+    /// 匹配密钥名由 glob DP 精确判、密钥名本身由名字规则判，
+    /// 照原样返回，不把无害只读 echo 误拦成 deny。
     private static func braceOverflowCandidates(_ token: String) -> [String] {
+        guard hasBraceGroup(token) else { return [token] }
         let lower = token.lowercased()
         let fragments = ["env", "pem", "key", "secret", "credential",
                          "id_", "netrc", "shadow", "npmrc",
@@ -1432,12 +1466,22 @@ enum ShellCommandPolicy {
     /// 超过 cap 就提前回（只用来判「必然对不上」，宁可少算不多算：
     /// 未闭合的 [ 按字面 1 算，POSIX 类 [:lower:] 整类算 1）。
     private static func globMinLength(_ p: [Character], cap: Int) -> Int {
-        if !p.contains("]") {
+        guard let lastClose = p.lastIndex(of: "]") else {
             return min(cap + 1, p.filter { $0 != "*" }.count)
         }
         var count = 0
         var i = 0
         while i < p.count {
+            // 最后一个 ] 之后再没有闭合的方括号类，剩下的全是
+            // 字面（* 除外）一次数完：`[[…] [[…` 这种前闭后
+            // 不闭的成串 [ 不许每个都扫到尾成平方级。
+            if i > lastClose {
+                for ch in p[i...] where ch != "*" {
+                    count += 1
+                    if count > cap { return count }
+                }
+                return count
+            }
             if p[i] == "*" { i += 1; continue }
             if p[i] == "[" {
                 var j = i + 1
@@ -1446,11 +1490,16 @@ enum ShellCommandPolicy {
                 var closed = false
                 while j < p.count {
                     if p[j] == "[", j + 1 < p.count, p[j + 1] == ":" {
+                        // POSIX 类名封顶扫（lower/alpha 都很短），
+                        // 成串 [: 不许每个都扫到尾。
                         var k = j + 2
-                        while k + 1 < p.count && !(p[k] == ":" && p[k + 1] == "]") {
+                        while k + 1 < p.count && k - j <= 16
+                                && !(p[k] == ":" && p[k + 1] == "]") {
                             k += 1
                         }
-                        if k + 1 < p.count { j = k + 2; continue }
+                        if k + 1 < p.count && p[k] == ":" && p[k + 1] == "]" {
+                            j = k + 2; continue
+                        }
                     }
                     if p[j] == "]" { closed = true; break }
                     j += 1
